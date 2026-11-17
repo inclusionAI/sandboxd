@@ -221,6 +221,9 @@ func (instance *firecrackerInstance) withActiveArtifacts(action func() error) er
 
 // Handler manages the Firecracker microVM lifecycle.
 type Handler struct {
+	checkpointCgroup    string
+	checkpointMemoryMax int64
+
 	writableIOEngine  string
 	writableCacheType string
 	binary            string
@@ -544,6 +547,12 @@ func NewHandlerForRuntime(
 			)
 		}
 	}
+	checkpointGroup, checkpointMax, err := configureCheckpointMemory(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("configure Firecracker checkpoint memory: %w", err)
+	}
+	handler.checkpointCgroup = checkpointGroup
+	handler.checkpointMemoryMax = checkpointMax
 	if _, err := handler.recoverInstances(context.Background()); err != nil {
 		logrus.WithError(err).Warnf("%s: initial inventory unavailable", handler.runtimeName)
 	}
