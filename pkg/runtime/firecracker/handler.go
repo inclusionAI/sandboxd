@@ -73,6 +73,7 @@ var (
 )
 
 type firecrackerPersistedState struct {
+	Sealed      bool                      `json:"sealed,omitempty"`
 	ID          string                    `json:"id"`
 	PID         int                       `json:"pid"`
 	BundlePath  string                    `json:"bundle_path"`
@@ -224,6 +225,8 @@ type Handler struct {
 	checkpointCgroup    string
 	checkpointMemoryMax int64
 
+	sealedHelper      string
+	sealedScratch     string
 	writableIOEngine  string
 	writableCacheType string
 	binary            string
@@ -389,6 +392,9 @@ func NewHandlerForRuntime(
 		)
 	}
 	applyFirecrackerDefaults(&firecrackerConfig)
+	if err := validateSealedConfig(firecrackerConfig, runtimeName); err != nil {
+		return nil, err
+	}
 	if err := validateFirecrackerWritablePolicy(firecrackerConfig); err != nil {
 		return nil, err
 	}
@@ -446,6 +452,8 @@ func NewHandlerForRuntime(
 		sandboxRoot:            sandboxRoot,
 		storageRoot:            storageRoot,
 		runtimeRoot:            firecrackerproto.HostRuntimeRoot,
+		sealedHelper:           firecrackerConfig.SealedCheckpointHelper,
+		sealedScratch:          firecrackerConfig.SealedCheckpointScratch,
 		writableIOEngine:       firecrackerConfig.WritableIOEngine,
 		writableCacheType:      firecrackerConfig.WritableCacheType,
 		kernelPath:             firecrackerConfig.KernelImagePath,
@@ -841,6 +849,7 @@ func (handler *Handler) Start(
 		"--api-sock", apiPath,
 		"--id", startConfig.ID,
 	)
+	command.Env = sealedVMMEnv(false)
 	command.Dir = stateDir
 	command.Stdout = stdout
 	command.Stderr = stderr
@@ -1167,6 +1176,11 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 	instance.markDeleting()
 	if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
 		return err
+	}
+	if state.Sealed {
+		if err := handler.cleanSealedScratch(filepath.Dir(state.OverlayPath)); err != nil {
+			return err
+		}
 	}
 	// Both external directories can be cleaned independently. A retry,
 	// including after restart, still needs the validated instance record.
