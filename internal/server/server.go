@@ -1734,6 +1734,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		ExtraConfig:             startReq.ExtraConfig,
 		EnableKVM:               extraConfig.EnableKVM,
 		CheckpointDir:           checkpointDir,
+		TenantID:                sandboxTenantID(startReq.Labels),
 		ProcessUser:             processUser,
 		InitialFiles:            sandboxFiles.InitialFiles(),
 		ManagedHosts:            sandboxFiles.ManagedHosts(),

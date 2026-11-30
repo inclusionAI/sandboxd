@@ -208,6 +208,21 @@ type RunscConfig struct {
 	// BackgroundRestore lets runsc load remaining memory pages after restore
 	// returns. False preserves synchronous loading.
 	BackgroundRestore bool `toml:"background_restore" json:"backgroundRestore"`
+	// CASPoolDir is the absolute shared directory storing tenant-scoped immutable
+	// CAS page packs (under tenants/<tenant_hash>/packs/).
+	CASPoolDir string `toml:"cas_pool_dir" json:"casPoolDir"`
+	// MemoryCASMode selects off (default) or tenant_cas for 4 KiB page-level
+	// deduplication into CASPoolDir.
+	MemoryCASMode string `toml:"memory_cas_mode" json:"memoryCASMode"`
+	// MemoryCASCompression selects lz4 (default) or none for CAS page packs.
+	MemoryCASCompression string `toml:"memory_cas_compression" json:"memoryCASCompression"`
+	// MaxPacksPerSnapshot bounds how many immutable packs a single snapshot may
+	// reference before compacting older low-utilization packs (default 16).
+	MaxPacksPerSnapshot int `toml:"max_packs_per_snapshot" json:"maxPacksPerSnapshot"`
+	// FilestoreFormat selects complete (default, composed filestore-0) or
+	// cas-indexed (immutable tenant CAS extent packs under rwfs_packs/ + filestore_index.bin,
+	// eliminating JuiceFS chunk compaction write amplification).
+	FilestoreFormat string `toml:"filestore_format" json:"filestoreFormat"`
 }
 
 // CheckpointSyncConfig controls the final filesystem persistence barrier.
@@ -367,6 +382,42 @@ func NormalizeRunscCheckpointMode(value string) (string, error) {
 		return mode, nil
 	default:
 		return "", fmt.Errorf("runsc checkpoint_mode must be full, reflink, or incremental, got %q", value)
+	}
+}
+
+// NormalizeRunscMemoryCASMode validates the memory CAS deduplication mode.
+func NormalizeRunscMemoryCASMode(value string) (string, error) {
+	switch mode := strings.ToLower(strings.TrimSpace(value)); mode {
+	case "", "off":
+		return "off", nil
+	case "tenant_cas":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("runsc memory_cas_mode must be off or tenant_cas, got %q", value)
+	}
+}
+
+// NormalizeRunscMemoryCASCompression validates the CAS pack compression mode.
+func NormalizeRunscMemoryCASCompression(value string) (string, error) {
+	switch comp := strings.ToLower(strings.TrimSpace(value)); comp {
+	case "", "lz4":
+		return "lz4", nil
+	case "none":
+		return comp, nil
+	default:
+		return "", fmt.Errorf("runsc memory_cas_compression must be lz4 or none, got %q", value)
+	}
+}
+
+// NormalizeRunscFilestoreFormat validates the RWFS checkpoint publication format.
+func NormalizeRunscFilestoreFormat(value string) (string, error) {
+	switch format := strings.ToLower(strings.TrimSpace(value)); format {
+	case "", "complete":
+		return "complete", nil
+	case "cas-indexed":
+		return format, nil
+	default:
+		return "", fmt.Errorf("runsc filestore_format must be complete or cas-indexed, got %q", value)
 	}
 }
 

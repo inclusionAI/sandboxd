@@ -28,6 +28,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
@@ -56,7 +57,7 @@ func (c *Client) createGenerationState(id, origin string) error {
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return err
 		}
-		if len(manifest.Filestores) != 1 || manifest.Filestores[0].File != "filestore-0" {
+		if len(manifest.Filestores) != 1 || (manifest.Filestores[0].File != "filestore-0" && manifest.Filestores[0].File != filestoreIndexFileName) {
 			return fmt.Errorf("incremental restore requires a single root filestore")
 		}
 	}
@@ -104,6 +105,11 @@ func lockGeneration(dir string) (*os.File, error) {
 // The local head is the commit record. Never consult or delete shared output
 // here: its lifetime and external visibility are controlled by the caller.
 func sweepGeneration(dir string) error {
+	// A previous publisher may have renamed the head and then failed directory
+	// fsync. Never remove either frozen parent until the observed head is durable.
+	if err := fsyncDir(dir); err != nil {
+		return err
+	}
 	var head struct{ Frozen, Generation, Remote string }
 	p := filepath.Join(dir, "latest.json")
 	data, err := os.ReadFile(p)
@@ -235,11 +241,129 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 	if out, err := freeze.CombinedOutput(); err != nil {
 		return fmt.Errorf("freeze incremental capture: %w: %s", err, out)
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-c", filestorePublisher, state, frozen, image, destination)
-	cmd.ExtraFiles = []*os.File{lock}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("publish incremental capture: %w: %s", err, out)
+	useCASPages := c.Options.MemoryCASMode == "tenant_cas"
+	useCASRWFS := c.Options.FilestoreFormat == "cas-indexed"
+	tenantID := checkpointTenantFromContext(ctx)
+
+	hasPages, err := fileExists(filepath.Join(image, checkpointPagesName))
+	if err != nil {
+		return err
 	}
+	hasMeta, err := fileExists(filepath.Join(image, checkpointPagesMetadataName))
+	if err != nil {
+		return err
+	}
+	if hasPages != hasMeta {
+		return fmt.Errorf("incomplete split process image")
+	}
+
+	if useCASPages && hasPages {
+		pagesPath := filepath.Join(image, checkpointPagesName)
+		refs, err := PublishMemoryPagesCAS(
+			c.casCache,
+			c.Options.CASPoolDir,
+			tenantID,
+			c.casSessionID,
+			pagesPath,
+			destination,
+			c.Options.MemoryCASCompression,
+			c.Options.MaxPacksPerSnapshot,
+		)
+		if err != nil {
+			return fmt.Errorf("publish CAS memory pages: %w", err)
+		}
+		logrus.WithFields(logrus.Fields{
+			"sandbox_id":       id,
+			"logical_bytes":    refs.Memory.LogicalBytes,
+			"zero_bytes":       refs.Memory.ZeroBytes,
+			"reused_bytes":     refs.Memory.ReusedBytes,
+			"new_unique_bytes": refs.Memory.NewUniqueBytes,
+			"stored_new_bytes": refs.Memory.StoredNewBytes,
+			"pack_count":       len(refs.Memory.Packs),
+		}).Info("published tenant CAS memory checkpoint")
+	}
+
+	if useCASRWFS {
+		// Pure-Go zero-amplification CAS publication: copy small process images
+		// atomically and publish RWFS into immutable tenant CAS packs (ZERO
+		// copy_file_range, ZERO in-place JuiceFS chunk mutations).
+		imgNames := []string{checkpointImageName}
+		if hasPages {
+			imgNames = append(imgNames, checkpointPagesMetadataName)
+			if !useCASPages {
+				imgNames = append(imgNames, checkpointPagesName)
+			}
+		}
+		for _, name := range imgNames {
+			src := filepath.Join(image, name)
+			data, readErr := os.ReadFile(src)
+			if readErr != nil {
+				return fmt.Errorf("read %s: %w", name, readErr)
+			}
+			if err := writeAtomicFile(filepath.Join(destination, name), data, 0600); err != nil {
+				return fmt.Errorf("publish %s: %w", name, err)
+			}
+		}
+		if _, err := PublishFilestoreCAS(
+			c.rwfsCache,
+			c.Options.CASPoolDir,
+			tenantID,
+			c.casSessionID,
+			state,
+			frozen,
+			destination,
+			c.Options.MemoryCASCompression,
+			c.Options.MaxPacksPerSnapshot,
+		); err != nil {
+			return fmt.Errorf("publish RWFS CAS: %w", err)
+		}
+	} else {
+		pubArgs := []string{"-I", "-c", filestorePublisher, state, frozen, image, destination}
+		if useCASPages {
+			pubArgs = append(pubArgs, "--skip-pages-img")
+		}
+		cmd := exec.CommandContext(ctx, "/usr/bin/python3", pubArgs...)
+		cmd.ExtraFiles = []*os.File{lock}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("publish incremental capture: %w: %s", err, out)
+		}
+	}
+	if useCASRWFS {
+		return commitCASGeneration(state, frozen, destination)
+	}
+
 	return nil
+}
+
+// commitCASGeneration runs only after both image publishers persisted their
+// artifacts. The caller holds the exclusive generation lock.
+func commitCASGeneration(state, frozen, destination string) error {
+	head, err := json.Marshal(map[string]string{"generation": uuid.NewString(), "frozen": filepath.Base(frozen), "remote": destination})
+	if err != nil {
+		return err
+	}
+	if err := fsyncDir(destination); err != nil {
+		return err
+	}
+	tmp := filepath.Join(state, "latest.tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(head)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp, filepath.Join(state, "latest.json")); err != nil {
+		return err
+	}
+	return fsyncDir(state)
 }

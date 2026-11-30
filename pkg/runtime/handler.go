@@ -65,6 +65,8 @@ type CheckpointConfig struct {
 	// runtime's automatic tier selection in charge. Runtimes without
 	// incremental checkpoints ignore it.
 	SnapshotType string
+	// TenantID carries the sandbox tenant owner for tenant-scoped CAS isolation.
+	TenantID string
 }
 
 // HostResourcesProvider maps guest-visible resources to the host cgroup that
@@ -101,6 +103,7 @@ type StartConfig struct {
 	ExtraConfig             string
 	EnableKVM               bool
 	CheckpointDir           string
+	TenantID                string
 	// ProcessUser selects the numeric target OCI user. An override retains the
 	// base umask and clears previous groups/name. Restore credentials belong to the runtime.
 	ProcessUser *User

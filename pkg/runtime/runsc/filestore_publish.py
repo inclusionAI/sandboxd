@@ -64,23 +64,25 @@ def fsync_path(path):
         os.close(fd)
 
 
-def verify_images(image, expected, destination=None):
+def verify_images(image, expected, destination=None, skip_copy=()):
     """Verify the bytes being published; reject missing and unexpected artifacts."""
     if {path.name for path in image.iterdir()} != set(expected):
         raise ValueError("process image file set differs from the capture")
     if destination is not None:
         destination.mkdir()
+    skip_set = set(skip_copy)
     total = 0
     for name, digest in expected.items():
         path = image / name
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"invalid process image artifact {name}")
         hasher = hashlib.sha256()
+        copy_this = destination is not None and name not in skip_set
         with contextlib.ExitStack() as stack:
             src = stack.enter_context(path.open("rb"))
             dst = (
                 stack.enter_context((destination / name).open("xb"))
-                if destination is not None
+                if copy_this
                 else None
             )
             for block in iter(lambda: src.read(1 << 20), b""):
@@ -307,7 +309,7 @@ def copy_extent(src, dst, offset, length):
         length -= len(data)
 
 
-def publish(cache, frozen, image, output):
+def publish(cache, frozen, image, output, skip_pages_img=False):
     """The runtime serializes checkpoint and delete per sandbox; ADX owns output GC."""
     origin_marker = cache / "origin"
     origin = (
@@ -394,9 +396,12 @@ def publish(cache, frozen, image, output):
                     for block in iter(lambda: f.read(1 << 20), b""):
                         digest.update(block)
                     hashes[name] = digest.hexdigest()
+        skip_copy = ("pages.img",) if skip_pages_img else ()
         image_dest = output / ".process-images"
-        verify_images(image, hashes, image_dest)
+        verify_images(image, hashes, image_dest, skip_copy=skip_copy)
         for name in hashes:
+            if name in skip_copy:
+                continue
             (image_dest / name).rename(output / name)
         image_dest.rmdir()
         generation = str(uuid.uuid4())
@@ -433,5 +438,10 @@ def publish(cache, frozen, image, output):
 
 
 if __name__ == "__main__":
-    cache, frozen, image, output = map(Path, sys.argv[1:])
-    publish(cache, frozen, image, output)
+    raw_args = sys.argv[1:]
+    skip_pages = False
+    if "--skip-pages-img" in raw_args:
+        raw_args.remove("--skip-pages-img")
+        skip_pages = True
+    cache, frozen, image, output = map(Path, raw_args)
+    publish(cache, frozen, image, output, skip_pages_img=skip_pages)

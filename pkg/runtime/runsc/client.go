@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
@@ -55,7 +56,26 @@ type Client struct {
 	RootDir string
 	Options Options
 
+	casCache       *TenantCASCache
+	rwfsCache      *TenantCASCache
+	casSessionID   string
 	connectControl func(string) (controlRPC, error)
+}
+
+type checkpointTenantCtxKey struct{}
+
+func withCheckpointTenant(ctx context.Context, tenantID string) context.Context {
+	if tenantID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, checkpointTenantCtxKey{}, tenantID)
+}
+
+func checkpointTenantFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(checkpointTenantCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
 }
 
 type Options struct {
@@ -70,6 +90,11 @@ type Options struct {
 	BackgroundRestore     bool
 	ReflinkFilestores     bool
 	IncrementalFilestores bool
+	CASPoolDir            string
+	MemoryCASMode         string
+	MemoryCASCompression  string
+	MaxPacksPerSnapshot   int
+	FilestoreFormat       string
 }
 
 type StartArgs struct {
@@ -82,8 +107,12 @@ type StartArgs struct {
 	SeededRootfs bool
 	// FilestoreAdoptDir is per-restore state, never a persistent global option.
 	FilestoreAdoptDir string
-	ManagedFilestores bool
-	Network           NetworkConfig
+	// FilestoreCASOrigin points to a `cas-indexed` filestores/ directory when
+	// restoring via RestoreOpts deferred CAS baseline (instead of FilestoreAdoptDir).
+	FilestoreCASOrigin string
+	ManagedFilestores  bool
+	TenantID           string
+	Network            NetworkConfig
 }
 
 func NewClient(binary, rootDir string) *Client {
@@ -95,9 +124,12 @@ func NewClientWithOptions(binary, rootDir string, options Options) *Client {
 		options.ExtraArgs = []string{"--net-raw=true"}
 	}
 	return &Client{
-		Binary:  binary,
-		RootDir: rootDir,
-		Options: options,
+		Binary:       binary,
+		RootDir:      rootDir,
+		Options:      options,
+		casCache:     newTenantCASCache(defaultCASIndexMaxEntries),
+		rwfsCache:    newTenantCASCache(defaultCASIndexMaxEntries),
+		casSessionID: uuid.NewString(),
 		connectControl: func(path string) (controlRPC, error) {
 			return connectRPC(path)
 		},
@@ -184,7 +216,11 @@ func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 		if args.ManagedFilestores {
 			return fmt.Errorf("incremental checkpoint supports a single root filestore")
 		}
-		if err := c.createGenerationState(args.ID, args.FilestoreAdoptDir); err != nil {
+		origin := args.FilestoreAdoptDir
+		if origin == "" {
+			origin = args.FilestoreCASOrigin
+		}
+		if err := c.createGenerationState(args.ID, origin); err != nil {
 			return err
 		}
 		defer func() {
@@ -491,7 +527,19 @@ func (c *Client) Checkpoint(
 			"--filestore-snapshot-dir="+filepath.Join(imageDir, filestoreDirectoryName),
 		)
 	}
-	args = append(args, "--image-path", imageDir, id)
+	useCASPages := !compress && c.Options.MemoryCASMode == "tenant_cas"
+	targetImageDir := imageDir
+	var localStageDir string
+	if useCASPages && filepath.IsAbs(c.Options.FilestoreDir) {
+		var mkErr error
+		localStageDir, mkErr = os.MkdirTemp(c.Options.FilestoreDir, ".cas-stage-")
+		if mkErr != nil {
+			return fmt.Errorf("create local CAS stage dir: %w", mkErr)
+		}
+		defer os.RemoveAll(localStageDir)
+		targetImageDir = localStageDir
+	}
+	args = append(args, "--image-path", targetImageDir, id)
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -499,6 +547,41 @@ func (c *Client) Checkpoint(
 			return ctxErr
 		}
 		return fmt.Errorf("runsc checkpoint %s failed: %w: %s", id, err, strings.TrimSpace(string(output)))
+	}
+	if useCASPages {
+		if localStageDir != "" {
+			for _, name := range []string{checkpointImageName, checkpointPagesMetadataName} {
+				src := filepath.Join(localStageDir, name)
+				if data, readErr := os.ReadFile(src); readErr == nil {
+					if err := writeAtomicFile(filepath.Join(imageDir, name), data, 0600); err != nil {
+						return fmt.Errorf("publish %s: %w", name, err)
+					}
+				} else if !os.IsNotExist(readErr) {
+					return readErr
+				}
+			}
+		}
+		pagesPath := filepath.Join(targetImageDir, checkpointPagesName)
+		if _, err := os.Stat(pagesPath); err == nil {
+			tenantID := checkpointTenantFromContext(ctx)
+			if _, err := PublishMemoryPagesCAS(
+				c.casCache,
+				c.Options.CASPoolDir,
+				tenantID,
+				c.casSessionID,
+				pagesPath,
+				imageDir,
+				c.Options.MemoryCASCompression,
+				c.Options.MaxPacksPerSnapshot,
+			); err != nil {
+				return fmt.Errorf("publish CAS memory pages: %w", err)
+			}
+			if localStageDir == "" {
+				_ = os.Remove(pagesPath)
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 	}
 	if reflink {
 		directory, err := filestoreRestoreDirectory(imageDir)
@@ -515,10 +598,14 @@ func (c *Client) Checkpoint(
 type restoreOpts struct {
 	payload filePayload `json:"-"`
 
-	HavePagesFile      bool
-	HaveDeviceFile     bool
-	Background         bool
-	UseCheckpointGofer bool `json:"use_checkpoint_gofer"`
+	HavePagesFile         bool
+	HaveDeviceFile        bool
+	Background            bool
+	IndexedPages          bool `json:"indexed_pages"`
+	PagesPackCount        int  `json:"pages_pack_count"`
+	FilestoreCAS          bool `json:"filestore_cas"`
+	FilestoreCASPackCount int  `json:"filestore_cas_pack_count"`
+	UseCheckpointGofer    bool `json:"use_checkpoint_gofer"`
 }
 
 const (
@@ -572,16 +659,34 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	if err := callContextWithTimeout(ctx, conn, contMgrSetNetworkArgs, networkArgs, nil, 30*time.Second); err != nil {
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
-	files, havePagesFile, err := openRestoreFiles(imagePath)
+	files, havePagesFile, indexedPages, pagesPackCount, err := c.openRestoreFilesForTenant(imagePath, args.TenantID)
 	if err != nil {
 		return fmt.Errorf("open checkpoint files for %s: %w", args.ID, err)
 	}
 	defer closeFiles(files)
 
+	checkpointDir := filepath.Dir(imagePath)
+	isFilestoreCAS, fsIdxFile, fsPackFiles, err := OpenFilestoreCASRestoreFiles(c.rwfsCache, c.Options.CASPoolDir, args.TenantID, checkpointDir)
+	if err != nil {
+		return fmt.Errorf("open RWFS CAS files for %s: %w", args.ID, err)
+	}
+	var rwfsCleanup []*os.File
+	if isFilestoreCAS {
+		rwfsCleanup = append(rwfsCleanup, fsIdxFile)
+		rwfsCleanup = append(rwfsCleanup, fsPackFiles...)
+		files = append(files, fsIdxFile)
+		files = append(files, fsPackFiles...)
+	}
+	defer closeFiles(rwfsCleanup)
+
 	opts := &restoreOpts{
-		payload:       filePayload{Files: files},
-		HavePagesFile: havePagesFile,
-		Background:    c.Options.BackgroundRestore,
+		payload:               filePayload{Files: files},
+		HavePagesFile:         havePagesFile,
+		Background:            c.Options.BackgroundRestore,
+		IndexedPages:          indexedPages,
+		PagesPackCount:        pagesPackCount,
+		FilestoreCAS:          isFilestoreCAS,
+		FilestoreCASPackCount: len(fsPackFiles),
 	}
 	device, err := c.openPlatformDevice()
 	if err != nil {
@@ -599,6 +704,37 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 		return fmt.Errorf("mark runsc state running for %s: %w", args.ID, err)
 	}
 	return nil
+}
+
+func (c *Client) openRestoreFilesForTenant(imagePath, tenantID string) ([]*os.File, bool, bool, int, error) {
+	directory := filepath.Dir(imagePath)
+	indexFile, packFiles, _, isIndexed, err := OpenIndexedRestoreFiles(c.casCache, directory, c.Options.CASPoolDir, tenantID)
+	if err != nil {
+		return nil, false, false, 0, err
+	}
+	if !isIndexed {
+		files, havePages, err := openRestoreFiles(imagePath)
+		return files, havePages, false, 0, err
+	}
+
+	image, err := os.Open(imagePath)
+	if err != nil {
+		_ = indexFile.Close()
+		closeFiles(packFiles)
+		return nil, false, false, 0, fmt.Errorf("open checkpoint image: %w", err)
+	}
+	metadataPath := filepath.Join(directory, checkpointPagesMetadataName)
+	metadataFile, err := os.Open(metadataPath)
+	if err != nil {
+		_ = image.Close()
+		_ = indexFile.Close()
+		closeFiles(packFiles)
+		return nil, false, false, 0, fmt.Errorf("open checkpoint page metadata %s: %w", metadataPath, err)
+	}
+	files := make([]*os.File, 0, 3+len(packFiles))
+	files = append(files, image, metadataFile, indexFile)
+	files = append(files, packFiles...)
+	return files, true, true, len(packFiles), nil
 }
 
 func openRestoreFiles(imagePath string) ([]*os.File, bool, error) {

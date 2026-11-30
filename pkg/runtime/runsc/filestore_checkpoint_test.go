@@ -356,3 +356,49 @@ func TestGenerationRecoveryHonorsInheritedPublisherLock(t *testing.T) {
 	require.NoError(t, recoverGenerationCaches(root))
 	require.NoDirExists(t, stage)
 }
+
+func TestCaptureKeepsParentOnPartialCASPublication(t *testing.T) {
+	for _, failure := range []string{"memory", "rwfs"} {
+		t.Run(failure, func(t *testing.T) {
+			root := t.TempDir()
+			binary := filepath.Join(root, "fake-runsc")
+			script := `#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+ case "$1" in --filestore-snapshot-dir=*) frozen=${1#*=} ;; --image-path) shift; image=$1 ;; esac
+ shift
+done
+echo core > "$image/checkpoint.img"
+echo meta > "$image/pages_meta.img"
+dd if=/dev/zero bs=4096 count=1 of="$image/pages.img" 2>/dev/null
+truncate -s 4096 "$frozen/filestore-0"
+echo '{"filestores":[{"file":"filestore-0","size_bytes":4096}]}' > "$frozen/filestores.json"
+`
+			if failure == "memory" {
+				script += `echo bad >> "$image/pages.img"`
+			} else {
+				script += `rm "$frozen/filestores.json"`
+			}
+			require.NoError(t, os.WriteFile(binary, []byte(script), 0700))
+			c := NewClientWithOptions(binary, root, Options{FilestoreDir: root, CASPoolDir: filepath.Join(root, "pool"), FilestoreFormat: "cas-indexed", MemoryCASMode: "tenant_cas", MaxPacksPerSnapshot: 4})
+			require.NoError(t, c.createGenerationState("b", ""))
+			state := c.generationState("b")
+			parent := filepath.Join(state, "frozen-1")
+			require.NoError(t, os.Mkdir(parent, 0700))
+			require.NoError(t, commitCASGeneration(state, parent, t.TempDir()))
+			head := filepath.Join(state, "latest.json")
+			before, err := os.ReadFile(head)
+			require.NoError(t, err)
+			out := t.TempDir()
+			err = c.captureGeneration(withCheckpointTenant(context.Background(), "test"), "b", out, nil)
+			require.Error(t, err)
+			after, err := os.ReadFile(head)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.DirExists(t, parent)
+			if failure == "rwfs" {
+				require.FileExists(t, filepath.Join(out, pagesIndexFileName))
+			}
+		})
+	}
+}
