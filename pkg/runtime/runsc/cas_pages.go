@@ -75,6 +75,9 @@ type CASRefs struct {
 
 // CASMemoryRefs summarizes memory page CAS deduplication and pack references.
 type CASMemoryRefs struct {
+	Generation     string       `json:"generation,omitempty"`
+	InheritedBytes uint64       `json:"inherited_bytes,omitempty"`
+	CapturedBytes  uint64       `json:"captured_bytes,omitempty"`
 	LogicalBytes   uint64       `json:"logical_bytes"`
 	ZeroBytes      uint64       `json:"zero_bytes"`
 	ReusedBytes    uint64       `json:"reused_bytes"`

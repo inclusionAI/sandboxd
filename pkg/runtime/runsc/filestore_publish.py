@@ -263,15 +263,19 @@ def plan(origin_size, previous, current):
     return changes, shared
 
 
-def capture_digests(snapshot, snapshot_id):
+def valid_image_names(names, indexed_memory):
+    split = {"checkpoint.img", "pages_meta.img", "pages.img"}
+    return names in ({"checkpoint.img"}, split) or (
+        indexed_memory and names == split | {"memory-delta.json"}
+    )
+
+
+def capture_digests(snapshot, snapshot_id, indexed_memory):
     capture = json.loads((snapshot / "capture.json").read_text())
     if capture["snapshot_id"] != snapshot_id:
         raise ValueError("wrong process image capture ID")
     images = capture["images"]
-    if set(images) not in (
-        {"checkpoint.img"},
-        {"checkpoint.img", "pages_meta.img", "pages.img"},
-    ):
+    if not valid_image_names(set(images), indexed_memory):
         raise ValueError("unknown capture image set")
     return images
 
@@ -381,13 +385,10 @@ def publish(cache, frozen, image, output, skip_pages_img=False):
         entry = {k: v for k, v in current.entry.items() if k != "delta"}
         (directory / "filestores.json").write_text(json.dumps({"filestores": [entry]}))
         if origin:
-            hashes = capture_digests(frozen, current.identity["id"])
+            hashes = capture_digests(frozen, current.identity["id"], skip_pages_img)
         else:
             names = {p.name for p in image.iterdir()}
-            if names not in (
-                {"checkpoint.img"},
-                {"checkpoint.img", "pages.img", "pages_meta.img"},
-            ):
+            if not valid_image_names(names, skip_pages_img):
                 raise ValueError("unexpected process image set")
             hashes = {}
             for name in names:
@@ -396,7 +397,7 @@ def publish(cache, frozen, image, output, skip_pages_img=False):
                     for block in iter(lambda: f.read(1 << 20), b""):
                         digest.update(block)
                     hashes[name] = digest.hexdigest()
-        skip_copy = ("pages.img",) if skip_pages_img else ()
+        skip_copy = ("pages.img", "memory-delta.json") if skip_pages_img else ()
         image_dest = output / ".process-images"
         verify_images(image, hashes, image_dest, skip_copy=skip_copy)
         for name in hashes:

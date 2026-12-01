@@ -224,9 +224,17 @@ type RunscConfig struct {
 	// BackgroundRestore lets runsc load remaining memory pages after restore
 	// returns. False preserves synchronous loading.
 	BackgroundRestore bool `toml:"background_restore" json:"backgroundRestore"`
+	// LazyDemandOnly disables eager background page prefetching during restore
+	// so cold memory pages are only faulted on demand (M4). Implies BackgroundRestore.
+	LazyDemandOnly bool `toml:"lazy_demand_only" json:"lazyDemandOnly"`
+	// ExcludeCommittedZeroPages passes --exclude-committed-zero-pages to runsc
+	// checkpoint to omit committed all-zero pages from pages.img.
+	ExcludeCommittedZeroPages bool `toml:"exclude_committed_zero_pages" json:"excludeCommittedZeroPages"`
 	// CASPoolDir is the absolute shared directory storing tenant-scoped immutable
 	// CAS page packs (under tenants/<tenant_hash>/packs/).
 	CASPoolDir string `toml:"cas_pool_dir" json:"casPoolDir"`
+	// MemoryDirtyTracking captures changed application pages for incremental CAS checkpoints.
+	MemoryDirtyTracking bool `toml:"memory_dirty_tracking" json:"memoryDirtyTracking"`
 	// MemoryCASMode selects off (default) or tenant_cas for 4 KiB page-level
 	// deduplication into CASPoolDir.
 	MemoryCASMode string `toml:"memory_cas_mode" json:"memoryCASMode"`

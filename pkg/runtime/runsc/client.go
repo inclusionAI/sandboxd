@@ -83,22 +83,25 @@ func checkpointTenantFromContext(ctx context.Context) string {
 }
 
 type Options struct {
-	ExtraArgs             []string
-	Platform              string
-	FilestoreDir          string
-	OverlayTmpfsSize      string
-	DebugLogPath          string
-	IgnoreCgroups         bool
-	PlatformDevicePath    string
-	CheckpointDirectIO    bool
-	BackgroundRestore     bool
-	ReflinkFilestores     bool
-	IncrementalFilestores bool
-	CASPoolDir            string
-	MemoryCASMode         string
-	MemoryCASCompression  string
-	MaxPacksPerSnapshot   int
-	FilestoreFormat       string
+	ExtraArgs                 []string
+	Platform                  string
+	FilestoreDir              string
+	OverlayTmpfsSize          string
+	DebugLogPath              string
+	IgnoreCgroups             bool
+	PlatformDevicePath        string
+	CheckpointDirectIO        bool
+	LazyDemandOnly            bool
+	ExcludeCommittedZeroPages bool
+	MemoryDirtyTracking       bool
+	BackgroundRestore         bool
+	ReflinkFilestores         bool
+	IncrementalFilestores     bool
+	CASPoolDir                string
+	MemoryCASMode             string
+	MemoryCASCompression      string
+	MaxPacksPerSnapshot       int
+	FilestoreFormat           string
 }
 
 type StartArgs struct {
@@ -290,7 +293,7 @@ func validateExtraArgs(args []string) error {
 			return fmt.Errorf("invalid extra_args entry %q: use --name=value (including booleans)", arg)
 		}
 		switch name {
-		case "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-lazy-restore", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
+		case "--memory-dirty-tracking", "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-lazy-restore", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
 			return fmt.Errorf("extra_args cannot override sandboxd-managed flag %s", name)
 		}
 	}
@@ -418,6 +421,9 @@ func absoluteOverlayDirectory(value string) (string, error) {
 
 func (c *Client) globalArgs() []string {
 	args := []string{"--root", c.RootDir}
+	if c.Options.MemoryDirtyTracking {
+		args = append(args, "--memory-dirty-tracking=write-protect")
+	}
 	if c.Options.Platform != "" {
 		args = append(args, "--platform="+c.Options.Platform)
 	}
@@ -521,6 +527,9 @@ func (c *Client) Checkpoint(
 	if leaveRunning {
 		args = append(args, "--leave-running")
 	}
+	if c.Options.ExcludeCommittedZeroPages {
+		args = append(args, "--exclude-committed-zero-pages")
+	}
 	if state, err := c.hasGenerationState(id); err != nil {
 		return err
 	} else if state {
@@ -605,7 +614,9 @@ func (c *Client) Checkpoint(
 }
 
 type restoreOpts struct {
-	payload filePayload `json:"-"`
+	MemoryGeneration string      `json:"memory_generation,omitempty"`
+	LazyDemandOnly   bool        `json:"lazy_demand_only,omitempty"`
+	payload          filePayload `json:"-"`
 
 	HavePagesFile         bool
 	HaveDeviceFile        bool
@@ -668,7 +679,7 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	if err := callContextWithTimeout(ctx, conn, contMgrSetNetworkArgs, networkArgs, nil, 30*time.Second); err != nil {
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
-	files, havePagesFile, indexedPages, pagesPackCount, err := c.openRestoreFilesForTenant(imagePath, args.TenantID)
+	files, havePagesFile, memoryRefs, err := c.openRestoreFilesForTenant(imagePath, args.TenantID)
 	if err != nil {
 		return fmt.Errorf("open checkpoint files for %s: %w", args.ID, err)
 	}
@@ -691,11 +702,17 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	opts := &restoreOpts{
 		payload:               filePayload{Files: files},
 		HavePagesFile:         havePagesFile,
-		Background:            c.Options.BackgroundRestore,
-		IndexedPages:          indexedPages,
-		PagesPackCount:        pagesPackCount,
+		Background:            c.Options.BackgroundRestore || c.Options.LazyDemandOnly,
+		LazyDemandOnly:        c.Options.LazyDemandOnly,
+		IndexedPages:          memoryRefs != nil,
 		FilestoreCAS:          isFilestoreCAS,
 		FilestoreCASPackCount: len(fsPackFiles),
+	}
+	if memoryRefs != nil {
+		opts.PagesPackCount = len(memoryRefs.Packs)
+		if c.Options.MemoryDirtyTracking {
+			opts.MemoryGeneration = memoryRefs.Generation
+		}
 	}
 	device, err := c.openPlatformDevice()
 	if err != nil {
@@ -770,22 +787,27 @@ func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
 	return nil
 }
 
-func (c *Client) openRestoreFilesForTenant(imagePath, tenantID string) ([]*os.File, bool, bool, int, error) {
+func (c *Client) openRestoreFilesForTenant(imagePath, tenantID string) ([]*os.File, bool, *CASMemoryRefs, error) {
 	directory := filepath.Dir(imagePath)
-	indexFile, packFiles, _, isIndexed, err := OpenIndexedRestoreFiles(c.casCache, directory, c.Options.CASPoolDir, tenantID)
+	indexFile, packFiles, refs, isIndexed, err := OpenIndexedRestoreFiles(c.casCache, directory, c.Options.CASPoolDir, tenantID)
 	if err != nil {
-		return nil, false, false, 0, err
+		return nil, false, nil, err
 	}
 	if !isIndexed {
+		if pending, err := fileExists(filepath.Join(directory, memoryDeltaName)); err != nil {
+			return nil, false, nil, err
+		} else if pending {
+			return nil, false, nil, fmt.Errorf("unpublished memory delta cannot be restored")
+		}
 		files, havePages, err := openRestoreFiles(imagePath)
-		return files, havePages, false, 0, err
+		return files, havePages, nil, err
 	}
 
 	image, err := os.Open(imagePath)
 	if err != nil {
 		_ = indexFile.Close()
 		closeFiles(packFiles)
-		return nil, false, false, 0, fmt.Errorf("open checkpoint image: %w", err)
+		return nil, false, nil, fmt.Errorf("open checkpoint image: %w", err)
 	}
 	metadataPath := filepath.Join(directory, checkpointPagesMetadataName)
 	metadataFile, err := os.Open(metadataPath)
@@ -793,12 +815,12 @@ func (c *Client) openRestoreFilesForTenant(imagePath, tenantID string) ([]*os.Fi
 		_ = image.Close()
 		_ = indexFile.Close()
 		closeFiles(packFiles)
-		return nil, false, false, 0, fmt.Errorf("open checkpoint page metadata %s: %w", metadataPath, err)
+		return nil, false, nil, fmt.Errorf("open checkpoint page metadata %s: %w", metadataPath, err)
 	}
 	files := make([]*os.File, 0, 3+len(packFiles))
 	files = append(files, image, metadataFile, indexFile)
 	files = append(files, packFiles...)
-	return files, true, true, len(packFiles), nil
+	return files, true, refs.Memory, nil
 }
 
 func openRestoreFiles(imagePath string) ([]*os.File, bool, error) {

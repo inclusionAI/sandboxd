@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -235,6 +236,19 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	var parent memoryParent
+	var generation string
+	if c.Options.MemoryDirtyTracking && slices.Contains(args, "--compression=none") {
+		parent, err = c.resolveMemoryParent(state, checkpointTenantFromContext(ctx))
+		if err != nil {
+			return err
+		}
+		generation = uuid.NewString()
+		args = append(args, "--memory-generation="+generation)
+		if parent.refs != nil {
+			args = append(args, "--memory-parent="+parent.refs.Generation)
+		}
+	}
 	args = append(args, "--skip-filestore-pages", "--filestore-snapshot-dir="+frozen, "--image-path", image, id)
 	freeze := exec.CommandContext(ctx, c.Binary, args...)
 	freeze.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
@@ -259,16 +273,21 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 
 	if useCASPages && hasPages {
 		pagesPath := filepath.Join(image, checkpointPagesName)
-		refs, err := PublishMemoryPagesCAS(
-			c.casCache,
-			c.Options.CASPoolDir,
-			tenantID,
-			c.casSessionID,
-			pagesPath,
-			destination,
-			c.Options.MemoryCASCompression,
-			c.Options.MaxPacksPerSnapshot,
-		)
+		var refs *CASRefs
+		if generation != "" {
+			refs, err = c.publishTrackedMemory(image, destination, tenantID, generation, parent)
+		} else {
+			refs, err = PublishMemoryPagesCAS(
+				c.casCache,
+				c.Options.CASPoolDir,
+				tenantID,
+				c.casSessionID,
+				pagesPath,
+				destination,
+				c.Options.MemoryCASCompression,
+				c.Options.MaxPacksPerSnapshot,
+			)
+		}
 		if err != nil {
 			return fmt.Errorf("publish CAS memory pages: %w", err)
 		}

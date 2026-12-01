@@ -265,20 +265,20 @@ func TestLegacyFilestoreToCAS(t *testing.T) {
 	for _, name := range []string{checkpointPagesMetadataName, checkpointPagesName} {
 		require.NoError(t, os.WriteFile(filepath.Join(out, name), []byte(name), 0600))
 	}
-	files, split, indexed, _, err := client.openRestoreFilesForTenant(img, "test")
+	files, split, indexed, err := client.openRestoreFilesForTenant(img, "test")
 	require.NoError(t, err)
 	require.True(t, split)
-	require.False(t, indexed)
+	require.Nil(t, indexed)
 	closeFiles(files)
 	for _, name := range []string{checkpointPagesMetadataName, checkpointPagesName} {
 		require.NoError(t, os.Remove(filepath.Join(out, name)))
 	}
-	files, split, indexed, _, err = client.openRestoreFilesForTenant(img, "test")
+	files, split, indexed, err = client.openRestoreFilesForTenant(img, "test")
 	require.NoError(t, err)
 	require.False(t, split)
-	require.False(t, indexed)
+	require.Nil(t, indexed)
 	closeFiles(files)
-	_, _, _, _, err = client.openRestoreFilesForTenant(img, "wrong")
+	_, _, _, err = client.openRestoreFilesForTenant(img, "wrong")
 	require.Error(t, err)
 	require.NoError(t, os.Remove(baseline))
 	_, err = PublishFilestoreCAS(newTenantCASCache(0), pool, "test", "s", state, frozen, t.TempDir(), "lz4", 4)

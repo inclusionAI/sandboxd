@@ -96,6 +96,9 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if (memoryCASMode == "tenant_cas" || filestoreFormat == "cas-indexed") && !filepath.IsAbs(cfg.RuntimeConfig.Runsc.CASPoolDir) {
 		return nil, fmt.Errorf("configure runsc: tenant_cas / cas-indexed requires absolute cas_pool_dir")
 	}
+	if cfg.RuntimeConfig.Runsc.MemoryDirtyTracking && (platform != "systrap" || memoryCASMode != "tenant_cas" || checkpointMode != "incremental") {
+		return nil, fmt.Errorf("memory_dirty_tracking requires systrap, incremental checkpoints and tenant_cas memory")
+	}
 	maxPacks := cfg.RuntimeConfig.Runsc.MaxPacksPerSnapshot
 	if maxPacks < 0 || maxPacks > 128 {
 		return nil, fmt.Errorf("configure runsc: max_packs_per_snapshot must be in 0..128, got %d", maxPacks)
@@ -124,21 +127,24 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 
 	return &Handler{
 		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:             cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:              platform,
-			FilestoreDir:          cfg.RuntimeConfig.FilestoreDir,
-			OverlayTmpfsSize:      cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:          runscLogPath,
-			IgnoreCgroups:         cfg.DisableCgroup,
-			CheckpointDirectIO:    cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:     cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			ReflinkFilestores:     checkpointMode == "reflink",
-			IncrementalFilestores: checkpointMode == "incremental",
-			CASPoolDir:            cfg.RuntimeConfig.Runsc.CASPoolDir,
-			MemoryCASMode:         memoryCASMode,
-			MemoryCASCompression:  memoryCASCompression,
-			MaxPacksPerSnapshot:   maxPacks,
-			FilestoreFormat:       filestoreFormat,
+			ExtraArgs:                 cfg.RuntimeConfig.Runsc.ExtraArgs,
+			Platform:                  platform,
+			FilestoreDir:              cfg.RuntimeConfig.FilestoreDir,
+			OverlayTmpfsSize:          cfg.RuntimeConfig.OverlayTmpfsSize,
+			DebugLogPath:              runscLogPath,
+			IgnoreCgroups:             cfg.DisableCgroup,
+			CheckpointDirectIO:        cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+			BackgroundRestore:         cfg.RuntimeConfig.Runsc.BackgroundRestore,
+			ReflinkFilestores:         checkpointMode == "reflink",
+			IncrementalFilestores:     checkpointMode == "incremental",
+			CASPoolDir:                cfg.RuntimeConfig.Runsc.CASPoolDir,
+			LazyDemandOnly:            cfg.RuntimeConfig.Runsc.LazyDemandOnly,
+			ExcludeCommittedZeroPages: cfg.RuntimeConfig.Runsc.ExcludeCommittedZeroPages,
+			MemoryDirtyTracking:       cfg.RuntimeConfig.Runsc.MemoryDirtyTracking,
+			MemoryCASMode:             memoryCASMode,
+			MemoryCASCompression:      memoryCASCompression,
+			MaxPacksPerSnapshot:       maxPacks,
+			FilestoreFormat:           filestoreFormat,
 		}),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
