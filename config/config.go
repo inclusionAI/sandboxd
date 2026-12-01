@@ -277,6 +277,8 @@ type FirecrackerConfig struct {
 	// on restore with the matching runtime helper and a private shared directory.
 	SealedCheckpointHelper  string `toml:"sealed_checkpoint_helper" json:"sealedCheckpointHelper"`
 	SealedCheckpointScratch string `toml:"sealed_checkpoint_scratch" json:"sealedCheckpointScratch"`
+	// SealedCheckpointReadonlyScratch is the same scratch directory on a read-only mount.
+	SealedCheckpointReadonlyScratch string `toml:"sealed_checkpoint_readonly_scratch" json:"sealedCheckpointReadonlyScratch"`
 
 	// WritableIOEngine selects Sync, Async, SyncDirect, or AsyncDirect for
 	// the private ext4 disk. Direct engines require a compatible VMM.

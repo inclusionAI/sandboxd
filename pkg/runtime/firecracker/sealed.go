@@ -29,13 +29,17 @@ import (
 var sealedBridge string
 
 func validateSealedConfig(c config.FirecrackerConfig, runtimeName string) error {
-	if c.SealedCheckpointHelper == "" && c.SealedCheckpointScratch == "" {
+	if c.SealedCheckpointHelper == "" && c.SealedCheckpointScratch == "" && c.SealedCheckpointReadonlyScratch == "" {
 		return nil
 	}
 	if runtimeName != config.RuntimeNameFirecracker || c.WritableIOEngine != "Async" || c.WritableCacheType != "Writeback" || c.CheckpointMode != firecrackerCheckpointModeIncremental {
 		return errors.New("sealed checkpoints require hardware Firecracker, Async, Writeback and incremental checkpoint mode")
 	}
-	for _, p := range []string{c.SealedCheckpointHelper, c.SealedCheckpointScratch} {
+	paths := []string{c.SealedCheckpointHelper, c.SealedCheckpointScratch}
+	if c.SealedCheckpointReadonlyScratch != "" {
+		paths = append(paths, c.SealedCheckpointReadonlyScratch)
+	}
+	for _, p := range paths {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
 			return fmt.Errorf("expected absolute sealed checkpoint path, got %q", p)
 		}
@@ -53,6 +57,13 @@ func validateSealedConfig(c config.FirecrackerConfig, runtimeName string) error 
 	}
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return errors.New("sealed_checkpoint_scratch must be a private directory (0700)")
+	}
+	if c.SealedCheckpointReadonlyScratch != "" {
+		f, err := openReadonlyScratch(c.SealedCheckpointReadonlyScratch, c.SealedCheckpointScratch)
+		if err != nil {
+			return err
+		}
+		return f.Close()
 	}
 	return nil
 }
@@ -77,13 +88,19 @@ func verifySealedMapping(pid int, path string) error {
 	if err := unix.Stat(path, &st); err != nil {
 		return err
 	}
+	return verifySealedFileMapping(pid, &st, "rw-s", "drive control file")
+}
+
+// Check the actual mapping before any guest vCPU resumes. Separate JuiceFS
+// clients have different device IDs even when the remote inode is identical.
+func verifySealedFileMapping(pid int, st *unix.Stat_t, perms, purpose string) error {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
 	if err != nil {
 		return err
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 5 || fields[1] != "rw-s" || fields[2] != "00000000" {
+		if len(fields) < 5 || fields[1] != perms || fields[2] != "00000000" {
 			continue
 		}
 		var major, minor uint32
@@ -95,7 +112,7 @@ func verifySealedMapping(pid int, path string) error {
 			return nil
 		}
 	}
-	return errors.New("restored VMM has not mapped the sealed drive control file; a matching Firecracker sealed-block build and Async snapshot are required")
+	return fmt.Errorf("restored VMM has not mapped the expected sealed %s", purpose)
 }
 
 func (h *Handler) sealedPrivateDir(storage string) (string, error) {

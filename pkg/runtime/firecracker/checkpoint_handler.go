@@ -33,6 +33,7 @@ import (
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 // Checkpoint writes a v2 checkpoint directory owned by the caller and keeps
@@ -1038,6 +1039,7 @@ func (handler *Handler) Restore(
 	tPrepared := time.Now()
 	sealed := handler.sealedHelper != "" && artifact.Layout == firecrackerCheckpointLayoutV2Directory && !checkpointHasVirtioFS
 	var checkpointFiles firecrackerCheckpointFiles
+	var readonlyMemory *os.File
 	var memorySize int64
 	if sealed {
 		defer func() {
@@ -1053,7 +1055,38 @@ func (handler *Handler) Restore(
 		if diskLimit == 0 {
 			diskLimit = handler.defaultDisk
 		}
+		var source *os.File
+		if handler.sealedReadonlyScratch != "" {
+			source, err = openSealedSource(artifact.Files.Memory)
+			if err != nil {
+				return err
+			}
+			defer source.Close()
+		}
 		checkpointFiles, memorySize, err = handler.instantiateSealed(ctx, artifact, storageDir, stateDir, diskLimit)
+		if err == nil && source != nil {
+			private, err := handler.sealedPrivateDir(storageDir)
+			if err != nil {
+				return err
+			}
+			root, err := openReadonlyScratch(handler.sealedReadonlyScratch, handler.sealedScratch)
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			readonlyMemory, err = openSealedMemoryView(source, private, root, memorySize)
+			if err != nil {
+				return err
+			}
+			defer readonlyMemory.Close()
+			if err := verifySealedReadOnlyAccess(root, readonlyMemory); err != nil {
+				return err
+			}
+			// The caller may retire the public name after the bridge has pinned it.
+			checkpointFiles.State = filepath.Join(private, "base", firecrackerCheckpointStateName)
+			// Incremental publication and persisted lineage use the writable pin.
+			checkpointFiles.Memory = filepath.Join(private, "base", firecrackerCheckpointMemoryName)
+		}
 	} else {
 		checkpointFiles, memorySize, err = instantiateFirecrackerCheckpoint(
 			ctx,
@@ -1177,10 +1210,14 @@ func (handler *Handler) Restore(
 	}
 	readyCancel()
 	tReady := time.Now()
+	vmmMemory := checkpointFiles.Memory
+	if readonlyMemory != nil {
+		vmmMemory = readonlyMemory.Name()
+	}
 	if err := api.loadSnapshotRunning(
 		startupCtx,
 		checkpointFiles.State,
-		checkpointFiles.Memory,
+		vmmMemory,
 		filepath.Join(storageDir, firecrackerVirtioFSMemory),
 		startConfig.Network.Interface.Name,
 		vsockPath,
@@ -1193,6 +1230,15 @@ func (handler *Handler) Restore(
 	if sealed {
 		if err := verifySealedMapping(command.Process.Pid, filepath.Join(storageDir, "sealed", "epochs")); err != nil {
 			return err
+		}
+		if readonlyMemory != nil {
+			var expected unix.Stat_t
+			if err := unix.Fstat(int(readonlyMemory.Fd()), &expected); err != nil {
+				return err
+			}
+			if err := verifySealedFileMapping(command.Process.Pid, &expected, "rw-p", "read-only RAM pin"); err != nil {
+				return err
+			}
 		}
 		if err := api.resume(startupCtx); err != nil {
 			return err

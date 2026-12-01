@@ -651,6 +651,23 @@ sealed_checkpoint_scratch = "/juicefs/private/sandboxd-publisher"
 
 Install the matched VMM, its trusted coordinator, Python 3.10+ and libatomic on the host. The scratch directory must already exist, be mode 0700, and be reserved for sandboxd. Use the same writable JuiceFS mount for scratch, source and output directories; keep public checkpoint directories outside scratch. Keep live filestore storage on reflink-enabled local XFS. For an existing deployment, stage and qualify the matching release bundle first. The runtime checks the control-file mapping while the restored VM is paused so an older VMM cannot silently boot with an empty local disk.
 
+To isolate RAM reads from the writable publisher, run two JuiceFS clients for the same volume in the daemon and VMM mount namespace. For example, mount the publisher at `/juicefs`, then mount the independent reader and configure the two views of the existing private directory:
+
+```sh
+juicefs mount --read-only -d "$JFS_META_URL" /juicefs-ro
+```
+
+```toml
+[plugin.runtime.firecracker]
+# In addition to the sealed settings above:
+sealed_checkpoint_scratch = "/juicefs/private/sandboxd-publisher"
+sealed_checkpoint_readonly_scratch = "/juicefs-ro/private/sandboxd-publisher"
+```
+
+The clients must expose the same remote inode numbers on different filesystem devices. A read-only bind of the publisher is rejected because its client can still compact data on reads. Some JuiceFS versions report a writable kernel mount with `--read-only`. In this case sandboxd checks that the client rejects a write-only open of the existing private RAM pin with `EROFS`; the check does not create, truncate, or write the file. Keep both mounts stable while restored sandboxes are live. Only sealed v2 RAM restoration uses the reader. The VMM loads vmstate from its private writable pin, so removing the public name after pinning leaves the restore input available. Publication, later checkpoints, the disk lower and cleanup use the writable mount. Omitting the option preserves single-mount behavior.
+
+For a frequently restored generation, operators can compact its published memory file on a separate writable maintenance client with `juicefs compact --threads 1 /juicefs-maint/public/G1/memory`. Set any `--upload-limit` and `--download-limit` on that maintenance client and schedule compaction outside latency-sensitive captures and restores.
+
 Use the ordinary Restore and Checkpoint RPCs. Leave the snapshot type empty to select KVM Diff on a sealed drive. With leave-running set, the handler drains the device and saves RAM diff and vmstate locally while paused, cuts to a prepared upper, resumes and releases the guest checkpoint handoff, then runs the reference worker to merge local ranges and publish in parallel. The RPC waits until the complete disk, RAM and vmstate are exported and the v2 manifest has been written. A stopping capture keeps the guest paused until commit and then stops it. Each exported directory can be restored independently with a sandboxd reader that accepts the Diff manifest type.
 
 Sandboxd pins the baseline in a per-attempt private shared directory, keeps the previous generation available for replay, and creates separate exported inodes with same-mount copy_file_range. Removing a public output does not detach B's publishing parent. The VMM has read-only access to the lower file. Local XFS holds the active uppers, cumulative merge slots and captured RAM diff. Deleting the sandbox reclaims the private workspace and shared scratch; public checkpoint directories are caller-owned. Keep the configured scratch root stable while sandboxes exist.

@@ -225,24 +225,25 @@ type Handler struct {
 	checkpointCgroup    string
 	checkpointMemoryMax int64
 
-	sealedHelper      string
-	sealedScratch     string
-	writableIOEngine  string
-	writableCacheType string
-	binary            string
-	sandboxRoot       string
-	storageRoot       string
-	runtimeRoot       string
-	kernelPath        string
-	initrdPath        string
-	kernelArgs        string
-	kvmDevice         string
-	defaultVCPUs      uint32
-	defaultMem        uint32
-	defaultDisk       uint64
-	ociLoader         runtimecore.OciLoader
-	virtiofsdPath     string
-	virtioFSEnabled   bool
+	sealedHelper          string
+	sealedScratch         string
+	sealedReadonlyScratch string
+	writableIOEngine      string
+	writableCacheType     string
+	binary                string
+	sandboxRoot           string
+	storageRoot           string
+	runtimeRoot           string
+	kernelPath            string
+	initrdPath            string
+	kernelArgs            string
+	kvmDevice             string
+	defaultVCPUs          uint32
+	defaultMem            uint32
+	defaultDisk           uint64
+	ociLoader             runtimecore.OciLoader
+	virtiofsdPath         string
+	virtioFSEnabled       bool
 
 	mu        sync.RWMutex
 	instances map[string]*firecrackerInstance
@@ -454,6 +455,7 @@ func NewHandlerForRuntime(
 		runtimeRoot:            firecrackerproto.HostRuntimeRoot,
 		sealedHelper:           firecrackerConfig.SealedCheckpointHelper,
 		sealedScratch:          firecrackerConfig.SealedCheckpointScratch,
+		sealedReadonlyScratch:  firecrackerConfig.SealedCheckpointReadonlyScratch,
 		writableIOEngine:       firecrackerConfig.WritableIOEngine,
 		writableCacheType:      firecrackerConfig.WritableCacheType,
 		kernelPath:             firecrackerConfig.KernelImagePath,
