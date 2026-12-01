@@ -40,6 +40,45 @@ func TestManagedRegistryAuthUsesSharedParser(t *testing.T) {
 	}
 }
 
+func TestManagedDockerAuthsSelectsOnlyConfiguredRegistries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(path, []byte(`{"auths":{"publish.test":{"auth":"publisher"},"source.test":{"auth":"reader"},"unused.test":{"auth":"unused"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	profile := config.ManagedRuntimeProfile{Registry: "publish.test", RegistryAuthFile: path}
+	auths, err := managedDockerAuths(profile)
+	if err != nil || len(auths) != 1 || auths["publish.test"]["auth"] != "publisher" {
+		t.Fatalf("publication-only config: %v", err)
+	}
+	original := profileFingerprint(profile)
+	profile.SourceRegistryAuthFiles = map[string]string{"source.test": path}
+	auths, err = managedDockerAuths(profile)
+	if err != nil || len(auths) != 2 || auths["publish.test"]["auth"] != "publisher" || auths["source.test"]["auth"] != "reader" {
+		t.Fatalf("explicit source config: %v", err)
+	}
+	if profileFingerprint(profile) != original {
+		t.Fatal("source authentication changed the checkpoint fingerprint")
+	}
+}
+
+func TestManagedDockerAuthsRejectsInvalidSources(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(path, []byte(`{"publish.test":{"auth":"publisher"},"source.test":{"auth":"reader"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []map[string]string{
+		{"publish.test": path},
+		{"source.test/team": path},
+		{"source.test": "relative.json"},
+		{"missing.test": path},
+	} {
+		profile := config.ManagedRuntimeProfile{Registry: "publish.test", RegistryAuthFile: path, SourceRegistryAuthFiles: source}
+		if auths, err := managedDockerAuths(profile); err == nil || auths != nil {
+			t.Fatal("invalid source produced build credentials")
+		}
+	}
+}
+
 func TestManagedProfileAuthorizationPrecedesFilesystemChanges(t *testing.T) {
 	h := managedTestService(t)
 	_, err := h.prepareManagedRuntime(context.Background(), &runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "other"}}, "")

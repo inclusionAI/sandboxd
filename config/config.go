@@ -64,17 +64,19 @@ type ManagedRuntimeConfig struct {
 }
 
 type ManagedRuntimeProfile struct {
-	Image            string   `toml:"image" json:"image"`
-	BootstrapRoot    string   `toml:"bootstrap_root" json:"bootstrapRoot"`
-	Registry         string   `toml:"registry" json:"registry"`
-	RepositoryPrefix string   `toml:"repository_prefix" json:"repositoryPrefix"`
-	RegistryAuthFile string   `toml:"registry_auth_file" json:"registryAuthFile"`
-	RegistryInsecure bool     `toml:"registry_insecure" json:"registryInsecure"`
-	BuildkitEndpoint string   `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
-	ProviderURL      string   `toml:"provider_url" json:"providerURL"`
-	AllowedTenants   []string `toml:"allowed_tenants" json:"allowedTenants"`
-	WritableMB       int      `toml:"writable_mb" json:"writableMB"`
-	MinimumRootMB    int      `toml:"minimum_root_mb" json:"minimumRootMB"`
+	Image            string `toml:"image" json:"image"`
+	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
+	Registry         string `toml:"registry" json:"registry"`
+	RepositoryPrefix string `toml:"repository_prefix" json:"repositoryPrefix"`
+	RegistryAuthFile string `toml:"registry_auth_file" json:"registryAuthFile"`
+	// SourceRegistryAuthFiles maps exact source Registry authorities to dedicated pull credential files.
+	SourceRegistryAuthFiles map[string]string `toml:"source_registry_auth_files" json:"sourceRegistryAuthFiles,omitempty"`
+	RegistryInsecure        bool              `toml:"registry_insecure" json:"registryInsecure"`
+	BuildkitEndpoint        string            `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
+	ProviderURL             string            `toml:"provider_url" json:"providerURL"`
+	AllowedTenants          []string          `toml:"allowed_tenants" json:"allowedTenants"`
+	WritableMB              int               `toml:"writable_mb" json:"writableMB"`
+	MinimumRootMB           int               `toml:"minimum_root_mb" json:"minimumRootMB"`
 }
 
 // MinimumStorageMB includes the private image upper and a usable root layer.

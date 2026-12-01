@@ -72,9 +72,9 @@ func managedProfileSelection(request *runtime.StartRequest) (string, error) {
 }
 
 func profileFingerprint(profile config.ManagedRuntimeProfile) string {
-	// Authorization is checked against current policy before compatibility.
-	// Adding/reordering tenants must not invalidate another tenant's snapshot.
+	// Access policy for fresh collections does not change the saved runtime layout.
 	profile.AllowedTenants = nil
+	profile.SourceRegistryAuthFiles = nil
 	data, _ := json.Marshal(profile)
 	value := sha256.Sum256(data)
 	return hex.EncodeToString(value[:])
@@ -87,6 +87,26 @@ func managedRegistryAuth(path, host string) (string, error) {
 		return "", fmt.Errorf("managed Registry credential is unavailable")
 	}
 	return auths[host].Auth, nil
+}
+
+func managedDockerAuths(profile config.ManagedRuntimeProfile) (map[string]map[string]string, error) {
+	publishAuth, err := managedRegistryAuth(profile.RegistryAuthFile, profile.Registry)
+	if err != nil {
+		return nil, err
+	}
+	auths := map[string]map[string]string{profile.Registry: {"auth": publishAuth}}
+	for host, path := range profile.SourceRegistryAuthFiles {
+		registry, err := name.NewRegistry(host, name.StrictValidation)
+		if err != nil || registry.Name() != host || host == profile.Registry || !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("invalid managed source Registry configuration")
+		}
+		auth, err := managedRegistryAuth(path, host)
+		if err != nil {
+			return nil, fmt.Errorf("managed source Registry credential is unavailable for %q", host)
+		}
+		auths[host] = map[string]string{"auth": auth}
+	}
+	return auths, nil
 }
 
 func writePrivateJSON(path string, value any, mode os.FileMode) error {
@@ -276,7 +296,7 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			rollback()
 			return nil, err
 		}
-		auth, err := managedRegistryAuth(profile.RegistryAuthFile, profile.Registry)
+		auths, err := managedDockerAuths(profile)
 		if err != nil {
 			rollback()
 			return nil, err
@@ -290,7 +310,7 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			rollback()
 			return nil, err
 		}
-		if err := writePrivateJSON(filepath.Join(guest, "docker-config.json"), map[string]any{"auths": map[string]any{profile.Registry: map[string]string{"auth": auth}}}, 0400); err != nil {
+		if err := writePrivateJSON(filepath.Join(guest, "docker-config.json"), map[string]any{"auths": auths}, 0400); err != nil {
 			rollback()
 			return nil, err
 		}
