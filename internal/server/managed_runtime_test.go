@@ -80,7 +80,7 @@ func TestManagedDockerAuthsSelectsOnlyConfiguredRegistries(t *testing.T) {
 
 func TestManagedDockerAuthsRejectsInvalidSources(t *testing.T) {
 	auth := base64.StdEncoding.EncodeToString([]byte("publisher:test-password"))
-	path := writeManagedAuthFixture(t, fmt.Sprintf(`{"publish.test":{"auth":%q}}`, auth))
+	path := writeManagedAuthFixture(t, fmt.Sprintf(`{"publish.test":{"auth":%q},"repo.test/team":{"auth":%q}}`, auth, auth))
 	for _, tc := range []struct {
 		host, path, message string
 	}{
@@ -89,6 +89,7 @@ func TestManagedDockerAuthsRejectsInvalidSources(t *testing.T) {
 		{"https://index.docker.io/v1/", path, "invalid managed source Registry configuration"},
 		{"source.test", "relative.json", "invalid managed source Registry configuration"},
 		{"missing.test", path, "credential is unavailable"},
+		{"repo.test", path, "credential is unavailable"},
 	} {
 		profile := config.ManagedRuntimeProfile{
 			Registry: "publish.test", RegistryAuthFile: path,
@@ -101,6 +102,7 @@ func TestManagedDockerAuthsRejectsInvalidSources(t *testing.T) {
 }
 
 func TestManagedDockerAuthsUseBuildxDockerHubKey(t *testing.T) {
+	t.Setenv("DOCKER_AUTH_CONFIG", "")
 	const buildxDockerHubKey = "https://index.docker.io/v1/"
 	publisher := base64.StdEncoding.EncodeToString([]byte("publisher:test-password"))
 	publishPath := writeManagedAuthFixture(t, fmt.Sprintf(`{"publish.test":{"auth":%q}}`, publisher))
@@ -138,26 +140,43 @@ func TestManagedDockerAuthsUseBuildxDockerHubKey(t *testing.T) {
 	}
 }
 
-func TestManagedDockerAuthsMatchDockerHubLoginAfterRotation(t *testing.T) {
-	const buildxDockerHubKey = "https://index.docker.io/v1/"
-	current := base64.StdEncoding.EncodeToString([]byte("current:new-test-token"))
+func TestManagedDockerAuthsMatchDockerLoginAfterRotation(t *testing.T) {
+	t.Setenv("DOCKER_AUTH_CONFIG", "")
+	const publisher = "builds.example.test"
+	const source = "harbor.example.test"
+	const sourceWithPort = source + ":5443"
+	logins := []struct {
+		key, legacyKey, username string
+	}{
+		{publisher, "https://" + publisher + "/v1/", "publisher"},
+		{source, "https://" + source + "/v1/", "reader"},
+		{sourceWithPort, "https://" + sourceWithPort + "/v1/", "reader-with-port"},
+		{"https://index.docker.io/v1/", "index.docker.io", "hub-reader"},
+	}
+	entries := make(map[string]map[string]string)
 	legacy := base64.StdEncoding.EncodeToString([]byte("legacy:old-test-token"))
-	input := fmt.Sprintf(`{"auths":{%q:{"auth":%q},"index.docker.io":{"auth":%q}}}`, buildxDockerHubKey, current, legacy)
-	sourceCfg, err := dockerconfig.LoadFromReader(strings.NewReader(input))
+	for _, login := range logins {
+		current := base64.StdEncoding.EncodeToString([]byte(login.username + ":new-test-token"))
+		entries[login.key] = map[string]string{"auth": current}
+		entries[login.legacyKey] = map[string]string{"auth": legacy}
+	}
+	input, err := json.Marshal(map[string]any{"auths": entries})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := sourceCfg.GetAuthConfig(buildxDockerHubKey)
-	if err != nil || want.Username != "current" {
-		t.Fatal("fixture did not select the current Docker Hub login")
+	operator, err := dockerconfig.LoadFromReader(bytes.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	publisher := base64.StdEncoding.EncodeToString([]byte("publisher:test-password"))
+	path := writeManagedAuthFixture(t, string(input))
 	profile := config.ManagedRuntimeProfile{
-		Registry:         "publish.test",
-		RegistryAuthFile: writeManagedAuthFixture(t, fmt.Sprintf(`{"publish.test":{"auth":%q}}`, publisher)),
+		Registry:         publisher,
+		RegistryAuthFile: path,
 		SourceRegistryAuthFiles: map[string]string{
-			"index.docker.io": writeManagedAuthFixture(t, input),
+			source:            path,
+			sourceWithPort:    path,
+			"index.docker.io": path,
 		},
 	}
 	auths, err := managedDockerAuths(profile)
@@ -172,9 +191,17 @@ func TestManagedDockerAuthsMatchDockerHubLoginAfterRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := generated.GetAuthConfig(buildxDockerHubKey)
-	if err != nil || got.Username != want.Username || got.Password != want.Password {
-		t.Fatal("managed build did not select the same Docker Hub login as Docker CLI")
+	for _, login := range logins {
+		t.Run(login.username, func(t *testing.T) {
+			want, err := operator.GetAuthConfig(login.key)
+			if err != nil || want.Username != login.username {
+				t.Fatal("operator config did not select the current login")
+			}
+			got, err := generated.GetAuthConfig(login.key)
+			if err != nil || got.Username != want.Username || got.Password != want.Password {
+				t.Fatal("managed build did not select the same login as Docker CLI")
+			}
+		})
 	}
 }
 
@@ -198,20 +225,25 @@ func TestManagedDockerAuthsRejectDuplicateDockerHubAuthorities(t *testing.T) {
 	}
 }
 
-func TestManagedRuntimeRejectsMalformedSourceCredentialsBeforeCreatingCollection(t *testing.T) {
+func TestManagedRuntimeRejectsInvalidSourceCredentialsBeforeCreatingCollection(t *testing.T) {
 	publisher := base64.StdEncoding.EncodeToString([]byte("publisher:test-password"))
-	for _, auth := range []string{
-		"invalid-base64",
-		base64.StdEncoding.EncodeToString([]byte("missing-separator")),
-		base64.StdEncoding.EncodeToString([]byte(":missing-user")),
+	legacy := base64.StdEncoding.EncodeToString([]byte("legacy:old-test-token"))
+	const malformed = "base64-encoded username:password"
+	for _, tc := range []struct {
+		auth, message string
+	}{
+		{"", "credential is unavailable"},
+		{"invalid-base64", malformed},
+		{base64.StdEncoding.EncodeToString([]byte("missing-separator")), malformed},
+		{base64.StdEncoding.EncodeToString([]byte(":missing-user")), malformed},
 	} {
 		path := writeManagedAuthFixture(t, fmt.Sprintf(
-			`{"auths":{"publish.test":{"auth":%q},"source.test":{"auth":%q}}}`, publisher, auth))
+			`{"auths":{"publish.test":{"auth":%q},"harbor.test":{"auth":%q},"https://harbor.test/v1/":{"auth":%q}}}`, publisher, tc.auth, legacy))
 		h := managedTestService(t)
 		profile := h.config.ManagedRuntimeProfiles["compose-v1"]
 		profile.Registry = "publish.test"
 		profile.RegistryAuthFile = path
-		profile.SourceRegistryAuthFiles = map[string]string{"source.test": path}
+		profile.SourceRegistryAuthFiles = map[string]string{"harbor.test": path}
 		h.config.ManagedRuntimeProfiles["compose-v1"] = profile
 
 		request := &runtime.StartRequest{
@@ -225,11 +257,13 @@ func TestManagedRuntimeRejectsMalformedSourceCredentialsBeforeCreatingCollection
 			cleanup()
 			t.Fatal("invalid credentials created a managed runtime")
 		}
-		if err == nil || !strings.Contains(err.Error(), "base64-encoded username:password") {
-			t.Fatal("malformed source credential was not rejected")
+		if err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Fatalf("invalid source credential did not yield %q", tc.message)
 		}
-		if strings.Contains(err.Error(), auth) || strings.Contains(err.Error(), publisher) {
-			t.Fatal("validation error exposed a credential")
+		for _, value := range []string{tc.auth, publisher, legacy} {
+			if value != "" && strings.Contains(err.Error(), value) {
+				t.Fatal("validation error exposed a credential")
+			}
 		}
 		for _, part := range []string{"collections", "guests", "records"} {
 			entries, err := os.ReadDir(filepath.Join(h.config.ManagedRuntimeRoot, part))

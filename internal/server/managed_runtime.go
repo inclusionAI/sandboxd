@@ -93,10 +93,9 @@ func managedDockerConfigKey(host string) string {
 }
 
 func managedRegistryAuth(path, host string) (string, error) {
+	exactKey := managedDockerConfigKey(host)
 	fallbackKeys := []string{host}
-	var exactKey string
-	if managedDockerConfigKey(host) == authn.DefaultAuthKey {
-		exactKey = authn.DefaultAuthKey
+	if exactKey == authn.DefaultAuthKey {
 		fallbackKeys = dockerHubAuthorities
 	}
 	entry, err := registryauth.LoadEntry(path, exactKey, fallbackKeys...)
