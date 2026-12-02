@@ -33,21 +33,58 @@ type Config map[string]Entry
 
 // Load reads and parses a registry auths file.
 func Load(path string) (Config, error) {
+	entries, err := loadEntries(path)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeEntries(entries), nil
+}
+
+// LoadEntry matches exactKey against the file's original keys. If it is
+// absent or unspecified, it tries normalized fallback keys in order.
+func LoadEntry(path, exactKey string, fallbackKeys ...string) (Entry, error) {
+	entries, err := loadEntries(path)
+	if err != nil {
+		return Entry{}, err
+	}
+	if exactKey != "" {
+		if entry, ok := entries[exactKey]; ok {
+			return entry, nil
+		}
+	}
+	auths := normalizeEntries(entries)
+	for _, key := range fallbackKeys {
+		if entry := auths[key]; entry.Auth != "" {
+			return entry, nil
+		}
+	}
+	return Entry{}, nil
+}
+
+func loadEntries(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read registry auths file: %w", err)
 	}
-	cfg, err := Parse(data)
+	entries, err := parseEntries(data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse registry auths file: %w", err)
 	}
-	return cfg, nil
+	return entries, nil
 }
 
 // Parse supports both:
 // 1) flat format: {"registry.host": {"Auth": "..."}}
 // 2) docker config format: {"auths": {"registry.host": {"auth": "..."}}}
 func Parse(data []byte) (Config, error) {
+	entries, err := parseEntries(data)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeEntries(entries), nil
+}
+
+func parseEntries(data []byte) (Config, error) {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(data, &root); err != nil {
 		return nil, err
@@ -66,6 +103,18 @@ func Parse(data []byte) (Config, error) {
 	}
 
 	result := make(Config, len(entries))
+	for key, raw := range entries {
+		entry, err := parseEntry(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid auth entry for %q: %w", key, err)
+		}
+		result[key] = entry
+	}
+	return result, nil
+}
+
+func normalizeEntries(entries Config) Config {
+	result := make(Config, len(entries))
 	keys := make([]string, 0, len(entries))
 	for key := range entries {
 		keys = append(keys, key)
@@ -73,16 +122,12 @@ func Parse(data []byte) (Config, error) {
 	sort.Strings(keys)
 
 	for _, key := range keys {
-		entry, err := parseEntry(entries[key])
-		if err != nil {
-			return nil, fmt.Errorf("invalid auth entry for %q: %w", key, err)
-		}
-
 		normalizedKey := normalizeKey(key)
 		if normalizedKey == "" {
 			continue
 		}
 
+		entry := entries[key]
 		// Keep non-empty auth when multiple keys normalize to the same target.
 		if prev, ok := result[normalizedKey]; ok && prev.Auth != "" && entry.Auth == "" {
 			continue
@@ -90,7 +135,7 @@ func Parse(data []byte) (Config, error) {
 		result[normalizedKey] = entry
 	}
 
-	return result, nil
+	return result
 }
 
 type rawEntry struct {

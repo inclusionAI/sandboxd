@@ -14,7 +14,11 @@
 
 package registryauth
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestParseFlatFormat(t *testing.T) {
 	data := []byte(`{
@@ -75,5 +79,33 @@ func TestParseDockerURLKeyNormalization(t *testing.T) {
 	}
 	if got := auths["registry.example.com/demo/image"].Auth; got != "repo-auth" {
 		t.Fatalf("auths[normalized repo].Auth = %q, want %q", got, "repo-auth")
+	}
+}
+
+func TestLoadEntryPrefersExactKeyOverNormalizedFallback(t *testing.T) {
+	const exactKey = "https://index.docker.io/v1/"
+	const host = "index.docker.io"
+	for _, tc := range []struct {
+		name, extra, want string
+	}{
+		{"current login", `,"https://index.docker.io/v1/":{"auth":"current"}`, "current"},
+		{"empty login", `,"https://index.docker.io/v1/":{}`, ""},
+		{"legacy fallback", "", "legacy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			data := `{"auths":{"index.docker.io":{"auth":"legacy"}` + tc.extra + `}}`
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := LoadEntry(path, exactKey, host)
+			if err != nil || entry.Auth != tc.want {
+				t.Fatalf("unexpected preferred entry: %v", err)
+			}
+			normalized, err := Load(path)
+			if err != nil || normalized[host].Auth != "legacy" {
+				t.Fatalf("normalized caller behavior changed: %v", err)
+			}
+		})
 	}
 }

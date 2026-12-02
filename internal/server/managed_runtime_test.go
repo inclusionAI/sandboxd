@@ -138,6 +138,46 @@ func TestManagedDockerAuthsUseBuildxDockerHubKey(t *testing.T) {
 	}
 }
 
+func TestManagedDockerAuthsMatchDockerHubLoginAfterRotation(t *testing.T) {
+	const buildxDockerHubKey = "https://index.docker.io/v1/"
+	current := base64.StdEncoding.EncodeToString([]byte("current:new-test-token"))
+	legacy := base64.StdEncoding.EncodeToString([]byte("legacy:old-test-token"))
+	input := fmt.Sprintf(`{"auths":{%q:{"auth":%q},"index.docker.io":{"auth":%q}}}`, buildxDockerHubKey, current, legacy)
+	sourceCfg, err := dockerconfig.LoadFromReader(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := sourceCfg.GetAuthConfig(buildxDockerHubKey)
+	if err != nil || want.Username != "current" {
+		t.Fatal("fixture did not select the current Docker Hub login")
+	}
+
+	publisher := base64.StdEncoding.EncodeToString([]byte("publisher:test-password"))
+	profile := config.ManagedRuntimeProfile{
+		Registry:         "publish.test",
+		RegistryAuthFile: writeManagedAuthFixture(t, fmt.Sprintf(`{"publish.test":{"auth":%q}}`, publisher)),
+		SourceRegistryAuthFiles: map[string]string{
+			"index.docker.io": writeManagedAuthFixture(t, input),
+		},
+	}
+	auths, err := managedDockerAuths(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{"auths": auths})
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := dockerconfig.LoadFromReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := generated.GetAuthConfig(buildxDockerHubKey)
+	if err != nil || got.Username != want.Username || got.Password != want.Password {
+		t.Fatal("managed build did not select the same Docker Hub login as Docker CLI")
+	}
+}
+
 func TestManagedDockerAuthsRejectDuplicateDockerHubAuthorities(t *testing.T) {
 	auth := base64.StdEncoding.EncodeToString([]byte("publisher:test-password"))
 	path := writeManagedAuthFixture(t, fmt.Sprintf(`{"https://index.docker.io/v1/":{"auth":%q},"publish.test":{"auth":%q}}`, auth, auth))

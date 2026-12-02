@@ -35,7 +35,7 @@ const managedCheckpointFile = "managed-runtime.json"
 var managedName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var managedID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-// The shared auth parser normalizes Docker Hub's login URL to index.docker.io.
+// These are the normalized fallbacks when the standard login key is absent.
 var dockerHubAuthorities = []string{name.DefaultRegistry, "docker.io", "registry-1.docker.io"}
 
 type managedRecord struct {
@@ -93,20 +93,15 @@ func managedDockerConfigKey(host string) string {
 }
 
 func managedRegistryAuth(path, host string) (string, error) {
-	auths, err := registryauth.Load(path)
-	if err != nil {
-		return "", errors.New("managed Registry credential is unavailable")
-	}
-	auth := auths[host].Auth
+	fallbackKeys := []string{host}
+	var exactKey string
 	if managedDockerConfigKey(host) == authn.DefaultAuthKey {
-		for _, authority := range dockerHubAuthorities {
-			if candidate := auths[authority].Auth; candidate != "" {
-				auth = candidate
-				break
-			}
-		}
+		exactKey = authn.DefaultAuthKey
+		fallbackKeys = dockerHubAuthorities
 	}
-	if auth == "" {
+	entry, err := registryauth.LoadEntry(path, exactKey, fallbackKeys...)
+	auth := entry.Auth
+	if err != nil || auth == "" {
 		return "", errors.New("managed Registry credential is unavailable")
 	}
 	decoded, err := base64.StdEncoding.DecodeString(auth)
