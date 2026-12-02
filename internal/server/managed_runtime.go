@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
@@ -32,6 +34,9 @@ const managedCheckpointFile = "managed-runtime.json"
 
 var managedName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var managedID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+// These are the normalized fallbacks when the standard login key is absent.
+var dockerHubAuthorities = []string{name.DefaultRegistry, "docker.io", "registry-1.docker.io"}
 
 type managedRecord struct {
 	LifecycleVersion int    `json:"lifecycle_version,omitempty"`
@@ -72,21 +77,62 @@ func managedProfileSelection(request *runtime.StartRequest) (string, error) {
 }
 
 func profileFingerprint(profile config.ManagedRuntimeProfile) string {
-	// Authorization is checked against current policy before compatibility.
-	// Adding/reordering tenants must not invalidate another tenant's snapshot.
+	// Access policy for fresh collections does not change the saved runtime layout.
 	profile.AllowedTenants = nil
+	profile.SourceRegistryAuthFiles = nil
 	data, _ := json.Marshal(profile)
 	value := sha256.Sum256(data)
 	return hex.EncodeToString(value[:])
 }
 
-func managedRegistryAuth(path, host string) (string, error) {
-	auths, err := registryauth.Load(path)
-	if err != nil || auths[host].Auth == "" {
-		// Do not expose file contents or credentials in admission failures.
-		return "", fmt.Errorf("managed Registry credential is unavailable")
+func managedDockerConfigKey(host string) string {
+	if slices.Contains(dockerHubAuthorities, host) {
+		return authn.DefaultAuthKey
 	}
-	return auths[host].Auth, nil
+	return host
+}
+
+func managedRegistryAuth(path, host string) (string, error) {
+	exactKey := managedDockerConfigKey(host)
+	fallbackKeys := []string{host}
+	if exactKey == authn.DefaultAuthKey {
+		fallbackKeys = dockerHubAuthorities
+	}
+	entry, err := registryauth.LoadEntry(path, exactKey, fallbackKeys...)
+	auth := entry.Auth
+	if err != nil || auth == "" {
+		return "", errors.New("managed Registry credential is unavailable")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(auth)
+	username, _, ok := strings.Cut(string(decoded), ":")
+	if err != nil || !ok || username == "" {
+		// The Docker CLI would reject the entire config. Keep the error secret-free.
+		return "", errors.New("managed Registry credential must be base64-encoded username:password")
+	}
+	return auth, nil
+}
+
+func managedDockerAuths(profile config.ManagedRuntimeProfile) (map[string]map[string]string, error) {
+	publishAuth, err := managedRegistryAuth(profile.RegistryAuthFile, profile.Registry)
+	if err != nil {
+		return nil, err
+	}
+	auths := map[string]map[string]string{managedDockerConfigKey(profile.Registry): {"auth": publishAuth}}
+	for host, path := range profile.SourceRegistryAuthFiles {
+		if _, err := name.NewRegistry(host, name.StrictValidation); err != nil || !filepath.IsAbs(path) {
+			return nil, errors.New("invalid managed source Registry configuration")
+		}
+		key := managedDockerConfigKey(host)
+		if _, exists := auths[key]; exists {
+			return nil, fmt.Errorf("managed source Registry %q is already configured", host)
+		}
+		auth, err := managedRegistryAuth(path, host)
+		if err != nil {
+			return nil, fmt.Errorf("managed source Registry %q: %w", host, err)
+		}
+		auths[key] = map[string]string{"auth": auth}
+	}
+	return auths, nil
 }
 
 func writePrivateJSON(path string, value any, mode os.FileMode) error {
@@ -219,6 +265,10 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			}
 		}
 	} else {
+		auths, err := managedDockerAuths(profile)
+		if err != nil {
+			return nil, err
+		}
 		var identity [16]byte
 		var secret [32]byte
 		if _, err := rand.Read(identity[:]); err != nil {
@@ -276,11 +326,6 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			rollback()
 			return nil, err
 		}
-		auth, err := managedRegistryAuth(profile.RegistryAuthFile, profile.Registry)
-		if err != nil {
-			rollback()
-			return nil, err
-		}
 		profileData := map[string]any{"registry": profile.Registry, "registry_insecure": profile.RegistryInsecure, "prefix": prefix + "/" + id, "endpoint": profile.BuildkitEndpoint, "builder": "akernel-remote", "provider": profile.ProviderURL, "token_file": "/run/akernel-build/token", "plan": "/opt/akernel-images/.metadata/plan.json", "writable_mb": profile.WritableMB}
 		if err := writePrivateJSON(filepath.Join(guest, "profile.json"), profileData, 0400); err != nil {
 			rollback()
@@ -290,7 +335,7 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			rollback()
 			return nil, err
 		}
-		if err := writePrivateJSON(filepath.Join(guest, "docker-config.json"), map[string]any{"auths": map[string]any{profile.Registry: map[string]string{"auth": auth}}}, 0400); err != nil {
+		if err := writePrivateJSON(filepath.Join(guest, "docker-config.json"), map[string]any{"auths": auths}, 0400); err != nil {
 			rollback()
 			return nil, err
 		}
