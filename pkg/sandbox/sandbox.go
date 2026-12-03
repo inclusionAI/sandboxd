@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"strings"
+	"sync/atomic"
 	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
@@ -35,6 +36,8 @@ type Sandbox struct {
 	PATH string
 	// Captured before the attempt is published, while its cgroup is owned.
 	oomEvent <-chan struct{}
+	// Retirement belongs to this object, not its reusable ID or directory path.
+	retiring atomic.Bool
 }
 
 type EventType string

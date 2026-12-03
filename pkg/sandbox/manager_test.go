@@ -787,7 +787,8 @@ func TestCleanSandboxRoot(t *testing.T) {
 	id := "test-sandbox-id"
 
 	m := &Manager{
-		root: root,
+		root:      root,
+		sandboxes: cmap.New[*Sandbox](),
 	}
 
 	rootPath := filepath.Join(root, id)

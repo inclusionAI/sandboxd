@@ -347,6 +347,16 @@ func (m *Manager) housekeeping() {
 		}
 
 		if err := m.reconcileStatus(id, sb, cstates[runtimeSandboxKey{owner, id}], polled[owner]); err != nil {
+			// Direct rollback cleanup can unlink a temporary status file after
+			// the root check. Keep real persistence errors visible for live objects.
+			if errors.Is(err, os.ErrNotExist) {
+				if sb.retiring.Load() {
+					continue
+				}
+				if _, statErr := os.Stat(sb.PATH); errors.Is(statErr, os.ErrNotExist) {
+					continue
+				}
+			}
 			ready = false
 			logrus.Errorf("update sandbox %s status failed: %v", id, err)
 		}
@@ -877,6 +887,11 @@ func (m *Manager) CleanSandboxRoot(id string) {
 	if err != nil {
 		logrus.Warnf("refuse to clean sandbox %q: %v", id, err)
 		return
+	}
+	// Publish retirement before unlinking children, including rollback paths
+	// that clean directly without Manager.Delete. New objects start unretired.
+	if sb, ok := m.sandboxes.Get(id); ok && sb != nil {
+		sb.retiring.Store(true)
 	}
 	if err := os.RemoveAll(sandboxRoot); err != nil {
 		// Try again
