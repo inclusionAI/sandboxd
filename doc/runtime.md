@@ -19,12 +19,39 @@ binaries, boot artifacts, and host prerequisites pass validation.
 | Published-port DNAT | Supported | Supported | Supported | Supported |
 | Writable-layer quota | Supported | Not supported | Not supported | Supported |
 | Checkpoint and restore | Supported (systrap and KVM) | Not supported | Not supported | Supported |
-| NVIDIA GPU | Experimental nvproxy support | Not supported | Not supported | Not supported |
+| NVIDIA GPU | Experimental nvproxy support | Tesla T4 (`tesla-t4`) with NVIDIA OCI hook | Not supported | Not supported |
+| Ascend NPU | Not supported | Physical 310P3 (`ascend310p3`) | Not supported | Not supported |
 | Cgroup-disabled mode | Experimental | Not supported | Not supported | Not supported |
 | KVM | Optional execution platform; not exposed to the sandbox | Optional guest exposure | Required by the runtime | Required by the runtime; nested KVM is not exposed |
 
 See [Checkpoint and restore](checkpoint-restore.md) for the API design,
 artifact ownership, failure semantics, and compatibility requirements.
+
+The NVIDIA provider owns a single physical-device inventory and exclusive
+lease table shared by runsc and runc. Runsc remains subject to its nvproxy
+driver-compatibility gate, while an unsupported nvproxy driver does not disable
+runc GPU support. Both runtimes consume the provider's UUIDs and OCI environment
+through the NVIDIA prestart hook.
+
+The runc admission whitelist contains `npu:ascend310p3` and `gpu:tesla-t4`.
+Requests match the normalized model reported by the provider. Model admission is
+checked before device acquisition and capacity reporting. Provider discovery
+retains device identities for existing lease recovery and cleanup. Driver-specific
+device mapping and OCI generation use the provider and MindCluster CDI.
+
+Host validation covers Ascend 310P3 with HDK 22.0.4 and CANN 6.0.0, plus
+NVIDIA Tesla T4 on Ubuntu 22.04 with driver 470.223.02 and the CUDA 10.2
+vectorAdd sample. A2/A3 and other runc GPU models await hardware qualification
+before entering the whitelist. NVIDIA runsc uses its nvproxy driver compatibility
+check. Resource inventory reports a model when an eligible runtime is available.
+Mixed-runtime GPU nodes can advertise a model through runsc while rejecting that
+model for runc. Deploy homogeneous GPU runtime profiles for scheduling.
+
+Ascend driver library paths are prepended to the final image/request `LD_LIBRARY_PATH`, preserving application and CANN directories while removing duplicates and empty entries. Provider-owned device visibility variables remain authoritative.
+
+Accelerator startup keeps device ownership until runtime deletion is confirmed. An incomplete rollback preserves the OCI bundle and recovery metadata for deferred deletion across sandboxd restarts. A card becomes reusable only after the persisted allocation is retired. The adapter follows the Start context without blocking capacity snapshots. Drain live accelerator workloads before downgrading to a release that cannot read the current lease format.
+
+GPU capacity is not qualified by runtime in the scheduler. Deploy GPU nodes with consistent runtime capabilities and select `runtime="runc"` explicitly when their GPUs are available only through runc.
 
 ## Selection and configuration
 
