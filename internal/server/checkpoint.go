@@ -36,6 +36,16 @@ type checkpointDirectory struct {
 	created bool
 }
 
+func sandboxTenantID(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	if t := strings.TrimSpace(labels["adx.tenant_id"]); t != "" {
+		return t
+	}
+	return strings.TrimSpace(labels["tenantid"])
+}
+
 func (h *sandboxService) Checkpoint(
 	ctx context.Context,
 	request *runtime.CheckpointRequest,
@@ -155,6 +165,7 @@ func (h *sandboxService) Checkpoint(
 				Compress:     request.Compress,
 				LeaveRunning: request.LeaveRunning,
 				SnapshotType: request.SnapshotType,
+				TenantID:     sandboxTenantID(sandbox.Metadata.Labels),
 			})
 		},
 	)
