@@ -94,6 +94,43 @@ func (c *RegistryClient) FetchImageWithFallback(ctx context.Context, imageRef st
 	return c.shared.FetchImageWithFallback(ctx, imageRef, proxyURL)
 }
 
+// ProbeImageFormat checks the manifest through the configured proxy, with a
+// bounded proxy attempt and one origin fallback while the caller is active.
+func (c *RegistryClient) ProbeImageFormat(ctx context.Context, imageRef, proxyURL string) (bool, error) {
+	imageRef = imageregistry.NormalizeImageRef(imageRef)
+	probe := func(ctx context.Context, proxy string) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		img, err := c.FetchImage(ctx, imageRef, proxy, proxy != "")
+		if err != nil {
+			return false, err
+		}
+		return IsNydusImage(img)
+	}
+
+	if proxyURL != "" {
+		// Keep the bootstrap proxy cap and reserve half of a shorter caller
+		// deadline for the origin attempt.
+		budget := nydusProxyTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		proxyCtx, cancel := context.WithTimeout(ctx, budget)
+		isNydus, err := probe(proxyCtx, proxyURL)
+		cancel()
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err == nil {
+			return isNydus, nil
+		}
+		logrus.WithError(err).Warnf("failed to probe image %s via proxy, fallback to origin", imageRef)
+	}
+
+	return probe(ctx, "")
+}
+
 // bootstrapResult holds the output of a fetch+check+extract pipeline.
 type bootstrapResult struct {
 	Path            string
