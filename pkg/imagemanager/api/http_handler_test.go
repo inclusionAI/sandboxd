@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
@@ -723,23 +724,44 @@ func TestHttpHandler_ListOCIMountDetails(t *testing.T) {
 	})
 }
 
-func TestImageFormatProbeUsesTemplateRegistryProxy(t *testing.T) {
+func TestImageFormatProbeWithTemplateRegistryProxy(t *testing.T) {
 	const manifestFormat = `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":2},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":2%s}]}`
+	const nydusAnnotation = `,"annotations":{"` + nydus.LayerAnnotationNydusBootstrap + `":"true"}`
 	for _, tc := range []struct {
-		name       string
-		annotation string
-		wantNydus  bool
+		name         string
+		annotation   string
+		wantNydus    bool
+		stallProxy   bool
+		cancelCaller bool
+		wantOrigin   int32
 	}{
 		{name: "OCI"},
-		{name: "Nydus", annotation: `,"annotations":{"` + nydus.LayerAnnotationNydusBootstrap + `":"true"}`, wantNydus: true},
+		{name: "Nydus", annotation: nydusAnnotation, wantNydus: true},
+		{name: "stalled proxy falls back", annotation: nydusAnnotation, wantNydus: true, stallProxy: true, wantOrigin: 1},
+		{name: "caller cancellation stops fallback", annotation: nydusAnnotation, stallProxy: true, cancelCaller: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manifest := fmt.Sprintf(manifestFormat, tc.annotation)
 			digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(manifest)))
-			var originRequests, proxyManifests atomic.Int32
-			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			var originRequests, originManifests, proxyManifests atomic.Int32
+			manifestPath := "/v2/team/image/manifests/" + digest
+			writeManifest := func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+				_, _ = io.WriteString(w, manifest)
+			}
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				originRequests.Add(1)
-				http.Error(w, "unexpected origin request", http.StatusTeapot)
+				switch r.URL.Path {
+				case "/v2/":
+					w.WriteHeader(http.StatusOK)
+				case manifestPath:
+					originManifests.Add(1)
+					writeManifest(w)
+				default:
+					http.NotFound(w, r)
+				}
 			}))
 			defer origin.Close()
 			host := strings.TrimPrefix(origin.URL, "http://")
@@ -752,10 +774,16 @@ func TestImageFormatProbeUsesTemplateRegistryProxy(t *testing.T) {
 				switch r.URL.Path {
 				case "/v2/":
 					w.WriteHeader(http.StatusOK)
-				case "/v2/team/image/manifests/" + digest:
+				case manifestPath:
 					proxyManifests.Add(1)
-					w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-					_, _ = io.WriteString(w, manifest)
+					if tc.stallProxy {
+						if tc.cancelCaller {
+							cancel()
+						}
+						<-r.Context().Done()
+						return
+					}
+					writeManifest(w)
 				default:
 					http.NotFound(w, r)
 				}
@@ -786,14 +814,22 @@ func TestImageFormatProbeUsesTemplateRegistryProxy(t *testing.T) {
 			defer worker.Close()
 
 			image := host + "/team/image@" + digest
-			_, _ = worker.tryMountNydus(context.Background(), image)
-			if isNydus, found := worker.nydusCache.Get(image); !found || isNydus != tc.wantNydus {
-				t.Fatalf("format cache found %v, Nydus %v; want Nydus %v", found, isNydus, tc.wantNydus)
+			attempt, err := worker.tryMountNydus(ctx, image)
+			isNydus, found := worker.nydusCache.Get(image)
+			if tc.cancelCaller {
+				if !errors.Is(err, context.Canceled) || found {
+					t.Fatalf("canceled probe returned %v, format cache found %v", err, found)
+				}
+			} else if !found || isNydus != tc.wantNydus || attempt.detected != tc.wantNydus {
+				t.Fatalf("format cache found %v, Nydus %v, mount dispatched %v; want Nydus %v (err %v)", found, isNydus, attempt.detected, tc.wantNydus, err)
 			}
 			if got := proxyManifests.Load(); got != 1 {
 				t.Fatalf("proxy manifest reads = %d, want 1", got)
 			}
-			if got := originRequests.Load(); got != 0 {
+			if got := originManifests.Load(); got != tc.wantOrigin {
+				t.Fatalf("origin manifest reads = %d, want %d", got, tc.wantOrigin)
+			}
+			if got := originRequests.Load(); tc.wantOrigin == 0 && got != 0 {
 				t.Fatalf("origin requests = %d, want 0", got)
 			}
 		})
