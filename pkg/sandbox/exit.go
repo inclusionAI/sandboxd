@@ -1,0 +1,186 @@
+// Copyright (c) 2026 Ant Group Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
+	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/sirupsen/logrus"
+)
+
+var errManagerStopped = fmt.Errorf("sandbox manager stopped: %w", errord.ErrUnavailable)
+
+// An attempt can encounter a transient observation or persistence error before
+// it has a durable exit. All waiters see the latest result for this attempt,
+// even if the sandbox ID is subsequently reused.
+type exitNotifier struct {
+	done   chan struct{}
+	mu     sync.Mutex
+	status Status
+	err    error
+}
+
+func newExitNotifier() *exitNotifier {
+	return &exitNotifier{done: make(chan struct{})}
+}
+
+func (n *exitNotifier) publish(s Status, err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.status.hasExitResult() || n.err == errord.ErrNotFound || n.err == errManagerStopped {
+		return
+	}
+	n.status, n.err = s, err
+	select {
+	case <-n.done:
+	default:
+		close(n.done)
+	}
+}
+
+func (n *exitNotifier) result() (Status, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return deepCopyOf(n.status), n.err
+}
+
+func exitTimestamp(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	return t.Format(time.RFC3339Nano)
+}
+
+func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier, handler svc.Handler) {
+	id, cgroupName, oomEvent := sb.Metadata.ID, sandboxCgroupPath(sb.Spec), sb.oomEvent
+	// Retry the failed operation only. Once observed, retain the exact exit and
+	// timestamp across storage failures without asking the runtime a second time.
+	var exit svc.Exit
+	var oom bool
+	var finishedAt string
+	var err error
+	retryDelay := time.Second
+	for ctx.Err() == nil {
+		if finishedAt == "" {
+			exit, err, oom = m.waitRuntimeOrOOM(ctx, id, cgroupName, oomEvent, handler)
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, cgroupmanager.ErrStaleOOMLease) {
+				// Cleanup released this lease. Retry runtime Wait without
+				// consulting the cgroup's subsequent owner.
+				oomEvent = nil
+			}
+			if err == nil {
+				logrus.Infof("wait sandbox %s finished, err: %v, exit: %+v, oom: %v", id, err, exit, oom)
+				finishedAt = exitTimestamp(exit.ExitedAt)
+				oomEvent = nil
+				retryDelay = time.Second
+			} else {
+				err = fmt.Errorf("runtime wait for %s: %w: %w", id, errord.ErrUnavailable, err)
+				n.publish(Status{}, err)
+			}
+		}
+		if finishedAt != "" {
+			err = m.setExit(ctx, id, n, int32(exit.ExitCode), finishedAt, oom)
+			if err == nil || ctx.Err() != nil || errors.Is(err, errord.ErrNotFound) {
+				return
+			}
+		}
+		logrus.WithError(err).Warnf("retrying exit observation for %s", id)
+		select {
+		case <-ctx.Done():
+			return
+		case <-oomEvent:
+		case <-time.After(retryDelay):
+			retryDelay = min(2*retryDelay, 30*time.Second)
+		}
+	}
+}
+
+func (m *Manager) SetExit(id string, exitCode int32, finishAt string, oomKilled bool) error {
+	return m.setExit(context.Background(), id, nil, exitCode, finishAt, oomKilled)
+}
+
+func (m *Manager) setExit(ctx context.Context, id string, owner *exitNotifier, exitCode int32, finishAt string, oomKilled bool) error {
+	unlock, err := m.statusLocks.Acquire(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	n, _ := m.exitNotifiers.Get(id)
+	sb, ok := m.sandboxes.Get(id)
+	if !ok || sb.Status == nil || (owner != nil && n != owner) {
+		return errord.ErrNotFound
+	}
+	if sb.Status.Get().hasExitResult() {
+		return nil
+	}
+	if finishAt == "" || finishAt == "0" {
+		finishAt = exitTimestamp(time.Time{})
+	}
+	err = sb.Status.UpdateSync(func(s Status) (Status, error) {
+		s.Pid = -1
+		s.ExitCode = exitCode
+		s.OOMKilled = oomKilled
+		s.FinishedAt = finishAt
+		s.ExitSource = exitFromMonitor
+		s.Unknown = false
+		return s, nil
+	})
+	if err != nil {
+		err = fmt.Errorf("persist exit for %s: %w: %w", id, errord.ErrUnavailable, err)
+		if n != nil {
+			n.publish(Status{}, err)
+		}
+		return err
+	}
+	if n != nil {
+		n.publish(sb.Status.Get(), nil)
+	}
+	m.notifySandboxStopped(sb)
+	return nil
+}
+
+// WaitForExit returns a persisted terminal record or an error explaining why
+// it is unavailable. A waiter retains its original attempt across ID reuse.
+func (m *Manager) WaitForExit(ctx context.Context, id string) (Status, error) {
+	unlock, err := m.statusLocks.Acquire(ctx, id)
+	if err != nil {
+		return Status{}, err
+	}
+	sb, ok := m.sandboxes.Get(id)
+	if !ok {
+		unlock()
+		return Status{}, errord.ErrNotFound
+	}
+	if sb.Status == nil {
+		unlock()
+		return Status{}, fmt.Errorf("status for %s: %w", id, errord.ErrUnavailable)
+	}
+	s := sb.Status.Get()
+	n, _ := m.exitNotifiers.Get(id)
+	unlock()
+	if s.hasExitResult() {
+		return s, nil
+	}
+	if n == nil {
+		return Status{}, fmt.Errorf("exit monitor for %s: %w", id, errord.ErrUnavailable)
+	}
+	select {
+	case <-n.done:
+		return n.result()
+	case <-ctx.Done():
+		return Status{}, ctx.Err()
+	case <-m.stopChan:
+		return Status{}, errManagerStopped
+	}
+}

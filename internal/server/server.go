@@ -442,13 +442,15 @@ func (h *sandboxService) List(ctx context.Context, request *runtime.ListSandboxe
 		if c.Spec != nil && c.Spec.Process != nil {
 			processUser = &runtime.ProcessUser{Uid: c.Spec.Process.User.UID, Gid: c.Spec.Process.User.GID}
 		}
+		s := c.Status.Get()
 		response.Sandboxes = append(response.Sandboxes, &runtime.SandboxStatus{
 			ID:           c.Metadata.ID,
 			Runtime:      c.Metadata.RuntimeHandler,
-			State:        c.Status.Get().State(),
-			StartedAt:    util.MustInt64(c.Status.Get().StartedAt),
-			FinishedAt:   util.MustInt64(c.Status.Get().FinishedAt),
-			ExitCode:     c.Status.Get().ExitCode,
+			State:        s.State(),
+			StartedAt:    util.MustInt64(s.StartedAt),
+			FinishedAt:   util.MustInt64(s.FinishedAt),
+			ExitCode:     s.ExitCode,
+			ExitReason:   s.ExitReason(),
 			Labels:       copyStringMap(c.Metadata.Labels),
 			MetricLabels: copyStringMap(c.Metadata.MetricLabels),
 			Stdout:       c.Metadata.Stdout,
@@ -1095,7 +1097,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	}()
 	if nodeResMod != nil {
 		nodeResMod.SetSandboxMetricsSource(s.sandboxManager)
-		s.sandboxManager.OnSandboxStopped = nodeResMod.MarkSandboxStopped
+		s.sandboxManager.SetSandboxStoppedCallback(nodeResMod.MarkSandboxStopped)
 	}
 	if err := s.fsMgr.Restore(func(sandboxID string) bool {
 		_, getErr := s.sandboxManager.Get(sandboxID)
@@ -1840,22 +1842,27 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 }
 
 func (h *sandboxService) Wait(ctx context.Context, request *runtime.WaitRequest) (*runtime.WaitResponse, error) {
-	// Route Wait through the sandbox manager so the response observes the
-	// terminal status that sandboxd has already persisted (set by the per-
-	// sandbox monitor goroutine in sandbox.Manager.__startMonitor).
-	// This avoids a second runc/runsc Wait and gives a consistent
-	// happens-before edge for any state derived from the exit, e.g. the
-	// OOM-kill reason reported to clients.
+	if request.GetID() == "" {
+		return nil, errord.ToGRPC(errord.ErrInvalidArgument)
+	}
 	s, err := h.sandboxManager.WaitForExit(ctx, request.ID)
 	if err != nil {
-		return new(runtime.WaitResponse), errord.ToGRPC(err)
+		return nil, errord.ToGRPC(err)
 	}
-	resp := &runtime.WaitResponse{ExitCode: s.ExitCode}
-	reason := "exited"
-	if s.OOMKilled {
+	resp := &runtime.WaitResponse{ExitCode: s.ExitCode, ExitReason: s.ExitReason()}
+	var reason string
+	switch resp.ExitReason {
+	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED:
+		reason = "exited"
+	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED:
 		reason = "oom_killed"
 		resp.Message = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"
 	}
-	_ = grpc.SetHeader(ctx, metadata.Pairs("sandboxd-exit-reason", reason))
+	// Older generated clients read the compatibility header or the OOM message.
+	if reason != "" && grpc.ServerTransportStreamFromContext(ctx) != nil {
+		if err := grpc.SetHeader(ctx, metadata.Pairs("sandboxd-exit-reason", reason)); err != nil {
+			return nil, err
+		}
+	}
 	return resp, nil
 }

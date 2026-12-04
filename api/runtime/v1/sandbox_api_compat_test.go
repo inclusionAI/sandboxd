@@ -17,6 +17,7 @@ package v1
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -36,11 +37,11 @@ func TestV010WireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(wire)
-	// Rolled for optional StartRequest.process_user (24), SandboxStatus.process_user
-	// (16) and ProcessUser; existing field numbers and omitted defaults are unchanged.
+	// Rolled for the additive WaitResponse.exit_reason (4) and
+	// SandboxStatus.exit_reason (17) fields and their shared enum.
 	// RuntimeInfo field 5 remains reserved after reverting OCI mount reporting.
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "0f3b77b47cf482e7c5c2c219cee1df8d974a27ac11cd99ccd833d97ca002ef29"
+	const want = "f8a0a24bf1939dcdd552729b6dd5cc02d2fe27d52ad906f3c14e319757cab9eb"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}
@@ -149,5 +150,50 @@ func TestProcessUserWirePresenceAndLegacyRequests(t *testing.T) {
 	}
 	if got := legacy.Get(fields.ByName("sandbox_id")).String(); got != "sbox-new-client" {
 		t.Fatalf("legacy decoding changed: %s", got)
+	}
+}
+
+func TestExitReasonLegacyWireCompatibility(t *testing.T) {
+	file := protodesc.ToFileDescriptorProto(File_api_runtime_v1_sandbox_api_proto)
+	for _, msg := range file.MessageType {
+		msg.Field = slices.DeleteFunc(msg.Field, func(f *descriptorpb.FieldDescriptorProto) bool {
+			return f.GetName() == "exit_reason"
+		})
+	}
+	file.EnumType = slices.DeleteFunc(file.EnumType, func(e *descriptorpb.EnumDescriptorProto) bool {
+		return e.GetName() == "SandboxExitReason"
+	})
+	legacyFile, err := protodesc.NewFile(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, current := range []proto.Message{
+		&WaitResponse{ExitCode: 137, Message: "legacy detail", ExitReason: SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED},
+		&SandboxStatus{ID: "sbox-wire", State: SandboxState_SANDBOX_STATE_EXITED, ExitCode: 137, ExitReason: SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED},
+	} {
+		desc := current.ProtoReflect().Descriptor()
+		t.Run(string(desc.Name()), func(t *testing.T) {
+			wire, err := proto.Marshal(current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy := dynamicpb.NewMessage(legacyFile.Messages().ByName(desc.Name()))
+			if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(wire, legacy); err != nil {
+				t.Fatal(err)
+			}
+			wire, err = proto.Marshal(legacy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := current.ProtoReflect().New().Interface()
+			if err := proto.Unmarshal(wire, got); err != nil {
+				t.Fatal(err)
+			}
+			want := proto.Clone(current)
+			want.ProtoReflect().Clear(desc.Fields().ByName("exit_reason"))
+			if !proto.Equal(want, got) {
+				t.Fatalf("legacy round trip changed existing fields: got %v, want %v", got, want)
+			}
+		})
 	}
 }

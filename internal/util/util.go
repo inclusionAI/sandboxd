@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -53,11 +54,16 @@ func MustInt64(timestamp string) int64 {
 		return rt.Unix()
 	}
 
-	t, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil {
-		return 0
+	if t, err := strconv.ParseInt(timestamp, 10, 64); err == nil {
+		return t
 	}
-	return int64(t)
+	// Older sandbox status files stored time.Time.String(), optionally with a
+	// process-local monotonic suffix. Only the wall clock survives a restart.
+	wall, _, _ := strings.Cut(timestamp, " m=")
+	if t, err := time.Parse("2006-01-02 15:04:05 -0700 MST", wall); err == nil {
+		return t.Unix()
+	}
+	return 0
 }
 
 func FormatUnixTimestamp(timestamp int64) string {

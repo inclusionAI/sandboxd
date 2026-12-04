@@ -1,0 +1,176 @@
+// Copyright (c) 2026 Ant Group Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	api "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
+	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	cmap "github.com/orcaman/concurrent-map/v2"
+	"github.com/stretchr/testify/require"
+)
+
+type diagnosticWaitHandler struct {
+	svc.FakeRuntimeHandler
+	wait func(context.Context) (svc.Exit, error)
+}
+
+func (h *diagnosticWaitHandler) Wait(ctx context.Context, _ string) (svc.Exit, error) {
+	return h.wait(ctx)
+}
+
+func TestMonitorRetriesOnlyFailedOperation(t *testing.T) {
+	for _, fault := range []string{"runtime", "checkpoint", "oom-checkpoint"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			const id = "sbox-retry"
+			root := t.TempDir()
+			var calls atomic.Int32
+			stamp := time.Date(2026, 5, 8, 6, 1, 2, 3, time.UTC)
+			runtimeErr := errors.New("shim unavailable")
+			handler := &diagnosticWaitHandler{wait: func(ctx context.Context) (svc.Exit, error) {
+				if calls.Add(1) == 1 && fault == "runtime" {
+					return svc.Exit{}, runtimeErr
+				}
+				if fault == "oom-checkpoint" {
+					<-ctx.Done()
+					return svc.Exit{}, ctx.Err()
+				}
+				return svc.Exit{ExitCode: 137, ExitedAt: stamp}, nil
+			}}
+			handlers := cmap.New[svc.Handler]()
+			handlers.Set("runsc", handler)
+			m, err := NewManager(root, handlers, make(chan bool, 1), nil, 10)
+			require.NoError(t, err)
+			t.Cleanup(m.Stop)
+			meta := &api.SandboxMetadata{ID: id, RuntimeHandler: "runsc"}
+			require.NoError(t, m.StoreMetadata(id, meta))
+			statusPath := filepath.Join(root, "containers", id, config.SandboxStatusFile)
+			if fault != "runtime" {
+				// An existing directory makes the atomic rename fail even as root.
+				require.NoError(t, os.Mkdir(statusPath, 0700))
+			}
+			if fault == "oom-checkpoint" {
+				sb, err := m.Get(id)
+				require.NoError(t, err)
+				event := make(chan struct{})
+				sb.oomEvent = event
+				close(event)
+			}
+			m.ReceiveEvent(Event{Type: EventTypeCreate, SandboxID: id, MetaData: meta})
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			got, err := m.WaitForExit(ctx, id)
+			require.ErrorIs(t, err, errord.ErrUnavailable)
+			require.Empty(t, got.FinishedAt)
+			if fault == "runtime" {
+				require.ErrorIs(t, err, runtimeErr)
+			} else {
+				require.ErrorContains(t, err, "persist exit")
+				staging, err := filepath.Glob(filepath.Join(filepath.Dir(statusPath), ".tmp-*"))
+				require.NoError(t, err)
+				require.Empty(t, staging, "failed retries must release their temporary files")
+				require.NoError(t, os.Remove(statusPath))
+			}
+			require.Eventually(t, func() bool {
+				got, err = m.WaitForExit(ctx, id)
+				return err == nil
+			}, 10*time.Second, 20*time.Millisecond)
+			require.EqualValues(t, 137, got.ExitCode)
+			if fault == "oom-checkpoint" {
+				require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, got.ExitReason())
+			} else {
+				require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, got.ExitReason())
+				require.Equal(t, stamp.Format(time.RFC3339Nano), got.FinishedAt)
+			}
+			expectedCalls := int32(1)
+			if fault == "runtime" {
+				expectedCalls++
+			}
+			require.Equal(t, expectedCalls, calls.Load())
+			reloaded, err := LoadStatus(filepath.Dir(statusPath))
+			require.NoError(t, err)
+			require.Equal(t, got, reloaded.Get())
+		})
+	}
+}
+
+func TestWaitUsesExitEvidenceAcrossInventoryAndRecovery(t *testing.T) {
+	m, id := newWaitForExitManager(t, "sbox-inventory")
+	sb, _ := m.Get(id)
+	record := func(state svc.SandboxStatus) {
+		t.Helper()
+		require.NoError(t, m.reconcileStatus(id, sb, &svc.State{Status: state}))
+	}
+	record(svc.SandboxStatusExited)
+	require.Equal(t, api.SandboxState_SANDBOX_STATE_EXITED, sb.Status.Get().State())
+	require.Equal(t, int32(-1), sb.Status.Get().ExitCode)
+	require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_UNSPECIFIED, sb.Status.Get().ExitReason())
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, err := m.WaitForExit(ctx, id)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	require.NoError(t, m.SetExit(id, 137, "2026-05-08T00:00:42Z", true))
+	want := sb.Status.Get()
+	record(svc.SandboxStatusRunning)
+	require.NoError(t, m.SetExit(id, 0, "2026-05-08T00:00:43Z", false))
+	require.Equal(t, want, sb.Status.Get())
+	require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, want.ExitReason())
+
+	// Rebuild a manager using the actual persisted metadata and status.
+	root := t.TempDir()
+	handlers := cmap.New[svc.Handler]()
+	handlers.Set("runsc", svc.NewFakeRuntimeHandler())
+	m1, err := NewManager(root, handlers, make(chan bool, 1), nil, 10)
+	require.NoError(t, err)
+	require.NoError(t, m1.StoreMetadata(id, sb.Metadata))
+	require.NoError(t, m1.SetExit(id, want.ExitCode, want.FinishedAt, true))
+	m1.Stop()
+	recovered, err := NewManager(root, handlers, make(chan bool, 1), nil, 10)
+	require.NoError(t, err)
+	t.Cleanup(recovered.Stop)
+	require.False(t, recovered.monitorStopChan.Has(id), "must not re-wait a durable exit")
+	actual, err := recovered.WaitForExit(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, want.FinishedAt, actual.FinishedAt)
+	require.Equal(t, want.ExitReason(), actual.ExitReason())
+	require.Equal(t, want.ExitCode, actual.ExitCode)
+}
+
+func TestLateExitCannotAffectReusedID(t *testing.T) {
+	m, id := newWaitForExitManager(t, "sbox-reused")
+	old, _ := m.exitNotifiers.Get(id)
+	m.Delete(id)
+	meta := &api.SandboxMetadata{ID: id, RuntimeHandler: "runsc"}
+	require.NoError(t, m.StoreMetadata(id, meta))
+	next := newExitNotifier()
+	m.exitNotifiers.Set(id, next)
+	err := m.setExit(t.Context(), id, old, 137, "2026-05-08T00:00:42Z", true)
+	require.ErrorIs(t, err, errord.ErrNotFound)
+	// Even an in-flight runtime error cannot replace the deletion result.
+	old.publish(Status{}, errord.ErrUnavailable)
+	_, err = old.result()
+	require.ErrorIs(t, err, errord.ErrNotFound)
+	sb, _ := m.Get(id)
+	require.Empty(t, sb.Status.Get().FinishedAt)
+	select {
+	case <-next.done:
+		t.Fatal("a previous attempt woke the new waiter")
+	default:
+	}
+	require.NoError(t, m.SetExit(id, 0, "2026-05-09T00:00:42Z", false))
+	got, err := m.WaitForExit(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, got.ExitReason())
+}

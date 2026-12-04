@@ -33,6 +33,8 @@ type Sandbox struct {
 	// PATH is the path to the sandbox's data. Under this path, there is a config.json and metadata.pb file.
 	Spec *spec.Spec
 	PATH string
+	// Captured before the attempt is published, while its cgroup is owned.
+	oomEvent <-chan struct{}
 }
 
 type EventType string
@@ -98,7 +100,8 @@ func (c *Sandbox) ApiStatus() *runtime.SandboxStatus {
 	}
 
 	var copyResource *runtime.LinuxSandboxResources
-	resource := c.Status.Get().Resources
+	s := c.Status.Get()
+	resource := s.Resources
 	if resource != nil {
 		copyResourcesUnified := make(map[string]string)
 		if resource.Unified != nil {
@@ -133,10 +136,11 @@ func (c *Sandbox) ApiStatus() *runtime.SandboxStatus {
 		ID:           c.Metadata.ID,
 		Command:      c.Spec.Process.Args,
 		Runtime:      c.Metadata.RuntimeHandler,
-		State:        c.Status.Get().State(),
-		StartedAt:    util.MustInt64(c.Status.Get().StartedAt),
-		FinishedAt:   util.MustInt64(c.Status.Get().FinishedAt),
-		ExitCode:     c.Status.Get().ExitCode,
+		State:        s.State(),
+		StartedAt:    util.MustInt64(s.StartedAt),
+		FinishedAt:   util.MustInt64(s.FinishedAt),
+		ExitCode:     s.ExitCode,
+		ExitReason:   s.ExitReason(),
 		Labels:       copyLabels,
 		MetricLabels: copyMetricLabels,
 		Mounts:       util.MountToApi(c.Spec.Mounts),

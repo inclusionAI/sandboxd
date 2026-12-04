@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
 	"github.com/inclusionAI/sandboxd/internal/metrics"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	cmap "github.com/orcaman/concurrent-map/v2"
@@ -59,12 +60,11 @@ type Manager struct {
 
 	monitorStopChan cmap.ConcurrentMap[string, chan struct{}]
 
-	// exitNotifiers fan-out exit notifications to any number of WaitForExit
-	// callers. Created when monitor starts; closed once after SetExit has
-	// persisted the terminal status, or on Delete/Stop.
+	// Each notifier belongs to one attempt, including across metadata updates.
 	exitNotifiers cmap.ConcurrentMap[string, *exitNotifier]
-	// Handle sandbox events asynchronously. Create is the exception: its
-	// monitor and exit notifier are published before ReceiveEvent returns.
+	// Serialize status writes and removal of the same sandbox directory.
+	statusLocks keyedlock.Locks
+	// Explicit restart requests are processed by the manager loop.
 	syncEventChan chan Event
 	// check id is valid
 	idGenerator util.UniqueIDGenerator
@@ -83,7 +83,7 @@ type Manager struct {
 	maxSandboxNum int
 
 	// OnSandboxStopped records terminal metrics before metadata is removed.
-	// Implementations must not perform network I/O on this lifecycle path.
+	// Use SetSandboxStoppedCallback to install it on a live manager.
 	OnSandboxStopped func(MetricsTarget)
 
 	// isHousekeepingRunning prevents overlapping runtime/disk reconciliation
@@ -96,21 +96,6 @@ type Manager struct {
 	maintenancePollBusy  sync.Map    // independent read-only inventory per runtime
 	runtimeReconcilers   sync.Map    // runtime name -> func(context.Context, []*svc.State) error
 	runscRecoveryPending atomic.Bool // startup cleanup stays closed until a complete retry
-}
-
-// exitNotifier is a one-shot broadcast channel used to wake up any number of
-// callers blocked in WaitForExit once a sandbox reaches its terminal state.
-type exitNotifier struct {
-	done      chan struct{}
-	closeOnce sync.Once
-}
-
-func newExitNotifier() *exitNotifier {
-	return &exitNotifier{done: make(chan struct{})}
-}
-
-func (n *exitNotifier) close() {
-	n.closeOnce.Do(func() { close(n.done) })
 }
 
 func NewManager(
@@ -194,7 +179,7 @@ func (m *Manager) Stop() {
 	// Wake up any pending WaitForExit callers so they don't block past
 	// shutdown. lifecycleMu prevents new notifiers after this sweep.
 	for item := range m.exitNotifiers.IterBuffered() {
-		item.Val.close()
+		item.Val.publish(Status{}, errManagerStopped)
 	}
 }
 
@@ -209,9 +194,6 @@ func (m *Manager) loop() {
 			go m.housekeeping()
 		case <-m.stopChan:
 			logrus.Infof("sandbox manager start to stop")
-			for item := range m.monitorStopChan.IterBuffered() {
-				m.stopMonitor(item.Key)
-			}
 			return
 		case event := <-m.syncEventChan:
 			m.syncEvent(event)
@@ -226,9 +208,11 @@ func (m *Manager) syncEvent(event Event) {
 	case EventTypeCreate:
 		m.startMonitorGoroutine(event.MetaData, make(chan struct{}))
 	case EventTypeDelete:
-		m.stopMonitor(event.SandboxID)
+		m.lifecycleMu.Lock()
+		m.retireMonitor(event.SandboxID)
+		m.lifecycleMu.Unlock()
 	case EventTypeExit:
-		if err := m.SetExit(event.SandboxID, event.ExitCode, event.ExitedAt.String(), event.OOMKilled); err != nil {
+		if err := m.SetExit(event.SandboxID, event.ExitCode, exitTimestamp(event.ExitedAt), event.OOMKilled); err != nil {
 			logrus.Errorf("set sandbox %s exit failed: %v", event.SandboxID, err)
 		}
 	case EventTypeStart:
@@ -251,6 +235,8 @@ func (m *Manager) StoreMetadata(id string, data *runtime.SandboxMetadata) error 
 	if err != nil {
 		return fmt.Errorf("resolve sandbox %q root: %w", id, err)
 	}
+	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
+	defer unlock()
 	start := time.Now()
 
 	if _, err := os.Stat(sandboxRoot); os.IsNotExist(err) {
@@ -270,6 +256,11 @@ func (m *Manager) StoreMetadata(id string, data *runtime.SandboxMetadata) error 
 	stored, err := m.loadSandbox(sandboxRoot)
 	if err != nil {
 		return fmt.Errorf("load stored sandbox metadata %s: %w", data.ID, err)
+	}
+	if existing, ok := m.sandboxes.Get(id); ok {
+		stored.Status, stored.oomEvent = existing.Status, existing.oomEvent
+	} else {
+		m.bindOOM(stored)
 	}
 	m.sandboxes.Set(data.ID, stored)
 	logrus.Debugf("store sandbox %s metadata success, cost %v", data.ID, time.Since(start).String())
@@ -316,11 +307,9 @@ func (m *Manager) housekeeping() {
 		// check root
 		if _, err := os.Stat(sb.PATH); err != nil {
 			if os.IsNotExist(err) {
-				logrus.Errorf("sandbox %s root %s is not exist", id, sb.PATH)
-				m.ReceiveEvent(Event{
-					Type:      EventTypeDelete,
-					SandboxID: id,
-				})
+				// The monitor may hold an exit awaiting persistence. Only
+				// removal of the tracked attempt retires that observation.
+				logrus.Warnf("sandbox %s root %s is missing", id, sb.PATH)
 			} else {
 				ready = false
 				logrus.WithError(err).Errorf("stat sandbox %s root %s failed", id, sb.PATH)
@@ -328,25 +317,9 @@ func (m *Manager) housekeeping() {
 			continue
 		}
 
-		if sb.Status != nil {
-			if err := sb.Status.UpdateSync(func(status Status) (Status, error) {
-				return UpdateStatusByState(cstates[id], status), nil
-			}); err != nil {
-				ready = false
-				logrus.Errorf("update sandbox %s status failed: %v", id, err)
-			}
-		}
-
-		// get state
-		if sb.Status == nil && cstates[id] != nil {
-			sb.Status = GenerateStatusFromState(cstates[id], filepath.Join(sb.PATH, config.SandboxStatusFile))
-		}
-
-		// TODO: clean up the left one
-		if sb.Status == nil {
-			logrus.Errorf("sandbox %s status is nil", id)
-			m.sandboxes.Remove(id)
-			continue
+		if err := m.reconcileStatus(id, sb, cstates[id]); err != nil {
+			ready = false
+			logrus.Errorf("update sandbox %s status failed: %v", id, err)
 		}
 	}
 
@@ -374,15 +347,35 @@ func (m *Manager) housekeeping() {
 
 	// 6. Close monitor if the sandbox is deleted (double check strategy)
 	for item := range m.monitorStopChan.IterBuffered() {
-		// close monitor if the sandbox is deleted
-		if !m.sandboxes.Has(item.Key) {
-			logrus.Infof("sandbox %s is deleted, release releated resource", item.Key)
-			m.ReceiveEvent(Event{
-				Type:      EventTypeDelete,
-				SandboxID: item.Key,
-			})
+		if m.sandboxes.Has(item.Key) {
+			continue
 		}
+		m.lifecycleMu.Lock()
+		if !m.sandboxes.Has(item.Key) {
+			m.retireMonitor(item.Key)
+		}
+		m.lifecycleMu.Unlock()
 	}
+}
+
+func (m *Manager) reconcileStatus(id string, sb *Sandbox, state *svc.State) error {
+	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
+	defer unlock()
+	if current, ok := m.sandboxes.Get(id); !ok || current != sb {
+		return nil
+	}
+	if sb.Status != nil {
+		return sb.Status.UpdateSync(func(s Status) (Status, error) {
+			return UpdateStatusByState(state, s), nil
+		})
+	}
+	if state == nil {
+		logrus.Errorf("sandbox %s status is nil", id)
+		m.sandboxes.Remove(id)
+		return nil
+	}
+	sb.Status = GenerateStatusFromState(state, filepath.Join(sb.PATH, config.SandboxStatusFile))
+	return nil
 }
 
 // loadSandboxes load a sandbox from root.
@@ -462,91 +455,48 @@ func (m *Manager) loadSandboxes() error {
 			logrus.Errorf("load sandbox %s failed: %v", sandboxDir.Name(), err)
 			continue
 		}
+		m.bindOOM(sb)
 		m.sandboxes.Set(sandboxDir.Name(), sb)
 	}
 	return nil
 }
 
-// Notice: Do not run this method in goroutine, it meant to start the goroutine by itself
-// Maintain the serviceHandler synchronously instead of doing it in goroutine to avoid trace condition
-// e.g. run `go m.startMonitor()` then run `m.Delete(id)` the Delete could run before startMonitor
+// Publish the attempt's notifier synchronously with Start, deletion and shutdown.
 func (m *Manager) startMonitorGoroutine(metaData *runtime.SandboxMetadata, stop chan struct{}) {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
-	if m.stopped {
-		logrus.Debugf("ignore monitor start after sandbox manager shutdown: %s", metaData.ID)
+	if m.stopped || metaData == nil {
 		return
 	}
 
-	handler, ok := m.serviceHandler.Get(metaData.RuntimeHandler)
+	if m.monitorStopChan.Has(metaData.ID) {
+		return
+	}
+	sb, ok := m.sandboxes.Get(metaData.ID)
+	if !ok || sb == nil || sb.Metadata == nil || (sb.Status != nil && sb.Status.Get().hasExitResult()) {
+		return
+	}
+	handler, ok := m.serviceHandler.Get(sb.Metadata.RuntimeHandler)
 	if !ok {
 		logrus.Errorf("runtime handler %s for %s not found, skip it", metaData.RuntimeHandler, metaData.ID)
 		return
 	}
 
-	absent := m.monitorStopChan.SetIfAbsent(metaData.ID, stop)
-	// Avoid starting monitor multi times for one sandboxID
-	if !absent { // Already exist, skip
-		return
-	}
-
-	// Track an exit notifier alongside the monitor so WaitForExit callers can
-	// observe the terminal status once SetExit completes.
-	m.exitNotifiers.SetIfAbsent(metaData.ID, newExitNotifier())
-
-	go m.__startMonitor(metaData, stop, handler)
-}
-
-// startMonitor monitors a running sandbox for exit events.
-func (m *Manager) __startMonitor(metaData *runtime.SandboxMetadata, stop chan struct{}, handler svc.Handler) {
-	logrus.Infof("start monitor sandbox %s", metaData.ID)
+	n := newExitNotifier()
+	m.exitNotifiers.Set(metaData.ID, n)
+	m.monitorStopChan.Set(metaData.ID, stop)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cgroupName := m.oomCgroupName(metaData.ID)
-	var oomEvent <-chan struct{}
-	if m.cgroupMgr != nil && cgroupName != "" {
-		var err error
-		oomEvent, err = m.cgroupMgr.OOMEvent(cgroupName)
-		if err != nil {
-			logrus.Warnf("subscribe OOM for %s: %v", metaData.ID, err)
-		}
-	}
-
-	// Collect exit information asynchronously. The kernel OOM subscription
-	// follows the cached cgroup lifetime inside CgroupManager.
 	go func() {
-		exit, err, oom := m.waitRuntimeOrOOM(ctx, metaData.ID, cgroupName, oomEvent, handler)
-		// If context was cancelled (monitor stopped), don't send exit event.
-		if ctx.Err() != nil || errors.Is(err, cgroupmanager.ErrStaleOOMLease) {
-			return
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
 		}
-
-		logrus.Infof("wait sandbox %s finished, err: %v, exit: %+v, oom: %v",
-			metaData.ID, err, exit, oom)
-
-		if err != nil {
-			m.ReceiveEvent(Event{
-				Type:      EventTypeExit,
-				SandboxID: metaData.ID,
-				Pid:       -1,
-				ExitCode:  int32(128),
-				ExitedAt:  time.Now(),
-				OOMKilled: oom,
-			})
-			return
-		}
-		m.ReceiveEvent(Event{
-			Type:      EventTypeExit,
-			SandboxID: metaData.ID,
-			Pid:       -1,
-			ExitCode:  int32(exit.ExitCode),
-			ExitedAt:  exit.ExitedAt,
-			OOMKilled: oom,
-		})
 	}()
-
-	<-stop
-	logrus.Infof("stop monitor sandbox %s", metaData.ID)
+	go func() {
+		defer cancel()
+		m.monitorExit(ctx, sb, n, handler)
+	}()
 }
 
 // A cgroup OOM can kill a systrap worker while runtime Wait stays blocked.
@@ -578,8 +528,11 @@ func (m *Manager) waitRuntimeOrOOM(ctx context.Context, id, cgroupName string, o
 	case r := <-done:
 		// Wait and the kernel notification can become ready together. The
 		// OOM path must drain survivors whichever select case wins.
-		if m.oomKilled(id, cgroupName) {
-			return finishOOM()
+		if oomEvent != nil && m.oomKilled(id, cgroupName) {
+			exit, err, oom := finishOOM()
+			if !errors.Is(err, cgroupmanager.ErrStaleOOMLease) {
+				return exit, err, oom
+			}
 		}
 		return r.exit, r.err, false
 	case <-oomEvent:
@@ -587,23 +540,17 @@ func (m *Manager) waitRuntimeOrOOM(ctx context.Context, id, cgroupName string, o
 	}
 }
 
-// oomCgroupName resolves the cgroup before waiting so a concurrent Delete may
-// remove sandbox metadata without invalidating the runtime wait goroutine.
-func (m *Manager) oomCgroupName(sandboxID string) string {
-	if m.cgroupMgr == nil {
-		return ""
+func (m *Manager) bindOOM(sb *Sandbox) {
+	name := sandboxCgroupPath(sb.Spec)
+	if m.cgroupMgr == nil || name == "" || sb.Status.Get().hasExitResult() {
+		return
 	}
-	resource, err := m.CollectResourceByID(sandboxID)
+	event, err := m.cgroupMgr.OOMEvent(name)
 	if err != nil {
-		logrus.Warnf("oom monitor: collect resource for %s failed: %v", sandboxID, err)
-		return ""
+		logrus.Warnf("subscribe OOM for %s: %v", sb.Metadata.ID, err)
+		return
 	}
-	cgroupName, ok := resource.Resources[config.ResourceNameCgroup]
-	if !ok || cgroupName == "" {
-		logrus.Warnf("oom monitor: cgroup name missing for %s, skipping", sandboxID)
-		return ""
-	}
-	return cgroupName
+	sb.oomEvent = event
 }
 
 func (m *Manager) oomKilled(sandboxID, cgroupName string) bool {
@@ -708,14 +655,6 @@ func sandboxMetricsTarget(sb *Sandbox) (MetricsTarget, bool) {
 		return MetricsTarget{}, false
 	}
 
-	cgroupPath := ""
-	if sb.Spec.Annotations != nil {
-		cgroupPath = sb.Spec.Annotations[config.ResourceAnnotationKeyPrefix+config.ResourceNameCgroup]
-	}
-	if cgroupPath == "" && sb.Spec.Linux != nil {
-		cgroupPath = sb.Spec.Linux.CgroupsPath
-	}
-
 	labels := make(map[string]string, len(sb.Metadata.MetricLabels)+2)
 	for key, value := range sb.Metadata.MetricLabels {
 		labels[key] = value
@@ -725,20 +664,43 @@ func sandboxMetricsTarget(sb *Sandbox) (MetricsTarget, bool) {
 	return MetricsTarget{
 		SandboxID:    sb.Metadata.ID,
 		RuntimeClass: sb.Metadata.RuntimeHandler,
-		CgroupPath:   cgroupPath,
+		CgroupPath:   sandboxCgroupPath(sb.Spec),
 		CPULimit:     sandboxCPULimit(sb.Spec),
 		MetricLabels: labels,
 	}, true
 }
 
+func sandboxCgroupPath(s *spec.Spec) string {
+	if s != nil {
+		if name := s.Annotations[config.ResourceAnnotationKeyPrefix+config.ResourceNameCgroup]; name != "" {
+			return name
+		}
+		if s.Linux != nil {
+			return s.Linux.CgroupsPath
+		}
+	}
+	return ""
+}
+
 func (m *Manager) notifySandboxStopped(sb *Sandbox) {
-	if m.OnSandboxStopped == nil {
+	m.lifecycleMu.Lock()
+	callback := m.OnSandboxStopped
+	m.lifecycleMu.Unlock()
+	if callback == nil {
 		return
 	}
 	target, ok := sandboxMetricsTarget(sb)
 	if ok {
-		m.OnSandboxStopped(target)
+		callback(target)
 	}
+}
+
+// SetSandboxStoppedCallback installs a local metrics callback while recovery
+// monitors may already be running. The callback must not perform network I/O.
+func (m *Manager) SetSandboxStoppedCallback(callback func(MetricsTarget)) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.OnSandboxStopped = callback
 }
 
 func sandboxCPULimit(sandboxSpec *spec.Spec) float64 {
@@ -856,10 +818,8 @@ func (m *Manager) CollectResourceByID(id string) (OccupiedResource, error) {
 		}
 	}
 
-	if _, ok := resource.Resources[config.ResourceNameCgroup]; !ok {
-		if oci.Linux.CgroupsPath != "" {
-			resource.Resources[config.ResourceNameCgroup] = oci.Linux.CgroupsPath
-		}
+	if resource.Resources[config.ResourceNameCgroup] == "" && oci.Linux != nil && oci.Linux.CgroupsPath != "" {
+		resource.Resources[config.ResourceNameCgroup] = oci.Linux.CgroupsPath
 	}
 	logrus.Debugf("collect resource for %s success, details: %+v", id, resource.Resources)
 	return resource, nil
@@ -885,6 +845,8 @@ func (m *Manager) CleanSandboxRoot(id string) {
 func (m *Manager) Delete(id string) {
 	// Keep the ID reserved until root cleanup and exit notifications finish.
 	defer m.ReleaseID(id)
+	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
+	defer unlock()
 
 	if sb, ok := m.sandboxes.Get(id); ok {
 		m.notifySandboxStopped(sb)
@@ -897,16 +859,20 @@ func (m *Manager) Delete(id string) {
 		return
 	}
 
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.sandboxes.Remove(id)
 
 	// Close monitor after m.sandboxes.Remove(id) to avoid the race condition
 	// that stop monitor first then housekeeping loop sandboxes and start monitor once again.
-	m.stopMonitor(id)
+	m.retireMonitor(id)
+}
 
-	// Wake up any pending WaitForExit callers; subsequent calls will hit the
-	// ErrNotFound fast path because the sandbox is no longer tracked.
+// The caller holds lifecycleMu across removing the monitor and its notifier.
+func (m *Manager) retireMonitor(id string) {
+	m.stopMonitor(id)
 	if n, ok := m.exitNotifiers.Pop(id); ok {
-		n.close()
+		n.publish(Status{}, errord.ErrNotFound)
 	}
 }
 
@@ -917,10 +883,9 @@ func (m *Manager) stopMonitor(id string) {
 }
 
 func (m *Manager) ReceiveEvent(event Event) {
-	if event.Type == EventTypeCreate {
-		// Start returns immediately after publishing this event. Handle Create
-		// synchronously so a concurrent Wait cannot observe the sandbox before
-		// its exit notifier has been registered.
+	switch event.Type {
+	case EventTypeCreate, EventTypeDelete, EventTypeExit:
+		// Resolve attempt-specific operations before the ID can be reused.
 		m.syncEvent(event)
 		return
 	}
@@ -929,78 +894,5 @@ func (m *Manager) ReceiveEvent(event Event) {
 		logrus.Debugf("receive event: %+v", event)
 	case <-m.stopChan:
 		logrus.Debugf("ignore event after sandbox manager shutdown: %+v", event)
-	}
-}
-
-func (m *Manager) SetExit(id string, exitCode int32, finishAt string, oomKilled bool) error {
-	sb, ok := m.sandboxes.Get(id)
-	if !ok {
-		return errord.ErrNotFound
-	}
-	if sb.Status == nil {
-		return errord.ErrNotFound
-	}
-
-	// update status
-	if err := sb.Status.UpdateSync(func(status Status) (Status, error) {
-		status.Pid = -1
-		status.ExitCode = exitCode
-		status.OOMKilled = oomKilled
-		if finishAt == "" || finishAt == "0" {
-			finishAt = time.Now().Format(time.RFC3339Nano)
-		}
-		status.FinishedAt = finishAt
-		return status, nil
-	}); err != nil {
-		logrus.Errorf("update sandbox %s status failed: %v", id, err)
-	} else {
-		m.notifySandboxStopped(sb)
-	}
-	// Broadcast the exit only after the terminal status has been persisted, so
-	// WaitForExit consumers always observe the final status.
-	if n, ok := m.exitNotifiers.Get(id); ok {
-		n.close()
-	}
-	return nil
-}
-
-// WaitForExit blocks until the sandbox reaches its terminal state, ctx is
-// cancelled, or the manager is shutting down.
-//   - Unknown sandbox id returns errord.ErrNotFound immediately.
-//   - Already-exited sandboxes (FinishedAt != "") return immediately via the
-//     fast path, even if no notifier is registered (e.g. after recovery).
-//   - Multiple concurrent waiters are supported; SetExit broadcasts to all.
-func (m *Manager) WaitForExit(ctx context.Context, id string) (Status, error) {
-	c, ok := m.sandboxes.Get(id)
-	if !ok {
-		return Status{}, errord.ErrNotFound
-	}
-	if c.Status == nil {
-		return Status{}, errord.ErrNotFound
-	}
-	if s := c.Status.Get(); s.FinishedAt != "" {
-		return s, nil
-	}
-	n, ok := m.exitNotifiers.Get(id)
-	if !ok {
-		// Fall back to a fresh status read in case the sandbox exited while
-		// we were looking up the notifier.
-		if s := c.Status.Get(); s.FinishedAt != "" {
-			return s, nil
-		}
-		return Status{}, errord.ErrNotFound
-	}
-	select {
-	case <-n.done:
-		return c.Status.Get(), nil
-	case <-ctx.Done():
-		return Status{}, ctx.Err()
-	case <-m.stopChan:
-		// Manager is shutting down; surface as a context-style cancellation
-		// when the caller's ctx is still live.
-		if err := ctx.Err(); err != nil {
-			return Status{}, err
-		}
-		return Status{}, context.Canceled
 	}
 }

@@ -47,8 +47,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 // newTestService creates an sandboxService with a real sandbox.Manager backed by a temp dir.
@@ -184,34 +186,78 @@ func TestWait_NotFound(t *testing.T) {
 	assert.Error(t, err)
 }
 
-type waitHeaders struct {
-	grpc.ServerTransportStream
-	header metadata.MD
-}
+// Exercise the generated client and the HTTP/2 transport, including response
+// headers on success and their absence on an unsuccessful RPC.
+func TestWaitAndListExitReason(t *testing.T) {
+	service := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
+	listener := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer()
+	service.RegisterServer(server)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient("passthrough:///sandboxd", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	client := runtime.NewSandboxServiceClient(conn)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const legacyMessage = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"
+	const finished = "2026-05-08T00:00:42Z"
 
-func (s *waitHeaders) SetHeader(md metadata.MD) error {
-	s.header = metadata.Join(s.header, md)
-	return nil
-}
-
-func TestWaitReportsPersistedExitReason(t *testing.T) {
 	for _, tc := range []struct {
-		reason string
-		oom    bool
-	}{{"exited", false}, {"oom_killed", true}} {
-		t.Run(tc.reason, func(t *testing.T) {
-			s := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
-			const id = "sbox-wait-response"
-			storeSandboxForDelete(t, s, id)
-			require.NoError(t, s.sandboxManager.SetExit(id, 137, time.Now().Format(time.RFC3339Nano), tc.oom))
-			stream := &waitHeaders{}
-			ctx := grpc.NewContextWithServerTransportStream(context.Background(), stream)
-			resp, err := s.Wait(ctx, &runtime.WaitRequest{ID: id})
+		name, legacyStatus, header, message string
+		reason                              runtime.SandboxExitReason
+		oom                                 bool
+	}{
+		{name: "exit-137", reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, header: "exited"},
+		{name: "oom", oom: true, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, header: "oom_killed", message: legacyMessage},
+		{name: "legacy-oom", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08 00:00:42 +0000 UTC m=+1.5","ExitCode":137,"oom_killed":true}`, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, header: "oom_killed", message: legacyMessage},
+		{name: "legacy-unclassified", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08 00:00:42 +0000 UTC","ExitCode":137}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "sbox-" + tc.name
+			if tc.legacyStatus != "" {
+				dir := filepath.Join(service.config.RootDir, "containers", id)
+				require.NoError(t, os.MkdirAll(dir, 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, config.SandboxStatusFile), []byte(tc.legacyStatus), 0600))
+			}
+			storeSandboxForDelete(t, service, id)
+			if tc.legacyStatus == "" {
+				require.NoError(t, service.sandboxManager.SetExit(id, 137, finished, tc.oom))
+			}
+			var headers metadata.MD
+			wait, err := client.Wait(ctx, &runtime.WaitRequest{ID: id}, grpc.Header(&headers))
 			require.NoError(t, err)
-			assert.Equal(t, int32(137), resp.ExitCode)
-			assert.Equal(t, []string{tc.reason}, stream.header.Get("sandboxd-exit-reason"))
-			assert.Equal(t, tc.oom, strings.Contains(resp.Message, "oom-killed"))
+			require.Equal(t, tc.reason, wait.ExitReason)
+			require.EqualValues(t, 137, wait.ExitCode)
+			require.Equal(t, tc.message, wait.Message)
+			if tc.header == "" {
+				require.Empty(t, headers.Get("sandboxd-exit-reason"))
+			} else {
+				require.Equal(t, []string{tc.header}, headers.Get("sandboxd-exit-reason"))
+			}
+			list, err := client.List(ctx, &runtime.ListSandboxesRequest{ID: id})
+			require.NoError(t, err)
+			require.Len(t, list.Sandboxes, 1)
+			got := list.Sandboxes[0]
+			require.Equal(t, runtime.SandboxState_SANDBOX_STATE_EXITED, got.State)
+			require.Equal(t, wait.ExitReason, got.ExitReason)
+			require.Equal(t, wait.ExitCode, got.ExitCode)
+			require.Equal(t, time.Date(2026, 5, 8, 0, 0, 42, 0, time.UTC).Unix(), got.FinishedAt)
 		})
+	}
+	const running = "sbox-no-monitor"
+	storeSandboxForDelete(t, service, running)
+	list, err := client.List(ctx, &runtime.ListSandboxesRequest{ID: running})
+	require.NoError(t, err)
+	require.Equal(t, runtime.SandboxExitReason_SANDBOX_EXIT_REASON_UNSPECIFIED, list.Sandboxes[0].ExitReason)
+	for id, code := range map[string]codes.Code{"": codes.InvalidArgument, "sbox-missing": codes.NotFound, running: codes.Unavailable} {
+		var headers metadata.MD
+		wait, err := client.Wait(ctx, &runtime.WaitRequest{ID: id}, grpc.Header(&headers))
+		require.Equal(t, code, status.Code(err))
+		require.Nil(t, wait)
+		require.Empty(t, headers.Get("sandboxd-exit-reason"))
 	}
 }
 

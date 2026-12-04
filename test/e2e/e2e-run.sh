@@ -1780,6 +1780,19 @@ wait_for_exit_code_log() {
     fail "sandbox ${sandbox_id} did not record exit code ${exit_code}"
 }
 
+assert_inspected_exit() {
+    local sandbox_id="$1" reason="$2" code="$3" i
+    for i in $(seq 1 100); do
+        if sbox_cmd inspect "${sandbox_id}" | jq -e --arg reason "${reason}" --argjson code "${code}" \
+            '.exit_reason == $reason and .exit_code == $code and .finished_at > 0' >/dev/null; then
+            log "inspect ${sandbox_id} reported ${reason} with exit code ${code}"
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "inspect ${sandbox_id} did not report ${reason} with exit code ${code}"
+}
+
 assert_wait_log() {
     local sandbox_id="$1"
     local oom="$2"
@@ -2591,6 +2604,7 @@ run_partial_oom_check() {
     wait "${hog_pid}" || true
     assert_wait_log "${SANDBOX_ID}" true
     wait_for_exit_code_log "${SANDBOX_ID}" 137
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_OOM_KILLED 137
     if [ "${CGROUP_MODE}" = v2 ]; then
         local oom_after
         oom_after="$(awk '$1 == "oom_kill" { print $2 }' "${child}/memory.events")"
@@ -2676,6 +2690,13 @@ run_runsc_checks() {
 
     run_partial_oom_check
 
+    SANDBOX_ID="$(sbox_cmd start --quiet --runtime runsc \
+        --sandbox-id sbox-e2e-exit-137 --rootfs "${ROOTFS}" \
+        --cpu-millicores 1000 --memory-mb "${memory_mb}" /bin/sh -c 'exit 137')"
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 137
+    sbox_cmd delete "${SANDBOX_ID}"
+    SANDBOX_ID=""
+
     log "starting immediate OOM sandbox"
     local oom_memory_mb
     local reused_memory_mb
@@ -2694,6 +2715,7 @@ run_runsc_checks() {
     cache_cgroup="$(wait_for_sandbox_cgroup "${SANDBOX_ID}")"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 600
     assert_wait_log "${SANDBOX_ID}" true
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_OOM_KILLED 137
     if [ "${CGROUP_MODE}" = "v2" ]; then
         local oom_kills
         oom_kills="$(awk '$1 == "oom_kill" { print $2 }' "${cache_cgroup}/memory.events")"

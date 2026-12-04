@@ -44,6 +44,11 @@ func TestMustInt64(t *testing.T) {
 			want: 1680162795,
 		},
 		{
+			name: "legacy sandbox finish time",
+			args: args{timestamp: "2023-03-30 15:53:15.73829398 +0800 CST m=+0.123456"},
+			want: 1680162795,
+		},
+		{
 			name: "unix format",
 			args: args{
 				timestamp: "1680162795",

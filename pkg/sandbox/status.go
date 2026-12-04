@@ -57,6 +57,13 @@ import (
 // statusVersion is current version of sandbox status.
 const statusVersion = "v1"
 
+type exitSource string
+
+const (
+	exitFromMonitor   exitSource = "monitor"
+	exitFromInventory exitSource = "inventory"
+)
+
 // versionedStatus is the internal used versioned sandbox status.
 type versionedStatus struct {
 	// Version indicates the version of the versioned sandbox status.
@@ -74,10 +81,12 @@ type Status struct {
 	FinishedAt string
 	// ExitCode is the sandbox exit code.
 	ExitCode int32
-	// OOMKilled indicates the sandbox's init process was killed by the
-	// kernel OOM killer (detected via the memory cgroup oom_control eventfd).
-	// Defaults to false, including for status files written by older versions.
+	// OOMKilled records a host cgroup OOM for this lease, including when the
+	// kernel selected a worker while sandbox init was still alive.
 	OOMKilled bool `json:"oom_killed,omitempty"`
+	// ExitSource distinguishes a monitor result from a stopped inventory entry
+	// without an exit code. Legacy checkpoints have no source.
+	ExitSource exitSource `json:"exit_source,omitempty"`
 	// Unknown indicates that the sandbox status is not fully loaded.
 	// This field doesn't need to be checkpointed.
 	Unknown bool `json:"-"`
@@ -89,7 +98,7 @@ type Status struct {
 func (s Status) Equal(other Status) bool {
 	if s.Pid != other.Pid || s.StartedAt != other.StartedAt ||
 		s.FinishedAt != other.FinishedAt || s.ExitCode != other.ExitCode ||
-		s.OOMKilled != other.OOMKilled ||
+		s.OOMKilled != other.OOMKilled || s.ExitSource != other.ExitSource ||
 		s.Unknown != other.Unknown {
 		return false
 	}
@@ -107,6 +116,24 @@ func (s Status) Equal(other Status) bool {
 		s.Resources.MemoryLimitInBytes == other.Resources.MemoryLimitInBytes &&
 		s.Resources.MemorySwapLimitInBytes == other.Resources.MemorySwapLimitInBytes &&
 		s.Resources.OomScoreAdj == other.Resources.OomScoreAdj
+}
+
+// Historical terminal records remain readable. Inventory alone cannot resolve Wait.
+func (s Status) hasExitResult() bool {
+	return s.FinishedAt != "" && s.ExitSource != exitFromInventory &&
+		(s.OOMKilled || s.ExitSource == exitFromMonitor || s.ExitCode >= 0)
+}
+
+func (s Status) ExitReason() runtime.SandboxExitReason {
+	if s.hasExitResult() {
+		if s.OOMKilled {
+			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED
+		}
+		if s.ExitSource == exitFromMonitor {
+			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED
+		}
+	}
+	return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_UNSPECIFIED
 }
 
 // State returns current state of the sandbox based on the sandbox status.
@@ -208,15 +235,18 @@ func GenerateStatusFromState(state *svc.State, path string) StatusStorage {
 		path: path,
 	}
 
-	// means sandboxd didn't catch the exit event
-	if state.Status != svc.SandboxStatusRunning {
-		s.status.FinishedAt = time.Now().String()
+	switch state.Status {
+	case svc.SandboxStatusExited:
+		s.status = UpdateStatusByState(state, s.status)
+	case svc.SandboxStatusRunning:
+	default:
+		s.status.Unknown = true
 	}
 	return s
 }
 
 func UpdateStatusByState(state *svc.State, status Status) Status {
-	if state == nil {
+	if state == nil || status.hasExitResult() {
 		return status
 	}
 	switch state.Status {
@@ -226,6 +256,7 @@ func UpdateStatusByState(state *svc.State, status Status) Status {
 			status.StartedAt = state.Created
 		}
 		status.FinishedAt = ""
+		status.ExitSource = ""
 		status.ExitCode = -1
 		status.Unknown = false
 	case svc.SandboxStatusExited:
@@ -235,7 +266,9 @@ func UpdateStatusByState(state *svc.State, status Status) Status {
 			status.StartedAt = state.Created
 		}
 		if status.FinishedAt == "" {
-			status.FinishedAt = time.Now().String()
+			status.FinishedAt = time.Now().Format(time.RFC3339Nano)
+			status.ExitCode = -1
+			status.ExitSource = exitFromInventory
 		}
 	}
 	return status
