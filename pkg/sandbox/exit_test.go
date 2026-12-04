@@ -111,6 +111,49 @@ func TestMonitorRetriesOnlyFailedOperation(t *testing.T) {
 	}
 }
 
+func TestNewWaitBlocksAfterRuntimeReconnects(t *testing.T) {
+	const id = "sbox-wait-reconnect"
+	attached := make(chan struct{})
+	exit := make(chan struct{})
+	var calls atomic.Int32
+	handlers := cmap.New[svc.Handler]()
+	handlers.Set("runsc", &diagnosticWaitHandler{wait: func(ctx context.Context) (svc.Exit, error) {
+		if calls.Add(1) == 1 {
+			return svc.Exit{}, errors.New("lost first connection")
+		}
+		close(attached)
+		select {
+		case <-exit:
+			return svc.Exit{ExitCode: 42}, nil
+		case <-ctx.Done():
+			return svc.Exit{}, ctx.Err()
+		}
+	}})
+	m, err := NewManager(t.TempDir(), handlers, make(chan bool, 1), nil, 10)
+	require.NoError(t, err)
+	t.Cleanup(m.Stop)
+	meta := &api.SandboxMetadata{ID: id, RuntimeHandler: "runsc"}
+	require.NoError(t, m.StoreMetadata(id, meta))
+	m.ReceiveEvent(Event{Type: EventTypeCreate, SandboxID: id, MetaData: meta})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err = m.WaitForExit(ctx, id)
+	require.ErrorContains(t, err, "lost first connection")
+	select {
+	case <-attached:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	probe, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer stop()
+	_, err = m.WaitForExit(probe, id)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	close(exit)
+	got, err := m.WaitForExit(ctx, id)
+	require.NoError(t, err)
+	require.EqualValues(t, 42, got.ExitCode)
+}
+
 func TestWaitUsesExitEvidenceAcrossInventoryAndRecovery(t *testing.T) {
 	m, id := newWaitForExitManager(t, "sbox-inventory")
 	sb, _ := m.Get(id)
@@ -166,12 +209,11 @@ func TestLateExitCannotAffectReusedID(t *testing.T) {
 	require.ErrorIs(t, err, errord.ErrNotFound)
 	// Even an in-flight runtime error cannot replace the deletion result.
 	old.publish(Status{}, errord.ErrUnavailable)
-	_, err = old.result()
-	require.ErrorIs(t, err, errord.ErrNotFound)
+	require.ErrorIs(t, old.observation().err, errord.ErrNotFound)
 	sb, _ := m.Get(id)
 	require.Empty(t, sb.Status.Get().FinishedAt)
 	select {
-	case <-next.done:
+	case <-next.observation().done:
 		t.Fatal("a previous attempt woke the new waiter")
 	default:
 	}

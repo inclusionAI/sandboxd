@@ -2189,6 +2189,23 @@ run_kata_checks() {
     assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 23
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
+
+    log "testing a Kata shim that exits while sandboxd is down"
+    SANDBOX_ID="$(sbox_cmd start --quiet --runtime kata --sandbox-id sbox-e2e-kata-offline \
+        --rootfs "${ROOTFS}" --cpu-millicores 100 --memory-mb 256 /bin/sleep 300)"
+    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING" 300
+    local shim_pid
+    shim_pid="$(cat "${SANDBOXD_ROOT}/containers/${SANDBOX_ID}/shim.pid")"
+    [[ "${shim_pid}" =~ ^[0-9]+$ ]] && [ "${shim_pid}" -gt 1 ] || fail "invalid Kata shim PID"
+    tr '\0' '\n' <"/proc/${shim_pid}/cmdline" | grep -Fx -- "${SANDBOX_ID}" >/dev/null || \
+        fail "shim PID ${shim_pid} does not belong to ${SANDBOX_ID}"
+    crash_sandboxd
+    kill -KILL "${shim_pid}"
+    wait_for_process_exit "${shim_pid}" "offline Kata shim"
+    start_sandboxd
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 255
+    sbox_cmd delete "${SANDBOX_ID}"
+    SANDBOX_ID=""
 }
 
 run_firecracker_checks() {

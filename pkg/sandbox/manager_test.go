@@ -288,7 +288,7 @@ func TestDeleteKeepsIDReservedUntilCleanupFinishes(t *testing.T) {
 	m.Delete(id)
 	assert.True(t, cleaned)
 	assert.False(t, m.sandboxes.Has(id))
-	for name, done := range map[string]<-chan struct{}{"monitor": monitorStop, "exit waiter": notifier.done} {
+	for name, done := range map[string]<-chan struct{}{"monitor": monitorStop, "exit waiter": notifier.observation().done} {
 		select {
 		case <-done:
 		default:
@@ -608,7 +608,7 @@ func TestReceiveCreateAndStopAreLinearized(t *testing.T) {
 		assert.False(t, m.monitorStopChan.Has(id))
 		if notifier, ok := m.exitNotifiers.Get(id); ok {
 			select {
-			case <-notifier.done:
+			case <-notifier.observation().done:
 			default:
 				t.Fatal("exit notifier remained open after Stop")
 			}

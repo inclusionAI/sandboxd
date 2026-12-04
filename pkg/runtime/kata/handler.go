@@ -133,6 +133,9 @@ func (k *Handler) Start(ctx context.Context, startConfig runtimecore.StartConfig
 	if err != nil {
 		return err
 	}
+	if err := os.Remove(filepath.Join(bundlePath, shimStoppedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear previous Kata shim exit: %w", err)
+	}
 	rootfsKind, err := classifyKataRootfs(startConfig.Rootfs)
 	if err != nil {
 		return err
@@ -301,13 +304,27 @@ func (k *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if len(deleteErrors) > 0 {
 		return errors.Join(deleteErrors...)
 	}
+	if err := os.Remove(filepath.Join(bundlePath, shimStoppedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 
 func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit, error) {
 	instance, ok := k.shims.Get(sandboxID)
 	if !ok {
-		return runtimecore.Exit{}, fmt.Errorf("kata shim for %s is not available", sandboxID)
+		bundle, err := k.bundlePath(sandboxID)
+		if err != nil {
+			return runtimecore.Exit{}, err
+		}
+		observed, err := readStoppedShim(bundle)
+		if errors.Is(err, os.ErrNotExist) {
+			return runtimecore.Exit{}, fmt.Errorf("kata shim for %s is not available", sandboxID)
+		}
+		if err != nil {
+			return runtimecore.Exit{}, err
+		}
+		return stoppedShimExit(observed), nil
 	}
 	client, err := connectKataShim(instance.address)
 	var response *shimWaitResponse
@@ -320,7 +337,7 @@ func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 			return runtimecore.Exit{}, ctx.Err()
 		}
 		if instance.pid > 0 && !kataProcessAlive(instance.pid) {
-			return runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}, nil
+			return stoppedShimExit(time.Now()), nil
 		}
 		return runtimecore.Exit{}, err
 	}
@@ -329,6 +346,10 @@ func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 		exitedAt = response.ExitedAt.AsTime()
 	}
 	return runtimecore.Exit{ExitedAt: exitedAt, ExitCode: int(response.ExitStatus)}, nil
+}
+
+func stoppedShimExit(observed time.Time) runtimecore.Exit {
+	return runtimecore.Exit{ExitedAt: observed, ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}
 }
 
 func (k *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {

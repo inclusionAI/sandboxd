@@ -186,10 +186,23 @@ func TestWait_NotFound(t *testing.T) {
 	assert.Error(t, err)
 }
 
+type backendWaitError struct {
+	svc.FakeRuntimeHandler
+	err error
+}
+
+func (h *backendWaitError) Wait(context.Context, string) (svc.Exit, error) {
+	return svc.Exit{}, h.err
+}
+
 // Exercise the generated client and the HTTP/2 transport, including response
 // headers on success and their absence on an unsuccessful RPC.
 func TestWaitAndListExitReason(t *testing.T) {
-	service := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
+	service := newTestService(t, map[string]svc.Handler{
+		"runsc":    svc.NewFakeRuntimeHandler(),
+		"kata":     &backendWaitError{err: status.Error(codes.NotFound, "shim task absent")},
+		"internal": &backendWaitError{err: status.Error(codes.Internal, "backend observer failed")},
+	})
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
 	service.RegisterServer(server)
@@ -260,6 +273,19 @@ func TestWaitAndListExitReason(t *testing.T) {
 		require.Nil(t, wait)
 		require.Empty(t, headers.Get("sandboxd-exit-reason"))
 	}
+	for backend, diagnostic := range map[string]string{"kata": "shim task absent", "internal": "backend observer failed"} {
+		id := "sbox-" + backend
+		meta := &runtime.SandboxMetadata{ID: id, RuntimeHandler: backend}
+		require.NoError(t, service.sandboxManager.StoreMetadata(id, meta))
+		service.sandboxManager.ReceiveEvent(sandbox.Event{Type: sandbox.EventTypeCreate, SandboxID: id, MetaData: meta})
+		var headers metadata.MD
+		response, err := client.Wait(ctx, &runtime.WaitRequest{ID: id}, grpc.Header(&headers))
+		require.Nil(t, response)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.ErrorContains(t, err, diagnostic)
+		require.Empty(t, headers.Get("sandboxd-exit-reason"))
+	}
+
 }
 
 func TestResetMetadataIfResourceStateIncompatible_RemovesLegacyResourceState(t *testing.T) {

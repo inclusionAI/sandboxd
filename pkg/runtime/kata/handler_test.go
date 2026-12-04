@@ -20,8 +20,10 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,6 +35,7 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	cmap "github.com/orcaman/concurrent-map/v2"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -560,6 +563,8 @@ func TestDeleteKataSandboxRemovesSharedPath(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sharedRoot, sandboxID)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Kata shared path remains: %v", err)
 	}
+	_, err := handler.Wait(t.Context(), sandboxID)
+	require.Error(t, err, "a malformed PID cannot prove a runtime stop")
 }
 
 func TestDeleteKataSandboxPreservesSharedPathWhenShimStopFails(t *testing.T) {
@@ -648,6 +653,41 @@ func TestRecoverShimsCleansDeadKataBundle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sharedRoot, sandboxID)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("orphaned Kata shared path remains: %v", err)
 	}
+}
+
+func TestWaitForRecoveredDeadShim(t *testing.T) {
+	root := t.TempDir()
+	id := "sbox-recovered-kata"
+	bundle := filepath.Join(root, id)
+	require.NoError(t, os.Mkdir(bundle, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "shim.pid"), []byte("1073741824"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "address"), []byte("unix://stale"), 0600))
+	newHandler := func() *Handler {
+		return &Handler{binary: "/bin/true", sandboxRoot: root, shims: cmap.New[*kataShimInstance]()}
+	}
+	h := newHandler()
+	h.recoverShims()
+	require.NoFileExists(t, filepath.Join(bundle, "shim.pid"))
+	got, err := h.Wait(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, 255, got.ExitCode)
+	require.Equal(t, runtimecore.ExitFromRuntimeStop, got.Source)
+	require.False(t, got.ExitedAt.IsZero())
+	// A stale shim.pid must never make recovery signal a different process.
+	child := exec.CommandContext(t.Context(), "sleep", "60")
+	require.NoError(t, child.Start())
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "shim.pid"), []byte(strconv.Itoa(child.Process.Pid)), 0600))
+	h = newHandler()
+	h.recoverShims()
+	require.True(t, kataProcessAlive(child.Process.Pid))
+	require.NoFileExists(t, filepath.Join(bundle, "shim.pid"))
+	again, err := h.Wait(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, got, again)
+	require.NoError(t, h.Delete(t.Context(), id))
+	_, err = h.Wait(t.Context(), id)
+	require.Error(t, err)
 }
 
 func TestPrepareKataResourceSpec(t *testing.T) {

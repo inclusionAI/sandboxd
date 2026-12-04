@@ -1846,6 +1846,11 @@ func (h *sandboxService) Wait(ctx context.Context, request *runtime.WaitRequest)
 		return nil, errord.ToGRPC(errord.ErrInvalidArgument)
 	}
 	s, err := h.sandboxManager.WaitForExit(ctx, request.ID)
+	if errord.IsUnavailable(err) {
+		// Backend task status belongs to a different API and ID namespace.
+		// Keep its diagnostic, but expose the monitor's retry decision.
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}

@@ -29,11 +29,13 @@ import (
 	"time"
 
 	"github.com/containerd/ttrpc"
+	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const kataTaskService = "containerd.task.v2.Task"
+const shimStoppedFile = "kata-shim-stopped"
 
 type kataShimInstance struct {
 	pid        int
@@ -94,13 +96,9 @@ func (k *Handler) startShim(
 		return nil, fmt.Errorf("persist shim address: %w", err)
 	}
 
-	pidBytes, err := os.ReadFile(filepath.Join(bundlePath, "shim.pid"))
+	pid, err := readShimPID(bundlePath)
 	if err != nil {
-		return nil, fmt.Errorf("read shim pid: %w", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
-	if err != nil || pid <= 0 {
-		return nil, fmt.Errorf("invalid shim pid %q", strings.TrimSpace(string(pidBytes)))
+		return nil, err
 	}
 
 	client, err := connectKataShim(address)
@@ -240,10 +238,8 @@ func (k *Handler) forceStopShim(ctx context.Context, sandboxID, bundlePath strin
 	)
 	cmd.Dir = bundlePath
 	commandErr := cmd.Run()
-	if pidBytes, err := os.ReadFile(filepath.Join(bundlePath, "shim.pid")); err == nil {
-		if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(pidBytes))); parseErr == nil && kataProcessAlive(pid) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
+	if pid, err := readShimPID(bundlePath); err == nil && kataProcessAlive(pid) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 	k.shims.Remove(sandboxID)
 	_ = os.Remove(filepath.Join(bundlePath, "shim.pid"))
@@ -252,6 +248,18 @@ func (k *Handler) forceStopShim(ctx context.Context, sandboxID, bundlePath strin
 		return commandErr
 	}
 	return nil
+}
+
+func readShimPID(bundle string) (int, error) {
+	data, err := os.ReadFile(filepath.Join(bundle, "shim.pid"))
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 32)
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("invalid Kata shim PID %q", strings.TrimSpace(string(data)))
+	}
+	return int(pid), nil
 }
 
 func kataShimStateExists(bundlePath string) bool {
@@ -297,6 +305,24 @@ func waitForKataProcess(pid int, timeout time.Duration) bool {
 	return kataProcessAlive(pid)
 }
 
+// Keep the observation time across daemon restarts and PID reuse. The
+// cleanup command may remove both the shim address and its PID file.
+func recordStoppedShim(bundle string) error {
+	return util.AtomicWriteFile(filepath.Join(bundle, shimStoppedFile), []byte(time.Now().UTC().Format(time.RFC3339Nano)), 0600)
+}
+
+func readStoppedShim(bundle string) (time.Time, error) {
+	data, err := os.ReadFile(filepath.Join(bundle, shimStoppedFile))
+	if err != nil {
+		return time.Time{}, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, string(data))
+	if err != nil || t.IsZero() {
+		return time.Time{}, fmt.Errorf("invalid Kata shim stop time %q", data)
+	}
+	return t, nil
+}
+
 func (k *Handler) recoverShims() {
 	entries, err := os.ReadDir(k.sandboxRoot)
 	if err != nil {
@@ -308,42 +334,61 @@ func (k *Handler) recoverShims() {
 			continue
 		}
 		bundlePath := filepath.Join(k.sandboxRoot, entry.Name())
-		pidBytes, err := os.ReadFile(filepath.Join(bundlePath, "shim.pid"))
-		if err != nil {
-			if isKataRuntimeBundle(bundlePath) {
+		_, markerErr := readStoppedShim(bundlePath)
+		pid, pidErr := readShimPID(bundlePath)
+		switch {
+		case markerErr == nil:
+			// A recorded PID may have since been reused by another process.
+		case !errors.Is(markerErr, os.ErrNotExist):
+			logrus.WithError(markerErr).Warnf("kata: read stopped marker for %s", entry.Name())
+			continue
+		case pidErr != nil:
+			var pathErr *os.PathError
+			if errors.As(pidErr, &pathErr) && !errors.Is(pidErr, os.ErrNotExist) {
+				logrus.WithError(pidErr).Warnf("kata: read shim PID for %s", entry.Name())
+				continue
+			}
+			if !errors.Is(pidErr, os.ErrNotExist) || isKataRuntimeBundle(bundlePath) {
 				k.cleanupOrphanedShim(entry.Name(), bundlePath)
 			}
 			continue
+		case kataProcessAlive(pid):
+			k.recoverLiveShim(entry, bundlePath, pid)
+			continue
+		default:
+			if err := recordStoppedShim(bundlePath); err != nil {
+				logrus.WithError(err).Warnf("kata: retain shim PID for %s until its stop can be recorded", entry.Name())
+				continue
+			}
 		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
-		if err != nil || !kataProcessAlive(pid) {
-			k.cleanupOrphanedShim(entry.Name(), bundlePath)
+		if err := os.Remove(filepath.Join(bundlePath, "shim.pid")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logrus.WithError(err).Warnf("kata: retire dead shim PID for %s", entry.Name())
 			continue
 		}
-		addressBytes, err := os.ReadFile(filepath.Join(bundlePath, "address"))
-		if err != nil {
-			logrus.Warnf("kata: recover %s without address: %v", entry.Name(), err)
-			continue
-		}
-		address := strings.TrimSpace(string(addressBytes))
-		client, err := connectKataShim(address)
-		if err != nil {
-			logrus.Warnf("kata: reconnect %s: %v", entry.Name(), err)
-			continue
-		}
-		_ = client.Close()
-		createdAt := time.Now()
-		if info, statErr := entry.Info(); statErr == nil {
-			createdAt = info.ModTime()
-		}
-		k.shims.Set(entry.Name(), &kataShimInstance{
-			pid:        pid,
-			address:    address,
-			createdAt:  createdAt,
-			bundlePath: bundlePath,
-		})
-		logrus.Infof("kata: recovered sandbox %s with shim pid %d", entry.Name(), pid)
+		k.cleanupOrphanedShim(entry.Name(), bundlePath)
 	}
+}
+
+func (k *Handler) recoverLiveShim(entry os.DirEntry, bundlePath string, pid int) {
+	addressBytes, err := os.ReadFile(filepath.Join(bundlePath, "address"))
+	if err != nil {
+		logrus.Warnf("kata: recover %s without address: %v", entry.Name(), err)
+		return
+	}
+	address := strings.TrimSpace(string(addressBytes))
+	// Wait and List reconnect themselves. A temporary dial failure during
+	// discovery must not leave this live instance permanently unobservable.
+	createdAt := time.Now()
+	if info, statErr := entry.Info(); statErr == nil {
+		createdAt = info.ModTime()
+	}
+	k.shims.Set(entry.Name(), &kataShimInstance{
+		pid:        pid,
+		address:    address,
+		createdAt:  createdAt,
+		bundlePath: bundlePath,
+	})
+	logrus.Infof("kata: recovered sandbox %s with shim pid %d", entry.Name(), pid)
 }
 
 func (k *Handler) cleanupOrphanedShim(sandboxID, bundlePath string) {

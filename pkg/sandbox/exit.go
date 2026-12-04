@@ -18,38 +18,53 @@ import (
 
 var errManagerStopped = fmt.Errorf("sandbox manager stopped: %w", errord.ErrUnavailable)
 
-// An attempt can encounter a transient observation or persistence error before
-// it has a durable exit. All waiters see the latest result for this attempt,
-// even if the sandbox ID is subsequently reused.
-type exitNotifier struct {
+// Each observation is immutable once done closes. Waiters keep the result
+// of the observation they joined, even after a retry or sandbox ID reuse.
+type exitObservation struct {
 	done   chan struct{}
-	mu     sync.Mutex
 	status Status
 	err    error
 }
 
+type exitNotifier struct {
+	mu      sync.Mutex
+	current *exitObservation
+	final   bool
+}
+
 func newExitNotifier() *exitNotifier {
-	return &exitNotifier{done: make(chan struct{})}
+	return &exitNotifier{current: &exitObservation{done: make(chan struct{})}}
+}
+
+func (n *exitNotifier) observation() *exitObservation {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.current
+}
+
+// During backoff a caller can still see the previous failure. Once the
+// monitor retries, new callers wait for that observation.
+func (n *exitNotifier) beginRetry() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.final && n.current.err != nil {
+		n.current = &exitObservation{done: make(chan struct{})}
+	}
 }
 
 func (n *exitNotifier) publish(s Status, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.status.hasExitResult() || n.err == errord.ErrNotFound || n.err == errManagerStopped {
+	if n.final {
 		return
 	}
-	n.status, n.err = s, err
-	select {
-	case <-n.done:
-	default:
-		close(n.done)
+	if n.current.err != nil {
+		// Deletion, shutdown or SetExit may arrive during retry backoff.
+		n.current = &exitObservation{done: make(chan struct{})}
 	}
-}
-
-func (n *exitNotifier) result() (Status, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return deepCopyOf(n.status), n.err
+	n.current.status, n.current.err = s, err
+	n.final = err == nil || err == errord.ErrNotFound || err == errManagerStopped
+	close(n.current.done)
 }
 
 func exitTimestamp(t time.Time) string {
@@ -69,6 +84,7 @@ func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier,
 	var err error
 	retryDelay := time.Second
 	for ctx.Err() == nil {
+		n.beginRetry()
 		if finishedAt == "" {
 			exit, err, oom = m.waitRuntimeOrOOM(ctx, id, cgroupName, oomEvent, handler)
 			if ctx.Err() != nil {
@@ -178,9 +194,10 @@ func (m *Manager) WaitForExit(ctx context.Context, id string) (Status, error) {
 	if n == nil {
 		return Status{}, fmt.Errorf("exit monitor for %s: %w", id, errord.ErrUnavailable)
 	}
+	observation := n.observation()
 	select {
-	case <-n.done:
-		return n.result()
+	case <-observation.done:
+		return deepCopyOf(observation.status), observation.err
 	case <-ctx.Done():
 		return Status{}, ctx.Err()
 	case <-m.stopChan:
