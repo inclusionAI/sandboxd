@@ -86,6 +86,10 @@ func createObserved(ctx context.Context, create *exec.Cmd, statePath, bundle str
 // ObserveRestoreCreate is the internal child entry point. Only this process
 // becomes a subreaper, so it cannot consume any of sandboxd's other children.
 func ObserveRestoreCreate(args []string, ready, record *os.File) error {
+	return observeRestoreCreate(args, ready, record, protectRestoreObserver)
+}
+
+func observeRestoreCreate(args []string, ready, record *os.File, protect func() error) error {
 	if len(args) < 2 || ready == nil || record == nil {
 		return errors.New("runsc create observation requires a state path, command and two descriptors")
 	}
@@ -95,6 +99,11 @@ func ObserveRestoreCreate(args []string, ready, record *os.File) error {
 	unix.CloseOnExec(int(record.Fd()))
 	defer record.Close()
 	pid, err := createSentryChild(args[0], args[1:])
+	if err == nil {
+		if scopeErr := protect(); scopeErr != nil {
+			err = fmt.Errorf("protect runsc exit observer across service restart: %w", scopeErr)
+		}
+	}
 	message := ""
 	if err != nil {
 		message = err.Error()

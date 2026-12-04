@@ -49,6 +49,8 @@ The unit exists because sandboxd installs its own SIGHUP handler: a daemon
 started from an ssh session dies when systemd-logind tears the session
 cgroup down (`nohup`/`setsid` do not protect it).
 
+Runsc restore supports the default `KillMode=control-group`. The root service uses the local systemd manager to start a sibling scope for the exit observer. Allow access to the local system bus or the manager’s private socket at `/run/systemd/private`. See [observing restored runsc exits](../doc/checkpoint-restore.md#observing-the-restored-runsc-init).
+
 ## Templates
 
 ```sh

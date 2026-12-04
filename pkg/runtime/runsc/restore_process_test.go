@@ -6,6 +6,7 @@ package runsc
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -18,10 +19,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The test executable dispatches the same private child command as sandboxd.
+// The test executable models a standalone daemon. The systemd E2E exercises
+// placement in a real service's slice and cleanup after the daemon is killed.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == RestoreObserverCommand {
-		if err := ObserveRestoreCreate(os.Args[2:], os.NewFile(3, "ready"), os.NewFile(4, "exit")); err != nil {
+		protect := func() error {
+			if os.Getenv("SANDBOXD_TEST_SCOPE_FAILURE") == "1" {
+				return errors.New("scope permission denied")
+			}
+			return nil
+		}
+		if err := observeRestoreCreate(os.Args[2:], os.NewFile(3, "ready"), os.NewFile(4, "exit"), protect); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -65,6 +73,15 @@ func TestObserveRestoreCreate(t *testing.T) {
 	again, err := restoredSentryExit(bundle)
 	require.NoError(t, err)
 	require.Equal(t, exit, again)
+
+	deniedGate := filepath.Join(bundle, "denied-release")
+	denied := exec.Command("sh", "-c", create, "create", state, deniedGate, "73")
+	denied.Env = append(os.Environ(), "SANDBOXD_TEST_SCOPE_FAILURE=1")
+	err = createObserved(ctx, denied, state, bundle)
+	require.NoError(t, os.WriteFile(deniedGate, nil, 0600))
+	require.ErrorContains(t, err, "protect runsc exit observer across service restart: scope permission denied")
+	_, err = restoredSentryExit(bundle)
+	require.ErrorIs(t, err, io.EOF)
 
 	require.ErrorContains(t, createObserved(ctx, exec.Command("/bin/false"), state, bundle), "exit status 1")
 	require.ErrorContains(t, createObserved(ctx, exec.Command("sh", "-c", `printf '{"sandbox":{"pid":1}}' > "$1"`, "create", state), state, bundle), "sentry child")

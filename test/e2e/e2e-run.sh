@@ -2696,6 +2696,64 @@ run_runsc_fast_restore_exit() {
     SANDBOX_ID=""
 }
 
+# Run inside a dedicated PID-1 systemd fixture with a private cgroup namespace.
+run_systemd_restore_check() {
+    [ "$(cat /proc/1/comm)" = systemd ] || fail "systemd must be PID 1"
+    preflight systemd-restore
+    write_config
+    prepare_rootfs
+    local unit="sandboxd-restore-e2e.service" work="${SANDBOXD_HOME}/observer-test"
+    local hold="${work}/hold-restart" source="sbox-systemd-source" target="sbox-systemd-target"
+    mkdir -p "${work}"
+    systemd-run --quiet --unit="${unit}" --service-type=exec \
+        -p KillMode=control-group -p Restart=on-failure -p RestartSec=100ms -p UnsetEnvironment=INVOCATION_ID \
+        /bin/sh -ec 'while [ -f "$1" ]; do sleep .05; done; shift; exec "$@"' sh "${hold}" \
+        /usr/local/bin/sandboxd --root "${SANDBOXD_HOME}" --config "${CONFIG_FILE}" \
+        --socket "${SOCKET}" --log-level debug --log-file "${LOG_FILE}" --http-address 127.0.0.1:23001
+    local attempt
+    for attempt in $(seq 1 100); do
+        if [ -S "${SOCKET}" ] && sbox_cmd list >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+    sbox_cmd list >/dev/null
+    SANDBOX_ID="$(checkpoint-restore --action start --socket "${SOCKET}" --runtime runsc \
+        --rootfs "${ROOTFS}" --sandbox-id "${source}" --request-file "${work}/request" \
+        --mount "${HOST_MOUNT}:/mnt/host:bind:ro" --workload-cmd \
+        'while [ ! -f /mnt/host/release ]; do sleep .1; done; exit 73')"
+    wait_for_state "${source}" SANDBOX_STATE_RUNNING
+    checkpoint-restore --action checkpoint --socket "${SOCKET}" --sandbox-id "${source}" \
+        --checkpoint-dir "${work}/image" --leave-running=true
+    sbox_cmd delete "${source}"
+    SANDBOX_ID="$(checkpoint-restore --action restore --socket "${SOCKET}" --target-id "${target}" \
+        --request-file "${work}/request" --checkpoint-dir "${work}/image")"
+    wait_for_state "${target}" SANDBOX_STATE_RUNNING
+    sbox_cmd exec "${target}" /bin/true
+
+    # The replacement daemon cannot reattach until after the guest exits.
+    local pid state="${SANDBOXD_ROOT}/runsc/${target}_sandbox:${target}.state"
+    pid="$(jq -er --arg id "${target}" 'select(.id == $id) | .sandbox.pid | select(. > 1)' "${state}")"
+    touch "${hold}"
+    systemctl kill --kill-whom=main --signal=KILL "${unit}"
+    for attempt in $(seq 1 150); do
+        if [ "$(systemctl show -p NRestarts --value "${unit}")" -gt 0 ]; then break; fi
+        sleep .1
+    done
+    [ "$(systemctl show -p NRestarts --value "${unit}")" -gt 0 ] || fail "service did not restart"
+    kill -0 "${pid}" || fail "restored workload died during service cleanup"
+    touch "${HOST_MOUNT}/release"
+    wait_for_process_exit "${pid}" "restored workload"
+    rm -f "${hold}"
+    for attempt in $(seq 1 150); do
+        if [ -S "${SOCKET}" ] && sbox_cmd list >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+    assert_inspected_exit "${target}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 73
+    sbox_cmd delete "${target}"
+    SANDBOX_ID=""
+    systemctl stop "${unit}"
+    log "systemd service cleanup and offline runsc exit passed"
+}
+
 run_runsc_checks() {
     log "starting sandbox"
     local memory_mb
@@ -2970,11 +3028,14 @@ case "${1:-e2e}" in
     serve)
         serve_sandboxd
         ;;
+    systemd-restore)
+        run_systemd_restore_check
+        ;;
     mount-contract)
         source /usr/local/libexec/sandboxd-mount-overrides.sh
         run_mount_contract_e2e
         ;;
     *)
-        fail "unknown mode $1; expected e2e, serve or mount-contract"
+        fail "unknown mode $1; expected e2e, serve, systemd-restore or mount-contract"
         ;;
 esac
