@@ -1286,6 +1286,9 @@ run_checkpoint_restore_check() {
             /var/lib/native-checkpoint/state)"
         assert_eq "${persisted}" "native-checkpoint-ok" \
             "${suffix} native mount independent of checkpoint directory"
+        if [ "${FIRECRACKER_VIRTIOFS}" = "1" ]; then
+            run_firecracker_stopped_checkpoint_check "${checkpoint_root}" "${request_file}"
+        fi
     fi
     if [ "${runtime}" = runsc ]; then
         local sentry_pid native_state
@@ -1301,6 +1304,40 @@ run_checkpoint_restore_check() {
     fi
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
+}
+
+run_firecracker_stopped_checkpoint_check() {
+    local checkpoint="$1" request="$2" source="${SANDBOX_ID}"
+    local state="${SANDBOXD_ROOT}/containers/${source}/firecracker/state.json"
+    local socket socket_dir pid
+    socket="$(jq -er '.virtio_fs.socket_path' "${state}")"
+    socket_dir="$(dirname "${socket}")"
+    pid="$(jq -er '.pid' "${state}")"
+    [ -S "${socket}" ] || fail "source virtio-fs socket is missing"
+    sbox_cmd exec "${source}" /bin/sh -c 'echo stopped-checkpoint >/tmp/checkpoint-marker'
+    (
+        mount --bind "${socket_dir}" "${socket_dir}"
+        trap 'umount "${socket_dir}"' EXIT
+        mount -o remount,bind,ro "${socket_dir}"
+        checkpoint-restore --action checkpoint --socket "${SOCKET}" --sandbox-id "${source}" \
+            --checkpoint-dir "${checkpoint}" --checkpoint-timeout-seconds 180 --leave-running=false
+        wait_for_process_exit "${pid}" "non-live checkpoint source VMM"
+        wait_for_state "${source}" SANDBOX_STATE_EXITED
+        local delete_error
+        if delete_error="$(sbox_cmd delete "${source}" 2>&1)"; then
+            fail "source Delete succeeded with read-only virtio-fs socket"
+        fi
+        [[ "${delete_error}" == *"FailedPrecondition"* && "${delete_error}" == *"${socket}"* ]] ||
+            fail "unexpected source cleanup error: ${delete_error}"
+    )
+    sbox_cmd delete "${source}"
+    [ ! -e "${socket_dir}" ] || fail "source socket directory survived Delete retry"
+    SANDBOX_ID="$(checkpoint-restore --action restore --socket "${SOCKET}" --request-file "${request}" \
+        --target-id sbox-e2e-fc-stopped-restore --checkpoint-dir "${checkpoint}")"
+    wait_for_exec_output "${SANDBOX_ID}" stopped-checkpoint /bin/cat /tmp/checkpoint-marker
+    sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c 'test ! -e /var/checkpoint-restarted'
+    rm -r -- "${checkpoint}"
+    log "restored non-live Firecracker checkpoint after source virtio-fs cleanup failed"
 }
 
 # Verify immutable reusable artifacts, independent writable clones, and another

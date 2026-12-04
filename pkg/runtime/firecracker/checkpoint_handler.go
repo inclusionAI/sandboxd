@@ -363,7 +363,7 @@ func (handler *Handler) Checkpoint(
 	)
 
 	if !config.LeaveRunning {
-		return handler.finishCheckpointedSandbox(instance, sandboxID)
+		return handler.finishCheckpointedSandbox(instance)
 	}
 	if resumeErr != nil {
 		// The artifact is sealed and the base adopted; only the guest is
@@ -377,17 +377,17 @@ func (handler *Handler) Checkpoint(
 	return nil
 }
 
-func (handler *Handler) finishCheckpointedSandbox(
-	instance *firecrackerInstance,
-	sandboxID string,
-) error {
-	if err := handler.stopInstance(instance, true); err != nil {
-		return fmt.Errorf("stop checkpointed Firecracker sandbox %s: %w", sandboxID, err)
+func (handler *Handler) finishCheckpointedSandbox(instance *firecrackerInstance) error {
+	state := instance.snapshot()
+	// The checkpoint is sealed. Confirm the VMM has stopped. Its exit
+	// observer and the source's Delete own virtio-fs teardown.
+	if err := handler.stopVMM(state, true); err != nil {
+		return fmt.Errorf("stop checkpointed Firecracker sandbox %s: %w", state.ID, err)
 	}
-	if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0, Source: runtimecore.ExitFromRuntimeStop}) {
-		if err := handler.persistInstance(instance); err != nil {
-			logrus.Warnf("firecracker: persist checkpoint exit state for %s: %v", sandboxID, err)
-		}
+	// If another observer saw the exit first, keep its result on disk too.
+	instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0, Source: runtimecore.ExitFromRuntimeStop})
+	if err := handler.persistInstance(instance); err != nil {
+		logrus.Warnf("firecracker: persist checkpoint exit state for %s: %v", state.ID, err)
 	}
 	return nil
 }

@@ -438,6 +438,8 @@ After a successful checkpoint with `leave_running=false`, the caller still
 deletes the source through the normal sandbox API to release its metadata and
 resources.
 
+Firecracker confirms that the source VMM has stopped before returning a non-live checkpoint. Once the checkpoint RPC succeeds, `Restore` can use the artifact even if the VMM exit observer encountered a virtio-fs cleanup error. The source's `Delete` reports any remaining socket or staging-directory error and can be retried after the filesystem recovers, including after a sandboxd restart.
+
 On cgroup-v1 hosts, source deletion removes each physical controller hierarchy once, including when controllers such as `net_cls` and `net_prio` share a mount. Already removed controller paths are skipped on retry, while the cgroup library still rejects removal of groups containing live processes. This prevents partial controller cleanup from leaving stale memory-controller entries that break later daemon recovery when their `pids.max` is absent.
 
 On failure, sandboxd returns an error and does not force-delete, stop, or

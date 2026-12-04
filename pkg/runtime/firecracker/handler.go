@@ -1350,7 +1350,7 @@ func (handler *Handler) waitCommand(
 	if cleanupErr := instance.withActiveArtifacts(func() error {
 		return cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath)
 	}); cleanupErr != nil {
-		logrus.Warnf("firecracker: clean virtio-fs after VMM exit: %v", cleanupErr)
+		logrus.Warnf("firecracker: virtio-fs cleanup pending for stopped sandbox %s: %v", state.ID, cleanupErr)
 	}
 	select {
 	case <-instance.done:
@@ -1442,18 +1442,27 @@ func (handler *Handler) stopInstance(
 	state := instance.snapshot()
 	if !firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
 		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: state.ExitCode, Source: runtimecore.ExitFromRuntimeStop})
-	} else if force || !waitFirecrackerProcess(state, handler.binary, firecrackerShutdownTimeout) {
-		_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGTERM)
-		if !waitFirecrackerProcess(state, handler.binary, 500*time.Millisecond) {
-			if err := signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-				return fmt.Errorf("kill Firecracker VMM pid %d: %w", state.PID, err)
-			}
-			if !waitFirecrackerProcess(state, handler.binary, time.Second) {
-				return fmt.Errorf("Firecracker VMM pid %d did not exit after SIGKILL: %w", state.PID, context.DeadlineExceeded)
-			}
-		}
+	} else if err := handler.stopVMM(state, force); err != nil {
+		return err
 	}
 	return cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath)
+}
+
+func (handler *Handler) stopVMM(state firecrackerPersistedState, force bool) error {
+	if !force && waitFirecrackerProcess(state, handler.binary, firecrackerShutdownTimeout) {
+		return nil
+	}
+	_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGTERM)
+	if waitFirecrackerProcess(state, handler.binary, 500*time.Millisecond) {
+		return nil
+	}
+	if err := signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("kill Firecracker VMM pid %d: %w", state.PID, err)
+	}
+	if !waitFirecrackerProcess(state, handler.binary, time.Second) {
+		return fmt.Errorf("Firecracker VMM pid %d did not exit after SIGKILL: %w", state.PID, context.DeadlineExceeded)
+	}
+	return nil
 }
 
 func waitFirecrackerProcess(
@@ -1741,7 +1750,7 @@ func (handler *Handler) monitorRecovered(
 		if err := instance.withActiveArtifacts(func() error {
 			return cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath)
 		}); err != nil {
-			logrus.Warnf("firecracker: clean recovered virtio-fs for %s: %v", state.ID, err)
+			logrus.Warnf("firecracker: virtio-fs cleanup pending for stopped sandbox %s: %v", state.ID, err)
 		}
 		return
 	}
