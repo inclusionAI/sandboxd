@@ -173,6 +173,38 @@ func TestWaitSubmittedBeforeMonitorHandoff(t *testing.T) {
 	}
 }
 
+func TestWaitQueuedBeforeRestoreReplies(t *testing.T) {
+	const id = "fast-restored"
+	c := NewClient("/bin/true", t.TempDir())
+	writeWaitTestState(t, c, id, filepath.Join(c.RootDir, "closed.sock"))
+	restore, restorePeer := waitSocketPair(t)
+	wait, waitPeer := waitSocketPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.restoreAndWait(ctx, id, restore, wait, &restoreOpts{}) }()
+	var request clientCall
+	if err := json.NewDecoder(restorePeer).Decode(&request); err != nil || request.Method != contMgrRestore {
+		t.Fatalf("restore request = %v, %v", request, err)
+	}
+	readWaitRequest(t, waitPeer, id)
+	// The guest exits and the listener disappears before Restore returns.
+	if err := json.NewEncoder(waitPeer).Encode(callResult{Success: true, Result: 73 << 8}); err != nil {
+		t.Fatal(err)
+	}
+	waitPeer.Close()
+	if err := json.NewEncoder(restorePeer).Encode(callResult{Success: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Wait(ctx, id)
+	if err != nil || got != 73 {
+		t.Fatalf("Wait = %d, %v; want 73", got, err)
+	}
+}
+
 func TestStartupWaitReattachesAfterBrokenConnection(t *testing.T) {
 	const id = "restored"
 	c := NewClient("/bin/true", t.TempDir())

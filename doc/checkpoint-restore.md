@@ -73,6 +73,10 @@ to the runtime that created them.
 
 Runsc uses buffered checkpoint writes by default. On nodes whose checkpoint filesystem supports direct I/O, set `checkpoint_direct_io = true` under `[plugin.runtime.runsc]`. For uncompressed checkpoints (`compress=false`), sandboxd then passes `--direct` to `runsc checkpoint` so the memory pages file bypasses the host page cache. This limits dirty-page buildup while sandbox memory is still resident. Compressed checkpoints always use the regular compressed writer.
 
+### Observing the restored runsc init
+
+A restored init can exit before the restore RPC returns. Sandboxd submits a guest wait while restore is in progress. It also starts a dedicated observer when creating the target sentry, before restore can resume the guest. If the guest wait connection is lost, the observer saves the sentry’s kernel exit status in the target bundle. This record survives a sandboxd process restart on the same host and belongs to one restore attempt. A confirmed guest status gives `EXITED`. A sentry status alone gives `RUNTIME_STOPPED`, even for a normal numeric exit such as 73. A missing or incomplete record leaves the wait retryable. See [runtime exit reasons](runtime.md#oom-and-failed-deletion).
+
 ## Runsc filestore checkpoints
 
 Runsc normally serializes application memory and writable-layer pages into its checkpoint files. Set the node-owned `[plugin.runtime.runsc] checkpoint_mode = "reflink"` to capture writable filestores with the matching gVisor bundle's `FICLONE` support instead. An unset mode or `"full"` preserves page serialization; unknown modes fail runtime initialization. This setting does not change the meaning of `snapshot_type`, which runsc ignores, or enable dirty-page incremental application-memory checkpoints.

@@ -110,6 +110,14 @@ func (c *rpcClient) Call(method string, arg any, result any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if err := c.sendRequest(method, arg); err != nil {
+		return err
+	}
+	return c.readReply(method, result)
+}
+
+// sendRequest and readReply can be split while the caller owns the connection.
+func (c *rpcClient) sendRequest(method string, arg any) error {
 	var files []*os.File
 	if fp, ok := arg.(filePayloader); ok {
 		files = fp.filePayload()
@@ -118,11 +126,7 @@ func (c *rpcClient) Call(method string, arg any, result any) error {
 		}
 	}
 
-	if err := c.marshal(&clientCall{Method: method, Arg: arg}, files); err != nil {
-		return err
-	}
-
-	return c.readReply(method, result)
+	return c.marshal(&clientCall{Method: method, Arg: arg}, files)
 }
 
 // readReply consumes the response to a request already sent on this

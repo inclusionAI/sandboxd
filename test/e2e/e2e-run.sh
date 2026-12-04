@@ -1287,6 +1287,18 @@ run_checkpoint_restore_check() {
         assert_eq "${persisted}" "native-checkpoint-ok" \
             "${suffix} native mount independent of checkpoint directory"
     fi
+    if [ "${runtime}" = runsc ]; then
+        local sentry_pid native_state
+        native_state="${SANDBOXD_ROOT}/runsc/${SANDBOX_ID}_sandbox:${SANDBOX_ID}.state"
+        sentry_pid="$(jq -er --arg id "${SANDBOX_ID}" 'select(.id == $id) | .sandbox.pid | select(. > 1)' "${native_state}")"
+        tr '\0' '\n' <"/proc/${sentry_pid}/cmdline" | grep -Fx -- "${SANDBOX_ID}" >/dev/null || \
+            fail "sentry PID ${sentry_pid} does not belong to ${SANDBOX_ID}"
+        crash_sandboxd
+        kill -KILL "${sentry_pid}"
+        wait_for_process_exit "${sentry_pid}" "offline restored runsc sentry"
+        start_sandboxd
+        assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 137
+    fi
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 }
@@ -1781,16 +1793,17 @@ wait_for_exit_code_log() {
 }
 
 assert_inspected_exit() {
-    local sandbox_id="$1" reason="$2" code="$3" i
+    local sandbox_id="$1" reason="$2" code="$3" alternate="${4:-$2}" observed i
     for i in $(seq 1 100); do
-        if sbox_cmd inspect "${sandbox_id}" | jq -e --arg reason "${reason}" --argjson code "${code}" \
-            '.exit_reason == $reason and .exit_code == $code and .finished_at > 0' >/dev/null; then
-            log "inspect ${sandbox_id} reported ${reason} with exit code ${code}"
+        if observed="$(sbox_cmd inspect "${sandbox_id}" | jq -er --arg reason "${reason}" \
+            --arg alternate "${alternate}" --argjson code "${code}" \
+            'select(.exit_code == $code and .finished_at > 0) | .exit_reason | select(. == $reason or . == $alternate)')"; then
+            log "inspect ${sandbox_id} reported ${observed} with exit code ${code}"
             return 0
         fi
         sleep 0.1
     done
-    fail "inspect ${sandbox_id} did not report ${reason} with exit code ${code}"
+    fail "inspect ${sandbox_id} did not report expected exit code ${code} and reason ${reason} or ${alternate}"
 }
 
 assert_wait_log() {
@@ -2650,6 +2663,39 @@ run_partial_oom_check() {
     SANDBOX_ID=""
 }
 
+# The saved init waits in the gVisor checkpoint FD and exits straight from
+# the shell builtin on restore, without an exec or a post-restore RPC.
+run_runsc_fast_restore_exit() {
+    local root="${SANDBOXD_HOME}/e2e-checkpoints/fast-restore"
+    local request="/tmp/runsc-fast-restore-request.json"
+    local source="sbox-e2e-fast-restore-src"
+    local target="sbox-e2e-fast-restore-dst"
+    mkdir -p "${root}"
+    SANDBOX_ID="$(checkpoint-restore --action start --socket "${SOCKET}" \
+        --runtime runsc --rootfs "${ROOTFS}" --sandbox-id "${source}" \
+        --request-file "${request}" --workload-cmd \
+        'exec 3</proc/gvisor/checkpoint; echo ready > /tmp/wait-armed; IFS= read -r event <&3; if [ "$event" = restore ]; then exit 73; fi; exec /bin/sleep 300')"
+    local attempt
+    for attempt in $(seq 1 100); do
+        if sbox_cmd exec "${source}" /bin/test -f /tmp/wait-armed >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    sbox_cmd exec "${source}" /bin/test -f /tmp/wait-armed
+    checkpoint-restore --action checkpoint --socket "${SOCKET}" --sandbox-id "${source}" \
+        --checkpoint-dir "${root}/image" --leave-running=true
+    sbox_cmd delete "${source}"
+    SANDBOX_ID=""
+    SANDBOX_ID="$(checkpoint-restore --action restore --socket "${SOCKET}" \
+        --request-file "${request}" --checkpoint-dir "${root}/image" --target-id "${target}")"
+    # A native guest reply and a closed listener with only the root sentry
+    # record have distinct reasons. Both must preserve the recognizable code.
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 73 SANDBOX_EXIT_REASON_RUNTIME_STOPPED
+    sbox_cmd delete "${SANDBOX_ID}"
+    SANDBOX_ID=""
+}
+
 run_runsc_checks() {
     log "starting sandbox"
     local memory_mb
@@ -2708,6 +2754,7 @@ run_runsc_checks() {
     fi
 
     run_dnat_check runsc "runsc" "${ROOTFS}" "${memory_mb}"
+    run_runsc_fast_restore_exit
     run_checkpoint_restore_check runsc "${ROOTFS}"
     run_host_mount_rw_check runsc "${ROOTFS}" "runsc-${RUNSC_PLATFORM}"
     run_storage_quota_check

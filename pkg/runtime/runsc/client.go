@@ -80,7 +80,8 @@ type StartArgs struct {
 	UserStderr  string
 	RootOverlay string
 	// SeededRootfs makes the bundle-relative managed seed annotation resolvable.
-	SeededRootfs bool
+	SeededRootfs       bool
+	ObserveRestoreExit bool
 	// FilestoreAdoptDir is per-restore state, never a persistent global option.
 	FilestoreAdoptDir string
 	ManagedFilestores bool
@@ -199,7 +200,12 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 	cmd.Stderr = stderr
 	start := time.Now()
 	logrus.Debugf("runsc create command started, id: %s, args: %v", args.ID, cmdArgs)
-	if err := cmd.Run(); err != nil {
+	if args.ObserveRestoreExit {
+		err = createObserved(ctx, cmd, c.stateFilePath(args.ID), args.BundleDir)
+	} else {
+		err = cmd.Run()
+	}
+	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -568,29 +574,50 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 		opts.HaveDeviceFile = true
 		opts.payload.Files = append(opts.payload.Files, device)
 	}
-	if err := callContext(ctx, conn, contMgrRestore, opts, nil); err != nil {
-		return fmt.Errorf("restore root container %s: %w", args.ID, err)
-	}
-	// Restore replaces the gVisor control server. Submit Wait to its new
-	// listener as soon as Restore returns, before committing local state.
+	// Restore replaces the control server and can resume init before replying.
+	// Open Wait's connection while the original listener is still available.
 	waitConn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
-		logrus.WithError(err).Debugf("open runsc wait connection after restore for %s", args.ID)
+		logrus.WithError(err).Debugf("open runsc wait connection during restore for %s", args.ID)
 	}
-	return c.finishStart(args.ID, waitConn)
+	return c.restoreAndWait(ctx, args.ID, conn, waitConn, opts)
 }
 
-// finishStart takes ownership of conn. A short-lived init can close the
-// listener before sandboxd has even fsynced its start metadata. Send Wait on
-// the accepted connection now and leave its reply buffered for the monitor.
-func (c *Client) finishStart(id string, conn *rpcClient) error {
+func (c *Client) restoreAndWait(ctx context.Context, id string, restoreConn, waitConn *rpcClient, opts *restoreOpts) error {
+	err := withRPCContext(ctx, restoreConn, func() error {
+		if err := restoreConn.sendRequest(contMgrRestore, opts); err != nil {
+			return err
+		}
+		waitConn = submitWait(id, waitConn)
+		return restoreConn.readReply(contMgrRestore, nil)
+	})
+	if err != nil {
+		if waitConn != nil {
+			waitConn.Close()
+		}
+		return fmt.Errorf("restore root container %s: %w", id, err)
+	}
+	return c.storeStartupWait(id, waitConn)
+}
+
+// Queue the request while the caller owns the startup connection. The monitor
+// consumes its reply, or reconnects if the runtime retired this connection.
+func submitWait(id string, conn *rpcClient) *rpcClient {
 	if conn != nil {
-		if err := conn.marshal(&clientCall{Method: contMgrWait, Arg: id}, nil); err != nil {
+		if err := conn.sendRequest(contMgrWait, id); err != nil {
 			logrus.WithError(err).Debugf("submit runsc wait during startup for %s", id)
 			conn.Close()
-			conn = nil
+			return nil
 		}
 	}
+	return conn
+}
+
+func (c *Client) finishStart(id string, conn *rpcClient) error {
+	return c.storeStartupWait(id, submitWait(id, conn))
+}
+
+func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
 	if err := c.markStateRunning(id); err != nil {
 		if conn != nil {
 			conn.Close()
