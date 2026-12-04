@@ -244,7 +244,13 @@ func GenerateStatusFromState(state *svc.State, path string) StatusStorage {
 }
 
 func UpdateStatusByState(state *svc.State, status Status) Status {
-	if state == nil || status.hasExitResult() {
+	if state == nil {
+		return status
+	}
+	// Older managers persisted 128 with no source when runtime Wait failed.
+	// Only a running inventory entry for this attempt contradicts that record.
+	legacyWaitFailure := status.ExitSource == "" && !status.OOMKilled && status.ExitCode == 128
+	if status.hasExitResult() && !(legacyWaitFailure && state.Status == svc.SandboxStatusRunning) {
 		return status
 	}
 	switch state.Status {

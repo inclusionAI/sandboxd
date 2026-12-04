@@ -222,3 +222,79 @@ func TestLateExitCannotAffectReusedID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, got.ExitReason())
 }
+
+type upgradeWaitHandler struct {
+	diagnosticWaitHandler
+	states []*svc.State
+}
+
+func (h *upgradeWaitHandler) List(context.Context) ([]*svc.State, error) { return h.states, nil }
+
+func TestUpgradeReconcilesAmbiguousLegacyExit(t *testing.T) {
+	const id = "sbox-legacy-wait"
+	root := t.TempDir()
+	handlers := cmap.New[svc.Handler]()
+	attached, release := make(chan struct{}), make(chan struct{})
+	h := &upgradeWaitHandler{diagnosticWaitHandler: diagnosticWaitHandler{wait: func(ctx context.Context) (svc.Exit, error) {
+		close(attached)
+		select {
+		case <-release:
+			return svc.Exit{ExitCode: 41}, nil
+		case <-ctx.Done():
+			return svc.Exit{}, ctx.Err()
+		}
+	}}}
+	handlers.Set("kata", h)
+	// Another backend may still have a stale record under the same ID.
+	handlers.Set("runc", &upgradeWaitHandler{states: []*svc.State{{ID: id, Status: svc.SandboxStatusRunning}}})
+	m, err := NewManager(root, handlers, make(chan bool, 10), nil, 10)
+	require.NoError(t, err)
+	require.NoError(t, m.StoreMetadata(id, &api.SandboxMetadata{ID: id, RuntimeHandler: "kata"}))
+	m.Stop()
+	path := filepath.Join(root, "containers", id, config.SandboxStatusFile)
+	require.NoError(t, os.WriteFile(path, []byte(`{"Version":"v1","Pid":-1,"StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:01:00Z","ExitCode":128}`), 0600))
+	m, err = NewManager(root, handlers, make(chan bool, 10), nil, 10)
+	require.NoError(t, err)
+	t.Cleanup(m.Stop)
+	// Absent or stopped inventory still allows callers to read a real historical exit.
+	h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusExited}}
+	m.housekeeping()
+	got, err := m.WaitForExit(t.Context(), id)
+	require.NoError(t, err)
+	require.EqualValues(t, 128, got.ExitCode)
+	h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusRunning, InitProcessPid: 412}}
+	m.housekeeping()
+	list := m.List()
+	require.Len(t, list, 1)
+	require.Equal(t, api.SandboxState_SANDBOX_STATE_RUNNING, list[0].Status.Get().State())
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	select {
+	case <-attached:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	probe, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	_, err = m.WaitForExit(probe, id)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	close(release)
+	got, err = m.WaitForExit(ctx, id)
+	require.NoError(t, err)
+	require.EqualValues(t, 41, got.ExitCode)
+	require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, got.ExitReason())
+	// Subsequent stale running inventory must preserve the confirmed exit.
+	m.housekeeping()
+	require.Equal(t, got, list[0].Status.Get())
+}
+
+func TestRunningInventoryPreservesOtherHistoricalExits(t *testing.T) {
+	for _, s := range []Status{
+		{FinishedAt: "2026-01-01", ExitCode: 128, OOMKilled: true},
+		{FinishedAt: "2026-01-01", ExitCode: 128, ExitSource: svc.ExitFromProcess},
+		{FinishedAt: "2026-01-01", ExitCode: 128, ExitSource: svc.ExitFromRuntimeStop},
+		{FinishedAt: "2026-01-01", ExitCode: 41},
+	} {
+		require.Equal(t, s, UpdateStatusByState(&svc.State{Status: svc.SandboxStatusRunning, InitProcessPid: 412}, s))
+	}
+}

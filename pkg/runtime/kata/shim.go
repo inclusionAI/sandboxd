@@ -307,8 +307,48 @@ func waitForKataProcess(pid int, timeout time.Duration) bool {
 
 // Keep the observation time across daemon restarts and PID reuse. The
 // cleanup command may remove both the shim address and its PID file.
-func recordStoppedShim(bundle string) error {
-	return util.AtomicWriteFile(filepath.Join(bundle, shimStoppedFile), []byte(time.Now().UTC().Format(time.RFC3339Nano)), 0600)
+func (k *Handler) persistStoppedShim(id, bundle string, observed time.Time) error {
+	if err := util.AtomicWriteFile(filepath.Join(bundle, shimStoppedFile), []byte(observed.Format(time.RFC3339Nano)), 0600); err != nil {
+		return fmt.Errorf("persist Kata shim stop for %s: %w", id, err)
+	}
+	if err := removeDeadShimPID(bundle); err != nil {
+		return err
+	}
+	k.cleanupOrphanedShim(id, bundle)
+	k.pendingStops.Delete(id)
+	return nil
+}
+
+func removeDeadShimPID(bundle string) error {
+	if err := os.Remove(filepath.Join(bundle, "shim.pid")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (k *Handler) recoveredStop(ctx context.Context, id, bundle string) (time.Time, error) {
+	unlock, err := k.stopLocks.Acquire(ctx, id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer unlock()
+	if pending, ok := k.pendingStops.Load(id); ok {
+		observed := pending.(time.Time)
+		return observed, k.persistStoppedShim(id, bundle, observed)
+	}
+	observed, err := readStoppedShim(bundle)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, fmt.Errorf("kata shim for %s is not available", id)
+	}
+	return observed, err
+}
+
+func (k *Handler) clearStoppedShim(id, bundle string) error {
+	if err := os.Remove(filepath.Join(bundle, shimStoppedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	k.pendingStops.Delete(id)
+	return nil
 }
 
 func readStoppedShim(bundle string) (time.Time, error) {
@@ -356,12 +396,14 @@ func (k *Handler) recoverShims() {
 			k.recoverLiveShim(entry, bundlePath, pid)
 			continue
 		default:
-			if err := recordStoppedShim(bundlePath); err != nil {
-				logrus.WithError(err).Warnf("kata: retain shim PID for %s until its stop can be recorded", entry.Name())
-				continue
+			observed := time.Now().UTC()
+			k.pendingStops.Store(entry.Name(), observed)
+			if err := k.persistStoppedShim(entry.Name(), bundlePath, observed); err != nil {
+				logrus.WithError(err).Warnf("kata: will retry recording stopped shim %s", entry.Name())
 			}
+			continue
 		}
-		if err := os.Remove(filepath.Join(bundlePath, "shim.pid")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeDeadShimPID(bundlePath); err != nil {
 			logrus.WithError(err).Warnf("kata: retire dead shim PID for %s", entry.Name())
 			continue
 		}

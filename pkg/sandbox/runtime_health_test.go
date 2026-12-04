@@ -109,7 +109,7 @@ func TestRuntimePollTimeoutIsolatedAndRecovers(t *testing.T) {
 	started := time.Now()
 	states, polled := m.collectRuntimeStates(30 * time.Millisecond)
 	require.Less(t, time.Since(started), time.Second)
-	require.Contains(t, states, "pvm-running")
+	require.Contains(t, states, runtimeSandboxKey{"firecracker-pvm", "pvm-running"})
 	require.True(t, polled["firecracker-pvm"])
 	require.False(t, polled["runsc"])
 	require.ErrorIs(t, m.RuntimeHealthError("runsc"), context.DeadlineExceeded)

@@ -76,6 +76,11 @@ func exitTimestamp(t time.Time) string {
 
 func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier, handler svc.Handler) {
 	id, cgroupName, oomEvent := sb.Metadata.ID, sandboxCgroupPath(sb.Spec), sb.oomEvent
+	if oomEvent == nil {
+		// A recovered terminal record did not subscribe at load time. An
+		// inventory correction can make this monitor responsible for OOM again.
+		oomEvent = m.subscribeOOM(id, cgroupName)
+	}
 	// Retry the failed operation only. Once observed, retain the exact exit and
 	// timestamp across storage failures without asking the runtime a second time.
 	var exit svc.Exit

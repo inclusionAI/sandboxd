@@ -22,10 +22,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
@@ -50,6 +52,10 @@ type Handler struct {
 	ociLoader    runtimecore.OciLoader
 	mountEROFS   runtimecommon.EROFSImageMounter
 	shims        cmap.ConcurrentMap[string, *kataShimInstance]
+	// Pending recovered stops retain their first observation time across
+	// storage failures. Serialize their retry with deletion and ID reuse.
+	pendingStops sync.Map // sandbox ID -> time.Time
+	stopLocks    keyedlock.Locks
 }
 
 func NewHandler(cfg config.Config, binary string, loader runtimecore.OciLoader) (*Handler, error) {
@@ -133,7 +139,13 @@ func (k *Handler) Start(ctx context.Context, startConfig runtimecore.StartConfig
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(bundlePath, shimStoppedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	unlock, err := k.stopLocks.Acquire(ctx, startConfig.ID)
+	if err != nil {
+		return err
+	}
+	err = k.clearStoppedShim(startConfig.ID, bundlePath)
+	unlock()
+	if err != nil {
 		return fmt.Errorf("clear previous Kata shim exit: %w", err)
 	}
 	rootfsKind, err := classifyKataRootfs(startConfig.Rootfs)
@@ -284,6 +296,17 @@ func (k *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := k.stopLocks.Acquire(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, pending := k.pendingStops.Load(sandboxID); pending {
+		// A now-recycled PID can never be a force-stop target.
+		if err := removeDeadShimPID(bundlePath); err != nil {
+			return err
+		}
+	}
 	var deleteErrors []error
 	stopErr := k.stopShim(ctx, sandboxID)
 	if stopErr != nil {
@@ -304,10 +327,7 @@ func (k *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if len(deleteErrors) > 0 {
 		return errors.Join(deleteErrors...)
 	}
-	if err := os.Remove(filepath.Join(bundlePath, shimStoppedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	return k.clearStoppedShim(sandboxID, bundlePath)
 }
 
 func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit, error) {
@@ -317,10 +337,7 @@ func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 		if err != nil {
 			return runtimecore.Exit{}, err
 		}
-		observed, err := readStoppedShim(bundle)
-		if errors.Is(err, os.ErrNotExist) {
-			return runtimecore.Exit{}, fmt.Errorf("kata shim for %s is not available", sandboxID)
-		}
+		observed, err := k.recoveredStop(ctx, sandboxID, bundle)
 		if err != nil {
 			return runtimecore.Exit{}, err
 		}

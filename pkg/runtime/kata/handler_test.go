@@ -27,6 +27,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	runtimeoptions "github.com/containerd/containerd/api/types/runtimeoptions/v1"
 	tasktypes "github.com/containerd/containerd/api/types/task"
@@ -937,4 +938,46 @@ func TestUnavailableKataShimRequiresEvidenceOfRuntimeStop(t *testing.T) {
 	if _, err := h.Wait(t.Context(), id); err == nil {
 		t.Fatal("a live shim with an unreachable socket produced a terminal result")
 	}
+}
+
+// chmod models a temporarily read-only bundle on unprivileged CI. Root runs
+// the same fixture with a read-only bind in its own mount namespace.
+func TestRecoveredShimRetriesReadOnlyBundle(t *testing.T) {
+	if os.Geteuid() == 0 && os.Getenv("SANDBOXD_TEST_KATA_READONLY_NS") != "1" {
+		t.Skip("run with SANDBOXD_TEST_KATA_READONLY_NS=1 inside a private mount namespace, or as an unprivileged user")
+	}
+	root := t.TempDir()
+	const id = "sbox-kata-readonly"
+	bundle := filepath.Join(root, id)
+	require.NoError(t, os.Mkdir(bundle, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "shim.pid"), []byte("1073741824"), 0600))
+	if os.Geteuid() == 0 {
+		require.NoError(t, syscall.Mount(bundle, bundle, "", syscall.MS_BIND, ""))
+		t.Cleanup(func() { _ = syscall.Unmount(bundle, syscall.MNT_DETACH) })
+		require.NoError(t, syscall.Mount("", bundle, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""))
+	} else {
+		require.NoError(t, os.Chmod(bundle, 0500))
+		t.Cleanup(func() { _ = os.Chmod(bundle, 0700) })
+	}
+	h := &Handler{binary: "/bin/true", sandboxRoot: root, shims: cmap.New[*kataShimInstance]()}
+	before := time.Now()
+	h.recoverShims()
+	after := time.Now()
+	require.FileExists(t, filepath.Join(bundle, "shim.pid"))
+	_, err := h.Wait(t.Context(), id)
+	require.Error(t, err)
+	if os.Geteuid() == 0 {
+		require.NoError(t, syscall.Unmount(bundle, 0))
+	} else {
+		require.NoError(t, os.Chmod(bundle, 0700))
+	}
+	got, err := h.Wait(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, 255, got.ExitCode)
+	require.Equal(t, runtimecore.ExitFromRuntimeStop, got.Source)
+	require.False(t, got.ExitedAt.Before(before) || got.ExitedAt.After(after), "keep original observation time")
+	require.NoFileExists(t, filepath.Join(bundle, "shim.pid"))
+	again, err := h.Wait(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, got, again)
 }

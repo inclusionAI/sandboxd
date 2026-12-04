@@ -94,8 +94,10 @@ func (m *Manager) InspectRuntimeInventory(ctx context.Context, name string) ([]*
 	return pollRuntimeOnce(ctx, &m.maintenancePollBusy, name, handler.List)
 }
 
-func (m *Manager) collectRuntimeStates(timeout time.Duration) (map[string]*svc.State, map[string]bool) {
-	states := make(map[string]*svc.State)
+type runtimeSandboxKey struct{ handler, id string }
+
+func (m *Manager) collectRuntimeStates(timeout time.Duration) (map[runtimeSandboxKey]*svc.State, map[string]bool) {
+	states := make(map[runtimeSandboxKey]*svc.State)
 	polled := make(map[string]bool)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -112,7 +114,7 @@ func (m *Manager) collectRuntimeStates(timeout time.Duration) (map[string]*svc.S
 			polled[name] = true
 			for _, state := range result {
 				if state != nil {
-					states[state.ID] = state
+					states[runtimeSandboxKey{name, state.ID}] = state
 				}
 			}
 		}()

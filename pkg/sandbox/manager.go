@@ -300,7 +300,7 @@ func (m *Manager) housekeeping() {
 		}
 		// A failed or canceled list says nothing about these sandboxes.
 		// Preserve metadata/status and let their existing monitors continue.
-		if sb.Metadata != nil && !polled[sb.Metadata.RuntimeHandler] {
+		if sb.Metadata == nil || !polled[sb.Metadata.RuntimeHandler] {
 			continue
 		}
 
@@ -317,7 +317,7 @@ func (m *Manager) housekeeping() {
 			continue
 		}
 
-		if err := m.reconcileStatus(id, sb, cstates[id]); err != nil {
+		if err := m.reconcileStatus(id, sb, cstates[runtimeSandboxKey{sb.Metadata.RuntimeHandler, id}]); err != nil {
 			ready = false
 			logrus.Errorf("update sandbox %s status failed: %v", id, err)
 		}
@@ -365,9 +365,16 @@ func (m *Manager) reconcileStatus(id string, sb *Sandbox, state *svc.State) erro
 		return nil
 	}
 	if sb.Status != nil {
-		return sb.Status.UpdateSync(func(s Status) (Status, error) {
-			return UpdateStatusByState(state, s), nil
+		rearm := false
+		err := sb.Status.UpdateSync(func(s Status) (Status, error) {
+			next := UpdateStatusByState(state, s)
+			rearm = s.hasExitResult() && !next.hasExitResult()
+			return next, nil
 		})
+		if err == nil && rearm {
+			m.startMonitorGoroutine(sb.Metadata, make(chan struct{}))
+		}
+		return err
 	}
 	if state == nil {
 		logrus.Errorf("sandbox %s status is nil", id)
@@ -541,16 +548,21 @@ func (m *Manager) waitRuntimeOrOOM(ctx context.Context, id, cgroupName string, o
 }
 
 func (m *Manager) bindOOM(sb *Sandbox) {
-	name := sandboxCgroupPath(sb.Spec)
-	if m.cgroupMgr == nil || name == "" || sb.Status.Get().hasExitResult() {
-		return
+	if !sb.Status.Get().hasExitResult() {
+		sb.oomEvent = m.subscribeOOM(sb.Metadata.ID, sandboxCgroupPath(sb.Spec))
+	}
+}
+
+func (m *Manager) subscribeOOM(id, name string) <-chan struct{} {
+	if m.cgroupMgr == nil || name == "" {
+		return nil
 	}
 	event, err := m.cgroupMgr.OOMEvent(name)
 	if err != nil {
-		logrus.Warnf("subscribe OOM for %s: %v", sb.Metadata.ID, err)
-		return
+		logrus.Warnf("subscribe OOM for %s: %v", id, err)
+		return nil
 	}
-	sb.oomEvent = event
+	return event
 }
 
 func (m *Manager) oomKilled(sandboxID, cgroupName string) bool {
