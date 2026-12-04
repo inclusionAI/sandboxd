@@ -64,7 +64,7 @@ func (m *Manager) recoverRuntimeStates() {
 	}
 	var legacy []*Sandbox
 	for _, sb := range m.sandboxes.Items() {
-		if sb != nil && sb.Metadata != nil && sb.Status != nil && sb.Status.Get().legacyWaitErr == errLegacyInventoryPending {
+		if sb != nil && sb.Metadata != nil && sb.Status != nil && errors.Is(sb.Status.Get().legacyWaitErr, errLegacyInventoryPending) {
 			needed[sb.Metadata.RuntimeHandler] = true
 			legacy = append(legacy, sb)
 		}

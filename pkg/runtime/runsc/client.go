@@ -24,6 +24,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -846,6 +848,9 @@ func isRunscNotFound(output []byte) bool {
 	return bytes.Contains(output, []byte("does not exist")) || bytes.Contains(output, []byte("not found"))
 }
 
+// runsc names its native records <container ID>_sandbox:<sandbox ID>.state.
+var nativeStateFilename = regexp.MustCompile(`^([\w+.-]+)_sandbox:[\w+.-]+\.state$`)
+
 func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 	args := append(c.globalArgs(), "list", "--format", "json")
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
@@ -870,11 +875,13 @@ func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 	if err := json.Unmarshal(out, &states); err != nil {
 		return nil, fmt.Errorf("parse runsc list: %w", err)
 	}
+	reported := make(map[string]bool, len(states))
 	for _, state := range states {
 		var id string
 		if err := json.Unmarshal(state["id"], &id); err != nil || id == "" {
 			continue
 		}
+		reported[id] = true
 		data, err := os.ReadFile(c.stateFilePath(id))
 		if err != nil {
 			// A container may be deleted between list and reading metadata.
@@ -894,6 +901,25 @@ func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 				return nil, fmt.Errorf("encode runsc creation time: %w", err)
 			}
 		}
+	}
+	// A successful runsc list silently omits containers whose state it could
+	// not load. Check membership without opening those records a second time.
+	entries, err := os.ReadDir(c.RootDir)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate runsc state directory: %w", err)
+	}
+	for _, entry := range entries {
+		match := nativeStateFilename.FindStringSubmatch(entry.Name())
+		if match == nil || reported[match[1]] {
+			continue
+		}
+		id := match[1]
+		states = append(states, map[string]json.RawMessage{
+			"id":     json.RawMessage(strconv.Quote(id)),
+			"status": json.RawMessage(`"unknown"`),
+			"pid":    json.RawMessage(`-1`),
+		})
+		reported[id] = true
 	}
 	return json.Marshal(states)
 }

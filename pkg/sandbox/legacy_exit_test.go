@@ -71,7 +71,7 @@ func TestLegacyExitRequiresOwningInventory(t *testing.T) {
 			for _, inconclusive := range []svc.SandboxStatus{svc.SandboxStatusUnknown, svc.SandboxStatusCreated} {
 				h.states = []*svc.State{{ID: id, Status: inconclusive}}
 				m.housekeeping()
-				checkPending()
+				require.ErrorContains(t, checkPending(), string(inconclusive))
 			}
 			h.states = nil
 			if finalState != "absent" {

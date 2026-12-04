@@ -195,7 +195,7 @@ func (m *Manager) WaitForExit(ctx context.Context, id string) (Status, error) {
 	unlock()
 	if cause := s.legacyWaitErr; cause != nil {
 		owner := sb.Metadata.RuntimeHandler
-		if cause == errLegacyInventoryPending {
+		if errors.Is(cause, errLegacyInventoryPending) {
 			if pollErr := m.RuntimeHealthError(owner); pollErr != nil {
 				cause = fmt.Errorf("%w: %w", cause, pollErr)
 			}

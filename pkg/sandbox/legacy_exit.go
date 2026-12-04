@@ -5,6 +5,7 @@ package sandbox
 
 import (
 	"errors"
+	"fmt"
 
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 )
@@ -29,7 +30,7 @@ func (s *legacyExitStatus) Get() Status {
 	defer s.RUnlock()
 	view := deepCopyOf(s.status)
 	view.legacyWaitErr = s.pending
-	if s.pending == errLegacyInventoryPending {
+	if errors.Is(s.pending, errLegacyInventoryPending) {
 		view.Unknown = true
 		view.Pid = -1
 		view.FinishedAt = ""
@@ -39,13 +40,13 @@ func (s *legacyExitStatus) Get() Status {
 }
 
 func (s Status) canMonitorExit() bool {
-	return s.legacyWaitErr != errLegacyInventoryPending && !s.hasExitResult()
+	return !errors.Is(s.legacyWaitErr, errLegacyInventoryPending) && !s.hasExitResult()
 }
 
 func (s *legacyExitStatus) needsCheckpoint() bool {
 	s.RLock()
 	defer s.RUnlock()
-	return s.pending != nil && s.pending != errLegacyInventoryPending
+	return s.pending != nil && !errors.Is(s.pending, errLegacyInventoryPending)
 }
 
 // observe consumes a successful inventory. Publish running in memory before
@@ -55,13 +56,15 @@ func (s *legacyExitStatus) observe(state *svc.State) bool {
 	defer s.Unlock()
 	switch {
 	case state == nil || state.Status == svc.SandboxStatusExited:
-		if s.pending == errLegacyInventoryPending {
+		if errors.Is(s.pending, errLegacyInventoryPending) {
 			s.pending = nil
 		}
 	case state.Status == svc.SandboxStatusRunning && s.status.ambiguousLegacyExit():
 		s.status = UpdateStatusByState(state, s.status)
 		s.pending = errLegacyCheckpointPending
 		return true
+	case s.status.ambiguousLegacyExit():
+		s.pending = fmt.Errorf("%w: runtime entry exists with status %q", errLegacyInventoryPending, state.Status)
 	}
 	return false
 }
@@ -73,7 +76,7 @@ func (s *legacyExitStatus) UpdateSync(update UpdateFunc) error {
 	if err != nil {
 		return err
 	}
-	correcting := s.pending != nil && s.pending != errLegacyInventoryPending
+	correcting := s.pending != nil && !errors.Is(s.pending, errLegacyInventoryPending)
 	err = s.checkpoint(next, correcting)
 	if correcting || (err == nil && !next.ambiguousLegacyExit()) {
 		s.pending = err

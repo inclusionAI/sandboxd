@@ -266,6 +266,12 @@ func TestUpgradeReconcilesAmbiguousLegacyExit(t *testing.T) {
 	got, err := m.WaitForExit(t.Context(), id)
 	require.NoError(t, err)
 	require.EqualValues(t, 128, got.ExitCode)
+	// An entry can reappear before its native status becomes readable.
+	h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusUnknown}}
+	m.housekeeping()
+	_, err = m.WaitForExit(t.Context(), id)
+	require.ErrorIs(t, err, errord.ErrUnavailable)
+	require.ErrorContains(t, err, "unknown")
 	h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusRunning, InitProcessPid: 412}}
 	m.housekeeping()
 	list := m.List()

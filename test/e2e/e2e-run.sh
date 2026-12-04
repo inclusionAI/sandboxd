@@ -2916,8 +2916,25 @@ run_runsc_checks() {
 EOF
     mount --bind "${recovery_bundle}" "${recovery_bundle}"
     mount -o remount,bind,ro "${recovery_bundle}"
+    local native_root="${SANDBOXD_ROOT}/runsc" native_state="" sentry_pid
+    if [ "${RUNSC_PLATFORM}" = "systrap" ] && [ -z "${RUNSC_CHECKPOINT_MODE}" ]; then
+        native_state="${native_root}/${SANDBOX_ID}_sandbox:${SANDBOX_ID}.state"
+        sentry_pid="$(runsc --root "${native_root}" state "${SANDBOX_ID}" | jq -er 'select(.status == "running" and .pid > 0) | .pid')"
+        # Hide this record's contents while preserving its name and live sentry.
+        mount --bind /dev/null "${native_state}"
+        runsc --root "${native_root}" list --quiet | grep -Fx "${SANDBOX_ID}"
+        runsc --root "${native_root}" list --format json |
+            jq -e --arg id "${SANDBOX_ID}" 'all(.[]?; .id != $id)' >/dev/null
+    fi
     start_sandboxd
-    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
+    if [ -n "${native_state}" ]; then
+        wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_UNKNOWN"
+        sbox_cmd inspect "${SANDBOX_ID}" |
+            jq -e '.exit_code == -1 and (.finished_at // 0) == 0' >/dev/null
+        umount "${native_state}"
+        assert_eq "$(runsc --root "${native_root}" state "${SANDBOX_ID}" | jq -er '.pid')" "${sentry_pid}" "surviving sentry PID"
+    fi
+    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING" 600
     assert_sandbox_stats_field "${SANDBOX_ID}" "Memory Limit"
     echo "trigger" > "${HOST_MOUNT}/oom-trigger"
     # Guest allocations can spend time in swap on CI. Use the same 60-second
