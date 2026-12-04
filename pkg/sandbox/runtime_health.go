@@ -96,12 +96,15 @@ func (m *Manager) InspectRuntimeInventory(ctx context.Context, name string) ([]*
 
 type runtimeSandboxKey struct{ handler, id string }
 
-func (m *Manager) collectRuntimeStates(timeout time.Duration) (map[runtimeSandboxKey]*svc.State, map[string]bool) {
+func (m *Manager) collectRuntimeStates(timeout time.Duration, names ...string) (map[runtimeSandboxKey]*svc.State, map[string]bool) {
 	states := make(map[runtimeSandboxKey]*svc.State)
 	polled := make(map[string]bool)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for name := range m.serviceHandler.Items() {
+	if len(names) == 0 {
+		names = m.serviceHandler.Keys()
+	}
+	for _, name := range names {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

@@ -298,3 +298,33 @@ func TestRunningInventoryPreservesOtherHistoricalExits(t *testing.T) {
 		require.Equal(t, s, UpdateStatusByState(&svc.State{Status: svc.SandboxStatusRunning, InitProcessPid: 412}, s))
 	}
 }
+
+func TestUpgradeReconcilesBeforeServingFirstWait(t *testing.T) {
+	const id = "sbox-startup-legacy"
+	for _, name := range []string{"runsc", "kata"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			h := &upgradeWaitHandler{diagnosticWaitHandler: diagnosticWaitHandler{wait: func(ctx context.Context) (svc.Exit, error) {
+				<-ctx.Done()
+				return svc.Exit{}, ctx.Err()
+			}}}
+			handlers := cmap.New[svc.Handler]()
+			handlers.Set(name, h)
+			m, err := NewManager(root, handlers, make(chan bool, 1), nil, 10)
+			require.NoError(t, err)
+			require.NoError(t, m.StoreMetadata(id, &api.SandboxMetadata{ID: id, RuntimeHandler: name}))
+			m.Stop()
+			status := filepath.Join(root, "containers", id, config.SandboxStatusFile)
+			require.NoError(t, os.WriteFile(status, []byte(`{"Version":"v1","FinishedAt":"2026-01-01T00:00:00Z","ExitCode":128}`), 0600))
+			h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusRunning, InitProcessPid: 412}}
+			m, err = NewManager(root, handlers, make(chan bool, 1), nil, 10)
+			require.NoError(t, err)
+			t.Cleanup(m.Stop)
+			require.Equal(t, api.SandboxState_SANDBOX_STATE_RUNNING, m.List()[0].Status.Get().State())
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			_, err = m.WaitForExit(ctx, id)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+}

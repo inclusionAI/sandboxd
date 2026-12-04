@@ -975,7 +975,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	maxSandboxLimit := networkmanager.MaxSandboxLimit(cfg.MaxInstanceNum)
 	var cgroupMgr *cgroupmanager.CgroupManager
 	if !cfg.DisableCgroup && cfg.CgroupCacheSize > 0 {
-		cgroupMgr, err = cgroupmanager.NewCgroupManager(s.store, cfg.ResourceConfig, maxSandboxLimit)
+		leases, err := sandbox.PublishedCgroupLeases(sandboxRoot)
+		if err != nil {
+			return nil, fmt.Errorf("load sandbox cgroup leases: %w", err)
+		}
+		cgroupMgr, err = cgroupmanager.NewCgroupManager(s.store, cfg.ResourceConfig, maxSandboxLimit, leases...)
 		if err != nil {
 			return nil, err
 		}

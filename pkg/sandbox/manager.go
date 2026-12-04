@@ -133,12 +133,7 @@ func NewManager(
 	if err := m.loadSandboxes(); err != nil {
 		return nil, err
 	}
-	if err := m.reconcileStoppedRunscOrphans(); err != nil {
-		// Inventory/cleanup failure belongs to runsc admission, not process
-		// readiness. Housekeeping retries through the same bounded poll lane.
-		m.runtimePollErrors.Store(config.RuntimeNameRunsc, err)
-		logrus.WithError(err).Warn("runsc startup recovery incomplete; backend admission closed")
-	}
+	m.recoverRuntimeStates()
 	for sandboxID := range m.sandboxes.Items() {
 		m.idGenerator.Reserve(sandboxID)
 	}
@@ -812,8 +807,12 @@ type OccupiedResource struct {
 }
 
 func (m *Manager) CollectResourceByID(id string) (OccupiedResource, error) {
+	return loadOccupiedResources(m.root, id)
+}
+
+func loadOccupiedResources(root, id string) (OccupiedResource, error) {
 	var resource OccupiedResource
-	specPath, err := util.JoinWithinRoot(m.root, id, config.SandboxSpecFile)
+	specPath, err := util.JoinWithinRoot(root, id, config.SandboxSpecFile)
 	if err != nil {
 		return resource, err
 	}

@@ -1034,6 +1034,22 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 	procs, err = os.ReadFile(filepath.Join(leasePath, "cgroup.procs"))
 	require.NoError(t, err)
 	require.Contains(t, strings.Fields(string(procs)), fmt.Sprint(child.Process.Pid), "recovery must not kill the retained process")
+
+	// Crash before the first pool save: only the acknowledged sandbox bundle
+	// survives. Reconstruct its ownership before any idle-group cleanup runs.
+	require.NoError(t, manager.ShutDown())
+	beforeFlush := store.NewStoreImp(filepath.Join(t.TempDir(), "before-flush.db"))
+	leases, err := sandbox.PublishedCgroupLeases(filepath.Join(s.config.RootDir, "containers"))
+	require.NoError(t, err)
+	require.Contains(t, leases, lease)
+	manager, err = cgroupmanager.NewCgroupManager(beforeFlush, cfg, 1, leases...)
+	require.NoError(t, err)
+	using, idle := manager.Status()
+	require.Contains(t, using, lease)
+	require.NotContains(t, idle, lease)
+	procs, err = os.ReadFile(filepath.Join(leasePath, "cgroup.procs"))
+	require.NoError(t, err)
+	require.Contains(t, strings.Fields(string(procs)), fmt.Sprint(child.Process.Pid))
 }
 
 type timeoutThenDeleteHandler struct {

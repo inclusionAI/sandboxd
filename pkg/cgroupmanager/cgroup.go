@@ -403,6 +403,7 @@ func NewCgroupManager(
 	db store.DbStore,
 	cfg config.ResourceConfig,
 	max int,
+	bundleLeases ...string,
 ) (*CgroupManager, error) {
 	if cfg.PidsMax < 0 {
 		return nil, fmt.Errorf("pids_max must be non-negative")
@@ -487,6 +488,14 @@ func NewCgroupManager(
 			continue
 		}
 		usingIDs.Set(id, struct{}{})
+	}
+	// A daemon crash can leave the pool snapshot behind an acknowledged
+	// Start. Its published OCI bundle already identifies the live lease.
+	for _, id := range bundleLeases {
+		if belongsToRoot(id, rootName) && cgroups.Has(id) && !usingIDs.Has(id) {
+			usingIDs.Set(id, struct{}{})
+			recoveryDirty = true
+		}
 	}
 
 	c := &CgroupManager{

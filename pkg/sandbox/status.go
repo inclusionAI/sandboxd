@@ -119,6 +119,10 @@ func (s Status) hasExitResult() bool {
 		(s.OOMKilled || s.ExitSource != "" || s.ExitCode >= 0)
 }
 
+func (s Status) ambiguousLegacyExit() bool {
+	return s.FinishedAt != "" && s.ExitSource == "" && !s.OOMKilled && s.ExitCode == 128
+}
+
 func (s Status) ExitReason() runtime.SandboxExitReason {
 	if s.hasExitResult() {
 		if s.OOMKilled {
@@ -249,8 +253,7 @@ func UpdateStatusByState(state *svc.State, status Status) Status {
 	}
 	// Older managers persisted 128 with no source when runtime Wait failed.
 	// Only a running inventory entry for this attempt contradicts that record.
-	legacyWaitFailure := status.ExitSource == "" && !status.OOMKilled && status.ExitCode == 128
-	if status.hasExitResult() && !(legacyWaitFailure && state.Status == svc.SandboxStatusRunning) {
+	if status.hasExitResult() && !(status.ambiguousLegacyExit() && state.Status == svc.SandboxStatusRunning) {
 		return status
 	}
 	switch state.Status {

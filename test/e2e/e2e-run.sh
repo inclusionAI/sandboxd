@@ -2894,7 +2894,7 @@ run_runsc_checks() {
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 
-    log "testing crash recovery and OOM watcher reattachment"
+    log "testing legacy exit 128, crash recovery and OOM watcher reattachment"
     rm -f "${HOST_MOUNT}/oom-trigger"
     SANDBOX_ID="$(sbox_cmd start \
         --quiet \
@@ -2906,8 +2906,13 @@ run_runsc_checks() {
         --memory-mb "${oom_memory_mb}" \
         /bin/oom-hog --wait-file /mnt/host/oom-trigger)"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
-    sleep 6
-    crash_and_restart_sandboxd
+    crash_sandboxd
+    # Older daemons wrote this record on a failed Wait for a live workload.
+    # Restart immediately, including before the periodic cgroup lease save.
+    cat > "${SANDBOXD_ROOT}/containers/${SANDBOX_ID}/status" <<'EOF'
+{"Version":"v1","Pid":-1,"StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:01:00Z","ExitCode":128}
+EOF
+    start_sandboxd
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
     assert_sandbox_stats_field "${SANDBOX_ID}" "Memory Limit"
     echo "trigger" > "${HOST_MOUNT}/oom-trigger"

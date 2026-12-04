@@ -68,7 +68,8 @@ func TestStartupRecoveryPreservesTrackedLiveAmbiguousAndForeignRecords(t *testin
 	handlers.Set(config.RuntimeNameRunsc, h)
 	m := &Manager{serviceHandler: handlers, sandboxes: cmap.New[*Sandbox]()}
 	m.sandboxes.Set("sbox-tracked", &Sandbox{})
-	require.NoError(t, m.reconcileStoppedRunscOrphans())
+	m.recoverRuntimeStates()
+	require.NoError(t, m.RuntimeHealthError(config.RuntimeNameRunsc))
 	require.Empty(t, h.deleted)
 }
 
