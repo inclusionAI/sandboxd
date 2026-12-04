@@ -62,9 +62,11 @@ func TestLegacyKataExitRetriesUnreadableAddress(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "shim.pid"), []byte(strconv.Itoa(os.Getpid())), 0600))
 	address := filepath.Join(bundle, "address")
 	require.NoError(t, os.Mkdir(address, 0700)) // ReadFile returns EISDIR, including as root.
+	cfgPath := filepath.Join(root, "kata.toml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[runtime]\n"), 0600))
 	cfg := config.Config{RootDir: root}
-	cfg.RuntimeConfig.Kata = config.KataConfig{ConfigPath: os.Args[0], KVMDevice: os.DevNull, LoggerBinary: os.Args[0]}
-	h, err := kata.NewHandler(cfg, os.Args[0], nil)
+	cfg.RuntimeConfig.Kata = config.KataConfig{ConfigPath: cfgPath, KVMDevice: os.DevNull, LoggerBinary: "/bin/true"}
+	h, err := kata.NewHandler(cfg, "/bin/true", nil)
 	require.NoError(t, err)
 	handlers.Set(config.RuntimeNameKata, h)
 	m, err := NewManager(root, handlers, make(chan bool, 10), nil, 10)
