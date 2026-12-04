@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/inclusionAI/sandboxd/config"
+	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
 )
 
@@ -84,6 +85,28 @@ func TestRecoverInstancesPreservesBackendRuntimeOwnership(t *testing.T) {
 				if adopted != expected {
 					t.Errorf("recovery of %s: adopted=%v, want %v", fixture.id, adopted, expected)
 				}
+			}
+		})
+	}
+}
+
+func TestRecoverFirecrackerExitSource(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state firecrackerPersistedState
+		want  runtimecore.ExitSource
+	}{
+		{"lost VMM", firecrackerPersistedState{Configured: true}, runtimecore.ExitFromRuntimeStop},
+		{"old terminal record", firecrackerPersistedState{Exited: true, ExitCode: 255}, runtimecore.ExitFromUnknown},
+		{"guest exit 255", firecrackerPersistedState{Exited: true, ExitCode: 255, ExitSource: runtimecore.ExitFromProcess}, runtimecore.ExitFromProcess},
+		{"prior VMM stop", firecrackerPersistedState{Exited: true, ExitCode: 255, ExitSource: runtimecore.ExitFromRuntimeStop}, runtimecore.ExitFromRuntimeStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{}
+			instance := h.recoverState(tc.state)
+			got := instance.result()
+			if got.ExitCode != 255 || got.Source != tc.want || instance.snapshot().ExitSource != tc.want {
+				t.Fatalf("recovered exit = %+v, want 255 from %q", got, tc.want)
 			}
 		})
 	}

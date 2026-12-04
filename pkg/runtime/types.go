@@ -36,7 +36,19 @@ const (
 	SandboxStatusUnknown SandboxStatus = "unknown"
 )
 
+// ExitSource identifies what the runtime actually observed. An ordinary
+// successful Wait supplies the process status. Adapters reporting a different
+// source (or an old ambiguous record) must identify it explicitly.
+type ExitSource string
+
+const (
+	ExitFromProcess     ExitSource = "monitor"
+	ExitFromRuntimeStop ExitSource = "runtime_stopped"
+	ExitFromUnknown     ExitSource = "unknown"
+)
+
 type Exit struct {
+	Source   ExitSource
 	ExitedAt time.Time
 	ExitCode int
 }

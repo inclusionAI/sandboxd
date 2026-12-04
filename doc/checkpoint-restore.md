@@ -122,6 +122,8 @@ A continuing checkpoint still fails if its handoff request is not acknowledged. 
 
 ## Firecracker artifacts and incremental checkpoints
 
+When Firecracker seals a checkpoint and stops the source without a guest process exit status, sandboxd reports `SANDBOX_EXIT_REASON_RUNTIME_STOPPED`. A successful checkpoint stop can have numeric code zero. The checkpoint operation result continues to describe whether the snapshot was saved.
+
 The Firecracker runtime writes *uncompressed* checkpoint directories (layout
 version 2): `manifest.json` plus the `vmstate`, `memory`, and `overlay.ext4`
 components. A VM with virtio-fs also carries `virtiofs.state`. The manifest is

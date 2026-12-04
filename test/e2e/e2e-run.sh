@@ -2095,7 +2095,7 @@ run_runc_checks() {
         --memory-mb 128 \
         /bin/sh -c 'exit 23')"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED"
-    wait_for_exit_code_log "${SANDBOX_ID}" 23
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 23
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 }
@@ -2186,7 +2186,7 @@ run_kata_checks() {
         --memory-mb 256 \
         /bin/sh -c 'exit 23')"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 300
-    wait_for_exit_code_log "${SANDBOX_ID}" 23
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 23
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 }
@@ -2433,6 +2433,13 @@ run_firecracker_checks() {
     assert_eq "${got}" "sandboxd-network-ok" \
         "Firecracker recycled TAP has no stale ACL"
     local readonly_root_id="${SANDBOX_ID}"
+    local vmm_pid
+    vmm_pid="$(jq -er --arg id "${SANDBOX_ID}" 'select(.id == $id) | .pid | select(. > 1)' \
+        "${SANDBOXD_ROOT}/containers/${SANDBOX_ID}/firecracker/state.json")"
+    tr '\0' '\n' <"/proc/${vmm_pid}/cmdline" | grep -Fx -- "${SANDBOX_ID}" >/dev/null || \
+        fail "VMM PID ${vmm_pid} does not belong to ${SANDBOX_ID}"
+    kill -KILL "${vmm_pid}"
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 137
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
     [ ! -e "${FILESTORE}/.firecracker/${readonly_root_id}" ] || \
@@ -2457,7 +2464,7 @@ run_firecracker_checks() {
     sleep 3
     start_sandboxd
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 300
-    wait_for_exit_code_log "${SANDBOX_ID}" 23
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 23
     wait_for_process_exit "${exit_vmm_pid}" "exited Firecracker VMM"
     if sbox_cmd exec "${SANDBOX_ID}" /bin/true >/tmp/firecracker-exited-exec.log 2>&1; then
         cat /tmp/firecracker-exited-exec.log >&2
@@ -2690,12 +2697,17 @@ run_runsc_checks() {
 
     run_partial_oom_check
 
-    SANDBOX_ID="$(sbox_cmd start --quiet --runtime runsc \
-        --sandbox-id sbox-e2e-exit-137 --rootfs "${ROOTFS}" \
-        --cpu-millicores 1000 --memory-mb "${memory_mb}" /bin/sh -c 'exit 137')"
-    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 137
-    sbox_cmd delete "${SANDBOX_ID}"
-    SANDBOX_ID=""
+    # The init can exit before Start has finished persisting the sandbox.
+    # Reuse the ID to catch stale results from earlier attempts as well.
+    local code
+    for code in 0 42 137; do
+        SANDBOX_ID="$(sbox_cmd start --quiet --runtime runsc \
+            --sandbox-id sbox-e2e-fast-exit --rootfs "${ROOTFS}" \
+            --cpu-millicores 1000 --memory-mb "${memory_mb}" /bin/sh -c "exit ${code}")"
+        assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED "${code}"
+        sbox_cmd delete "${SANDBOX_ID}"
+        SANDBOX_ID=""
+    done
 
     log "starting immediate OOM sandbox"
     local oom_memory_mb

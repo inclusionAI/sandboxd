@@ -386,7 +386,7 @@ func (handler *Handler) finishCheckpointedSandbox(
 	if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
 		return fmt.Errorf("stop Firecracker sandbox %s after checkpoint", sandboxID)
 	}
-	if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0}) && instance.shouldPersist() {
+	if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0, Source: runtimecore.ExitFromRuntimeStop}) && instance.shouldPersist() {
 		if err := handler.persistInstance(instance); err != nil {
 			logrus.Warnf("firecracker: persist checkpoint exit state for %s: %v", sandboxID, err)
 		}

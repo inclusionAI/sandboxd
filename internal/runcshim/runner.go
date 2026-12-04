@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -92,6 +93,10 @@ func Run(options Options) int {
 		var exitError *exec.ExitError
 		if errors.As(err, &exitError) {
 			record.ExitCode = exitError.ExitCode()
+			if status, ok := exitError.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				record.ExitCode = 128 + int(status.Signal())
+				record.RuntimeStopped = true
+			}
 			record.RuntimeError = failureDetail(options.Stderr, runtimeLog)
 		} else {
 			record.RuntimeError = err.Error()

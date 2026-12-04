@@ -90,7 +90,7 @@ func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier,
 			}
 		}
 		if finishedAt != "" {
-			err = m.setExit(ctx, id, n, int32(exit.ExitCode), finishedAt, oom)
+			err = m.setExit(ctx, id, n, exit, finishedAt, oom)
 			if err == nil || ctx.Err() != nil || errors.Is(err, errord.ErrNotFound) {
 				return
 			}
@@ -107,10 +107,10 @@ func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier,
 }
 
 func (m *Manager) SetExit(id string, exitCode int32, finishAt string, oomKilled bool) error {
-	return m.setExit(context.Background(), id, nil, exitCode, finishAt, oomKilled)
+	return m.setExit(context.Background(), id, nil, svc.Exit{ExitCode: int(exitCode)}, finishAt, oomKilled)
 }
 
-func (m *Manager) setExit(ctx context.Context, id string, owner *exitNotifier, exitCode int32, finishAt string, oomKilled bool) error {
+func (m *Manager) setExit(ctx context.Context, id string, owner *exitNotifier, exit svc.Exit, finishAt string, oomKilled bool) error {
 	unlock, err := m.statusLocks.Acquire(ctx, id)
 	if err != nil {
 		return err
@@ -129,10 +129,13 @@ func (m *Manager) setExit(ctx context.Context, id string, owner *exitNotifier, e
 	}
 	err = sb.Status.UpdateSync(func(s Status) (Status, error) {
 		s.Pid = -1
-		s.ExitCode = exitCode
+		s.ExitCode = int32(exit.ExitCode)
 		s.OOMKilled = oomKilled
 		s.FinishedAt = finishAt
-		s.ExitSource = exitFromMonitor
+		s.ExitSource = exit.Source
+		if s.ExitSource == "" {
+			s.ExitSource = svc.ExitFromProcess
+		}
 		s.Unknown = false
 		return s, nil
 	})

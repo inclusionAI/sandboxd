@@ -122,6 +122,12 @@ func (c *rpcClient) Call(method string, arg any, result any) error {
 		return err
 	}
 
+	return c.readReply(method, result)
+}
+
+// readReply consumes the response to a request already sent on this
+// connection. Its caller has exclusive ownership of the connection.
+func (c *rpcClient) readReply(method string, result any) error {
 	callR := callResult{Result: result}
 	newFiles, err := c.unmarshal(&callR)
 	if err != nil {

@@ -102,11 +102,12 @@ type firecrackerPersistedState struct {
 	// ledger and writes the complete memory image, and the window re-opens
 	// only after that write, so patching later deltas onto the Full
 	// artifact is a safe superset.
-	BaseMemoryLineageLost bool   `json:"base_memory_lineage_lost,omitempty"`
-	Configured            bool   `json:"configured,omitempty"`
-	Exited                bool   `json:"exited,omitempty"`
-	ExitedAt              string `json:"exited_at,omitempty"`
-	ExitCode              int    `json:"exit_code,omitempty"`
+	BaseMemoryLineageLost bool                   `json:"base_memory_lineage_lost,omitempty"`
+	Configured            bool                   `json:"configured,omitempty"`
+	Exited                bool                   `json:"exited,omitempty"`
+	ExitedAt              string                 `json:"exited_at,omitempty"`
+	ExitCode              int                    `json:"exit_code,omitempty"`
+	ExitSource            runtimecore.ExitSource `json:"exit_source,omitempty"`
 }
 
 type firecrackerInstance struct {
@@ -192,6 +193,7 @@ func (instance *firecrackerInstance) finish(exit runtimecore.Exit) bool {
 		instance.state.Exited = true
 		instance.state.ExitedAt = exit.ExitedAt.Format(time.RFC3339Nano)
 		instance.state.ExitCode = exit.ExitCode
+		instance.state.ExitSource = exit.Source
 		instance.mu.Unlock()
 		close(instance.done)
 		finished = true
@@ -1266,7 +1268,7 @@ func (handler *Handler) waitCommand(
 		return
 	case <-time.After(250 * time.Millisecond):
 	}
-	exit := runtimecore.Exit{ExitedAt: time.Now(), ExitCode: firecrackerHostExitCode(err)}
+	exit := runtimecore.Exit{ExitedAt: time.Now(), ExitCode: firecrackerHostExitCode(err), Source: runtimecore.ExitFromRuntimeStop}
 	if instance.finish(exit) && instance.shouldPersist() {
 		if persistErr := handler.persistInstance(instance); persistErr != nil {
 			logrus.Warnf("firecracker: persist exit state: %v", persistErr)
@@ -1325,6 +1327,7 @@ func (handler *Handler) waitGuest(
 	if !instance.finish(runtimecore.Exit{
 		ExitedAt: time.Now(),
 		ExitCode: exitCode,
+		Source:   runtimecore.ExitFromProcess,
 	}) || !instance.shouldPersist() {
 		return
 	}
@@ -1348,7 +1351,7 @@ func (handler *Handler) stopInstance(
 		}
 	}()
 	if !firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
-		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: state.ExitCode})
+		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: state.ExitCode, Source: runtimecore.ExitFromRuntimeStop})
 		return
 	}
 	if !force && waitFirecrackerProcess(
@@ -1583,7 +1586,12 @@ func (handler *Handler) recoverState(
 		if exitTime.IsZero() {
 			exitTime = time.Now()
 		}
-		instance.finish(runtimecore.Exit{ExitedAt: exitTime, ExitCode: state.ExitCode})
+		source := state.ExitSource
+		if source == "" {
+			// Historical VMM and guest exits used the same record format.
+			source = runtimecore.ExitFromUnknown
+		}
+		instance.finish(runtimecore.Exit{ExitedAt: exitTime, ExitCode: state.ExitCode, Source: source})
 		if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
 			go handler.stopInstance(instance, true)
 		} else if err := cleanupFirecrackerVirtioFS(
@@ -1605,7 +1613,7 @@ func (handler *Handler) recoverState(
 		if exitTime.IsZero() {
 			exitTime = time.Now()
 		}
-		instance.finish(runtimecore.Exit{ExitedAt: exitTime, ExitCode: 255})
+		instance.finish(runtimecore.Exit{ExitedAt: exitTime, ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop})
 		return instance
 	}
 	if state.VirtioFS != nil &&
@@ -1621,7 +1629,7 @@ func (handler *Handler) recoverState(
 		); err != nil {
 			logrus.Warnf("firecracker: clean missing virtio-fs for %s: %v", state.ID, err)
 		}
-		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255})
+		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop})
 		if err := handler.persistInstance(instance); err != nil {
 			logrus.Warnf("firecracker: persist missing virtiofsd state: %v", err)
 		}
@@ -1640,7 +1648,7 @@ func (handler *Handler) recoverState(
 		); err != nil {
 			logrus.Warnf("firecracker: clean incomplete virtio-fs for %s: %v", state.ID, err)
 		}
-		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255})
+		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop})
 		if err := handler.persistInstance(instance); err != nil {
 			logrus.Warnf("firecracker: persist incomplete state: %v", err)
 		}
@@ -1683,7 +1691,7 @@ func (handler *Handler) monitorRecovered(
 		if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
 			continue
 		}
-		if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255}) &&
+		if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}) &&
 			instance.shouldPersist() {
 			if err := handler.persistInstance(instance); err != nil {
 				logrus.Warnf("firecracker: persist recovered exit state: %v", err)

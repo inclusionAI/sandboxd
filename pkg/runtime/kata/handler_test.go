@@ -877,3 +877,24 @@ func loadKataTestSpec(t *testing.T, bundlePath string) *runtimecore.Spec {
 	}
 	return &spec
 }
+
+func TestUnavailableKataShimRequiresEvidenceOfRuntimeStop(t *testing.T) {
+	const id = "sbox-lost"
+	h := &Handler{shims: cmap.New[*kataShimInstance]()}
+	// Above Linux's maximum supported PID, and thus definitely absent.
+	instance := &kataShimInstance{address: "unix://" + filepath.Join(t.TempDir(), "missing.sock"), pid: 1 << 30}
+	h.shims.Set(id, instance)
+	exit, err := h.Wait(t.Context(), id)
+	if err != nil || exit.ExitCode != 255 || exit.Source != runtimecore.ExitFromRuntimeStop {
+		t.Fatalf("absent shim: exit=%+v err=%v", exit, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := h.Wait(ctx, id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Wait: %v", err)
+	}
+	instance.pid = os.Getpid()
+	if _, err := h.Wait(t.Context(), id); err == nil {
+		t.Fatal("a live shim with an unreachable socket produced a terminal result")
+	}
+}

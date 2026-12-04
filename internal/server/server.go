@@ -1854,6 +1854,9 @@ func (h *sandboxService) Wait(ctx context.Context, request *runtime.WaitRequest)
 	switch resp.ExitReason {
 	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED:
 		reason = "exited"
+	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED:
+		reason = "runtime_stopped"
+		resp.Message = "sandbox runtime stopped before reporting the workload exit status"
 	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED:
 		reason = "oom_killed"
 		resp.Message = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"

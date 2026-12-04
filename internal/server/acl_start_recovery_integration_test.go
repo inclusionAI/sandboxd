@@ -38,6 +38,13 @@ type aclStartHandler struct {
 	deleteRelease chan struct{}
 }
 
+// These sandboxes stay live throughout policy updates. Forced deletion or
+// fixture shutdown cancels the monitor's wait.
+func (h *aclStartHandler) Wait(ctx context.Context, _ string) (svc.Exit, error) {
+	<-ctx.Done()
+	return svc.Exit{}, ctx.Err()
+}
+
 func (h *aclStartHandler) Delete(ctx context.Context, id string) error {
 	if h.deleteEntered != nil {
 		close(h.deleteEntered)

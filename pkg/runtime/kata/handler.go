@@ -310,14 +310,17 @@ func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 		return runtimecore.Exit{}, fmt.Errorf("kata shim for %s is not available", sandboxID)
 	}
 	client, err := connectKataShim(instance.address)
-	if err != nil {
-		return runtimecore.Exit{}, err
+	var response *shimWaitResponse
+	if err == nil {
+		defer client.Close()
+		response, err = k.waitTask(ctx, client, sandboxID)
 	}
-	defer client.Close()
-	response, err := k.waitTask(ctx, client, sandboxID)
 	if err != nil {
-		if !kataProcessAlive(instance.pid) {
-			return runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255}, nil
+		if ctx.Err() != nil {
+			return runtimecore.Exit{}, ctx.Err()
+		}
+		if instance.pid > 0 && !kataProcessAlive(instance.pid) {
+			return runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}, nil
 		}
 		return runtimecore.Exit{}, err
 	}

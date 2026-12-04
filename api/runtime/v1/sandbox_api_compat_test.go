@@ -38,10 +38,10 @@ func TestV010WireContract(t *testing.T) {
 	}
 	sum := sha256.Sum256(wire)
 	// Rolled for the additive WaitResponse.exit_reason (4) and
-	// SandboxStatus.exit_reason (17) fields and their shared enum.
+	// SandboxStatus.exit_reason (17) fields and their shared enum, including runtime-only stops.
 	// RuntimeInfo field 5 remains reserved after reverting OCI mount reporting.
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "f8a0a24bf1939dcdd552729b6dd5cc02d2fe27d52ad906f3c14e319757cab9eb"
+	const want = "fd04f2b404f41cad0572cd69087f269bb95d1dc3126ad259127fda5635c52bc8"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}

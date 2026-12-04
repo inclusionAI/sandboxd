@@ -30,7 +30,7 @@ func (h *diagnosticWaitHandler) Wait(ctx context.Context, _ string) (svc.Exit, e
 }
 
 func TestMonitorRetriesOnlyFailedOperation(t *testing.T) {
-	for _, fault := range []string{"runtime", "checkpoint", "oom-checkpoint"} {
+	for _, fault := range []string{"runtime", "checkpoint", "oom-checkpoint", "runtime-stop-checkpoint"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			const id = "sbox-retry"
@@ -46,7 +46,11 @@ func TestMonitorRetriesOnlyFailedOperation(t *testing.T) {
 					<-ctx.Done()
 					return svc.Exit{}, ctx.Err()
 				}
-				return svc.Exit{ExitCode: 137, ExitedAt: stamp}, nil
+				exit := svc.Exit{ExitCode: 137, ExitedAt: stamp}
+				if fault == "runtime-stop-checkpoint" {
+					exit.Source = svc.ExitFromRuntimeStop
+				}
+				return exit, nil
 			}}
 			handlers := cmap.New[svc.Handler]()
 			handlers.Set("runsc", handler)
@@ -89,6 +93,8 @@ func TestMonitorRetriesOnlyFailedOperation(t *testing.T) {
 			require.EqualValues(t, 137, got.ExitCode)
 			if fault == "oom-checkpoint" {
 				require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, got.ExitReason())
+			} else if fault == "runtime-stop-checkpoint" {
+				require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED, got.ExitReason())
 			} else {
 				require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, got.ExitReason())
 				require.Equal(t, stamp.Format(time.RFC3339Nano), got.FinishedAt)
@@ -156,7 +162,7 @@ func TestLateExitCannotAffectReusedID(t *testing.T) {
 	require.NoError(t, m.StoreMetadata(id, meta))
 	next := newExitNotifier()
 	m.exitNotifiers.Set(id, next)
-	err := m.setExit(t.Context(), id, old, 137, "2026-05-08T00:00:42Z", true)
+	err := m.setExit(t.Context(), id, old, svc.Exit{ExitCode: 137}, "2026-05-08T00:00:42Z", true)
 	require.ErrorIs(t, err, errord.ErrNotFound)
 	// Even an in-flight runtime error cannot replace the deletion result.
 	old.publish(Status{}, errord.ErrUnavailable)

@@ -344,6 +344,9 @@ enum SandboxExitReason {
   SANDBOX_EXIT_REASON_EXITED = 1;
   // Sandboxd observed a kernel OOM event in the sandbox's cgroup lease.
   SANDBOX_EXIT_REASON_OOM_KILLED = 2;
+  // The backend stopped before it could report the workload process status.
+  // The numeric code is the runtime status or a backend fallback.
+  SANDBOX_EXIT_REASON_RUNTIME_STOPPED = 3;
 }
 
 // WaitResponse is returned after waiting for a sandbox.

@@ -305,6 +305,9 @@ const (
 	SandboxExitReason_SANDBOX_EXIT_REASON_EXITED SandboxExitReason = 1
 	// Sandboxd observed a kernel OOM event in the sandbox's cgroup lease.
 	SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED SandboxExitReason = 2
+	// The backend stopped before it could report the workload process status.
+	// The numeric code is the runtime status or a backend fallback.
+	SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED SandboxExitReason = 3
 )
 
 // Enum value maps for SandboxExitReason.
@@ -313,11 +316,13 @@ var (
 		0: "SANDBOX_EXIT_REASON_UNSPECIFIED",
 		1: "SANDBOX_EXIT_REASON_EXITED",
 		2: "SANDBOX_EXIT_REASON_OOM_KILLED",
+		3: "SANDBOX_EXIT_REASON_RUNTIME_STOPPED",
 	}
 	SandboxExitReason_value = map[string]int32{
-		"SANDBOX_EXIT_REASON_UNSPECIFIED": 0,
-		"SANDBOX_EXIT_REASON_EXITED":      1,
-		"SANDBOX_EXIT_REASON_OOM_KILLED":  2,
+		"SANDBOX_EXIT_REASON_UNSPECIFIED":     0,
+		"SANDBOX_EXIT_REASON_EXITED":          1,
+		"SANDBOX_EXIT_REASON_OOM_KILLED":      2,
+		"SANDBOX_EXIT_REASON_RUNTIME_STOPPED": 3,
 	}
 )
 
@@ -3383,11 +3388,12 @@ const file_api_runtime_v1_sandbox_api_proto_rawDesc = "" +
 	"\rRootfsSrcType\x12\x06\n" +
 	"\x02S3\x10\x00\x12\t\n" +
 	"\x05IMAGE\x10\x01\x12\t\n" +
-	"\x05LOCAL\x10\x02*|\n" +
+	"\x05LOCAL\x10\x02*\xa5\x01\n" +
 	"\x11SandboxExitReason\x12#\n" +
 	"\x1fSANDBOX_EXIT_REASON_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aSANDBOX_EXIT_REASON_EXITED\x10\x01\x12\"\n" +
-	"\x1eSANDBOX_EXIT_REASON_OOM_KILLED\x10\x02*^\n" +
+	"\x1eSANDBOX_EXIT_REASON_OOM_KILLED\x10\x02\x12'\n" +
+	"#SANDBOX_EXIT_REASON_RUNTIME_STOPPED\x10\x03*^\n" +
 	"\fSandboxState\x12\x19\n" +
 	"\x15SANDBOX_STATE_RUNNING\x10\x00\x12\x18\n" +
 	"\x14SANDBOX_STATE_EXITED\x10\x01\x12\x19\n" +

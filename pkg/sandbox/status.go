@@ -57,12 +57,7 @@ import (
 // statusVersion is current version of sandbox status.
 const statusVersion = "v1"
 
-type exitSource string
-
-const (
-	exitFromMonitor   exitSource = "monitor"
-	exitFromInventory exitSource = "inventory"
-)
+const exitFromInventory svc.ExitSource = "inventory"
 
 // versionedStatus is the internal used versioned sandbox status.
 type versionedStatus struct {
@@ -86,7 +81,7 @@ type Status struct {
 	OOMKilled bool `json:"oom_killed,omitempty"`
 	// ExitSource distinguishes a monitor result from a stopped inventory entry
 	// without an exit code. Legacy checkpoints have no source.
-	ExitSource exitSource `json:"exit_source,omitempty"`
+	ExitSource svc.ExitSource `json:"exit_source,omitempty"`
 	// Unknown indicates that the sandbox status is not fully loaded.
 	// This field doesn't need to be checkpointed.
 	Unknown bool `json:"-"`
@@ -121,7 +116,7 @@ func (s Status) Equal(other Status) bool {
 // Historical terminal records remain readable. Inventory alone cannot resolve Wait.
 func (s Status) hasExitResult() bool {
 	return s.FinishedAt != "" && s.ExitSource != exitFromInventory &&
-		(s.OOMKilled || s.ExitSource == exitFromMonitor || s.ExitCode >= 0)
+		(s.OOMKilled || s.ExitSource != "" || s.ExitCode >= 0)
 }
 
 func (s Status) ExitReason() runtime.SandboxExitReason {
@@ -129,8 +124,11 @@ func (s Status) ExitReason() runtime.SandboxExitReason {
 		if s.OOMKilled {
 			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED
 		}
-		if s.ExitSource == exitFromMonitor {
+		switch s.ExitSource {
+		case svc.ExitFromProcess:
 			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED
+		case svc.ExitFromRuntimeStop:
+			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED
 		}
 	}
 	return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_UNSPECIFIED

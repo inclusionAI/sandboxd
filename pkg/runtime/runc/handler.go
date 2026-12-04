@@ -436,10 +436,18 @@ func (r *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 	for {
 		record, err := runcshim.ReadExit(exitPath)
 		if err == nil {
-			if record.RuntimeError != "" && !record.Started {
-				return runtimecore.Exit{}, errors.New(record.RuntimeError)
+			if !record.Started {
+				if record.RuntimeError != "" {
+					return runtimecore.Exit{}, errors.New(record.RuntimeError)
+				}
+				return runtimecore.Exit{}, fmt.Errorf("runc stopped before recording a started task (exit code %d)", record.ExitCode)
 			}
-			return runtimecore.Exit{ExitedAt: record.ExitedAt, ExitCode: record.ExitCode}, nil
+			exit := runtimecore.Exit{ExitedAt: record.ExitedAt, ExitCode: record.ExitCode}
+			// Older shims recorded -1 when the host runc process was signaled.
+			if record.RuntimeStopped || record.ExitCode < 0 {
+				exit.Source = runtimecore.ExitFromRuntimeStop
+			}
+			return exit, nil
 		}
 		if !os.IsNotExist(err) {
 			return runtimecore.Exit{}, err

@@ -118,15 +118,18 @@ Registry HTTP rejections keep their original cause and category: invalid request
 
 A host cgroup OOM makes the entire sandbox terminal (`OOMKilled=true`, exit code 137), even when the kernel kills only a worker and the runtime's init process remains alive. Sandboxd consumes the kernel OOM notification independently of runtime Wait and drains the remaining tasks in that sandbox's allocated cgroup. The OOM lease is guarded against reset so an old notification cannot terminate a later user of the cached cgroup. Cgroup-disabled sandboxes have no host OOM notification; guest-only OOMs remain runtime-owned.
 
-The gRPC `WaitResponse.exit_reason` and `SandboxStatus.exit_reason` returned by `List` use the same enum. `sbox inspect <id>` prints its symbolic name when available.
+The gRPC `WaitResponse.exit_reason` and `SandboxStatus.exit_reason` returned by `List` use the same enum. `sbox inspect <id>` prints its symbolic name and numeric exit code, including zero, when the cause is known.
 
 | Exit reason | Evidence |
 | --- | --- |
 | `SANDBOX_EXIT_REASON_OOM_KILLED` | The attempt has a persisted host cgroup OOM event. Older checkpoints with `oom_killed=true` also carry this evidence. |
 | `SANDBOX_EXIT_REASON_EXITED` | The runtime reported an exit and sandboxd observed no host cgroup OOM for this attempt. An explicit process exit of 137 can produce this reason. |
+| `SANDBOX_EXIT_REASON_RUNTIME_STOPPED` | The backend stopped before a workload exit status was available. The code comes from the VMM, shim or backend fallback. Examples include a disappeared Kata shim, a signaled host runc process and a stopped Firecracker VMM, including a deliberate stop after checkpoint. |
 | `SANDBOX_EXIT_REASON_UNSPECIFIED` | The attempt is running, only the stopped inventory entry is available, or a historical record lacks reason evidence. Older servers also decode to this default. |
 
-`Wait` returns the recorded exit code after the monitor persists the result. A runtime inventory poll can report `EXITED` in `List` before that point, with exit code -1 and an unspecified reason. Recovery preserves terminal records, including historical exit codes. Clients with older protobuf bindings can use the `sandboxd-exit-reason` response header (`oom_killed` or `exited`) for a classified result. The legacy OOM message remains available. Unclassified results and RPC errors omit the header.
+`Wait` returns the recorded exit code after the monitor persists the result. A runtime inventory poll can report `EXITED` in `List` before that point, with exit code -1 and an unspecified reason. Recovery preserves terminal records, including historical exit codes. Clients with older protobuf bindings can use the `sandboxd-exit-reason` response header (`oom_killed`, `exited` or `runtime_stopped`) for a classified result. The legacy OOM message remains available. Unclassified results and RPC errors omit the header.
+
+Runsc submits its wait on the accepted startup connection before persisting local metadata, so a workload that exits immediately can still report its own status. If the daemon and runtime both disappear before the result is persisted, the status can remain unavailable.
 
 A failed runtime wait or status checkpoint returns gRPC `Unavailable` with the failing operation. Sandboxd retries in the background and retains an already observed exit across checkpoint retries. A waiter whose sandbox is deleted before a result is available receives `NotFound`. Service shutdown returns `Unavailable` and caller cancellation or deadline expiration retains its gRPC status. Reusing a sandbox ID starts a new observation.
 

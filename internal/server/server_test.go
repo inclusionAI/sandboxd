@@ -212,6 +212,7 @@ func TestWaitAndListExitReason(t *testing.T) {
 	}{
 		{name: "exit-137", reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, header: "exited"},
 		{name: "oom", oom: true, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, header: "oom_killed", message: legacyMessage},
+		{name: "runtime-stop", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08T00:00:42Z","ExitCode":137,"exit_source":"runtime_stopped"}`, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED, header: "runtime_stopped", message: "sandbox runtime stopped before reporting the workload exit status"},
 		{name: "legacy-oom", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08 00:00:42 +0000 UTC m=+1.5","ExitCode":137,"oom_killed":true}`, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, header: "oom_killed", message: legacyMessage},
 		{name: "legacy-unclassified", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08 00:00:42 +0000 UTC","ExitCode":137}`},
 	} {

@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -55,7 +56,8 @@ type Client struct {
 	RootDir string
 	Options Options
 
-	connectControl func(string) (controlRPC, error)
+	// Wait requests submitted during startup, before the monitor owns them.
+	startupWaits sync.Map // sandbox ID -> *rpcClient
 }
 
 type Options struct {
@@ -97,9 +99,6 @@ func NewClientWithOptions(binary, rootDir string, options Options) *Client {
 		Binary:  binary,
 		RootDir: rootDir,
 		Options: options,
-		connectControl: func(path string) (controlRPC, error) {
-			return connectRPC(path)
-		},
 	}
 }
 
@@ -241,7 +240,7 @@ func validateExtraArgs(args []string) error {
 // forSeededCreate changes only this invocation. Keep the old meaning of every
 // host path affected by cmd.Dir; bare executable names still use PATH lookup.
 func (c *Client) forSeededCreate(args StartArgs) (*Client, StartArgs, error) {
-	normalized := *c
+	normalized := Client{Binary: c.Binary, RootDir: c.RootDir, Options: c.Options}
 	normalized.Options.ExtraArgs = append([]string(nil), c.Options.ExtraArgs...)
 	paths := []*string{&normalized.RootDir, &normalized.Options.FilestoreDir, &normalized.Options.DebugLogPath, &args.BundleDir, &args.FilestoreAdoptDir}
 	if strings.ContainsRune(normalized.Binary, filepath.Separator) {
@@ -418,23 +417,21 @@ func (c *Client) Start(ctx context.Context, args StartArgs) error {
 	logrus.Debugf("runsc start built network args, id: %s", args.ID)
 
 	logrus.Debugf("runsc start connecting control socket, id: %s, socket: %s", args.ID, state.Sandbox.ControlSocketPath)
-	conn, err := c.connectControl(state.Sandbox.ControlSocketPath)
+	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
 		return fmt.Errorf("connect runsc control socket for %s: %w", args.ID, err)
 	}
-	defer conn.Close()
 	logrus.Debugf("runsc start connected control socket, id: %s", args.ID)
 
 	if err := callContextWithTimeout(ctx, conn, contMgrSetNetworkArgs, networkArgs, nil, 30*time.Second); err != nil {
+		conn.Close()
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
 	if err := callContextWithTimeout(ctx, conn, contMgrRootContainerStart, &args.ID, nil, 30*time.Second); err != nil {
+		conn.Close()
 		return fmt.Errorf("start root container %s: %w", args.ID, err)
 	}
-	if err := c.markStateRunning(args.ID); err != nil {
-		return fmt.Errorf("mark runsc state running for %s: %w", args.ID, err)
-	}
-	return nil
+	return c.finishStart(args.ID, conn)
 }
 
 // Checkpoint saves a sandbox to imageDir using the stable upstream runsc CLI.
@@ -542,7 +539,7 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	if err != nil {
 		return err
 	}
-	conn, err := c.connectControl(state.Sandbox.ControlSocketPath)
+	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
 		return fmt.Errorf("connect runsc control socket for %s: %w", args.ID, err)
 	}
@@ -574,8 +571,42 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	if err := callContext(ctx, conn, contMgrRestore, opts, nil); err != nil {
 		return fmt.Errorf("restore root container %s: %w", args.ID, err)
 	}
-	if err := c.markStateRunning(args.ID); err != nil {
-		return fmt.Errorf("mark runsc state running for %s: %w", args.ID, err)
+	// Restore replaces the gVisor control server. Submit Wait to its new
+	// listener as soon as Restore returns, before committing local state.
+	waitConn, err := connectRPC(state.Sandbox.ControlSocketPath)
+	if err != nil {
+		logrus.WithError(err).Debugf("open runsc wait connection after restore for %s", args.ID)
+	}
+	return c.finishStart(args.ID, waitConn)
+}
+
+// finishStart takes ownership of conn. A short-lived init can close the
+// listener before sandboxd has even fsynced its start metadata. Send Wait on
+// the accepted connection now and leave its reply buffered for the monitor.
+func (c *Client) finishStart(id string, conn *rpcClient) error {
+	if conn != nil {
+		if err := conn.marshal(&clientCall{Method: contMgrWait, Arg: id}, nil); err != nil {
+			logrus.WithError(err).Debugf("submit runsc wait during startup for %s", id)
+			conn.Close()
+			conn = nil
+		}
+	}
+	if err := c.markStateRunning(id); err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return fmt.Errorf("mark runsc state running for %s: %w", id, err)
+	}
+	// A start can succeed without a queued wait (for example, after restore
+	// has replaced the listener). Retire any unclaimed prior attempt too.
+	var previous any
+	if conn == nil {
+		previous, _ = c.startupWaits.LoadAndDelete(id)
+	} else {
+		previous, _ = c.startupWaits.Swap(id, conn)
+	}
+	if previous != nil {
+		previous.(*rpcClient).Close()
 	}
 	return nil
 }
@@ -658,21 +689,29 @@ func (c *Client) openPlatformDevice() (*os.File, error) {
 }
 
 func callContext(ctx context.Context, conn controlRPC, method string, arg, result any) error {
-	done := make(chan error, 1)
-	go func() {
-		done <- conn.Call(method, arg, result)
-	}()
-	select {
-	case err := <-done:
+	return withRPCContext(ctx, conn, func() error { return conn.Call(method, arg, result) })
+}
+
+func withRPCContext(ctx context.Context, conn controlRPC, call func() error) error {
+	if err := ctx.Err(); err != nil {
 		return err
-	case <-ctx.Done():
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
 		if interruptible, ok := conn.(interruptibleControlRPC); ok {
 			_ = interruptible.Interrupt()
 		} else {
 			_ = conn.Close()
 		}
+		close(interrupted)
+	})
+	err := call()
+	if !stop() {
+		// The caller can close or reuse the FD as soon as we return.
+		<-interrupted
 		return ctx.Err()
 	}
+	return err
 }
 
 func callContextWithTimeout(ctx context.Context, conn controlRPC, method string, arg, result any, timeout time.Duration) error {
@@ -695,36 +734,58 @@ func callContextWithTimeout(ctx context.Context, conn controlRPC, method string,
 }
 
 func (c *Client) Wait(ctx context.Context, id string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if pending, ok := c.startupWaits.LoadAndDelete(id); ok {
+		conn := pending.(*rpcClient)
+		var status *uint32
+		err := withRPCContext(ctx, conn, func() error { return conn.readReply(contMgrWait, &status) })
+		conn.Close()
+		if err == nil {
+			return decodeWaitStatus(status)
+		}
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		logrus.WithError(err).Debugf("reattach runsc wait for %s", id)
+	}
 	state, err := c.loadState(id)
 	if err != nil {
 		return 0, fmt.Errorf("load runsc state for %s: %w", id, err)
 	}
-	conn, err := c.connectControl(state.Sandbox.ControlSocketPath)
+	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
 		return 0, fmt.Errorf("connect runsc control socket for %s: %w", id, err)
 	}
 	defer conn.Close()
 
-	var status uint32
+	var status *uint32
 	if err := callContext(ctx, conn, contMgrWait, &id, &status); err != nil {
 		return 0, err
 	}
-	return waitStatusExitCode(unix.WaitStatus(status)), nil
+	return decodeWaitStatus(status)
 }
 
-func waitStatusExitCode(status unix.WaitStatus) int {
-	if status.Exited() {
-		return status.ExitStatus()
+func decodeWaitStatus(raw *uint32) (int, error) {
+	if raw == nil {
+		return 0, errors.New("runsc wait response is missing the process status")
 	}
-	if status.Signaled() {
-		return 128 + int(status.Signal())
+	status := unix.WaitStatus(*raw)
+	switch {
+	case status.Exited():
+		return status.ExitStatus(), nil
+	case status.Signaled():
+		return 128 + int(status.Signal()), nil
+	default:
+		return 0, fmt.Errorf("runsc wait returned nonterminal status %#x", *raw)
 	}
-	return int(status)
 }
 
 // Delete delegates to runsc delete because that path is upstream's host-side
 // cleanup boundary and calls Container.Destroy() internally.
 func (c *Client) Delete(ctx context.Context, id string, force bool) error {
+	pending, _ := c.startupWaits.Load(id)
 	args := append(c.globalArgs(), "delete")
 	if force {
 		args = append(args, "--force")
@@ -740,10 +801,12 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if force && isRunscNotFound(output) {
-			return nil
+		if !force || !isRunscNotFound(output) {
+			return fmt.Errorf("runsc delete %s failed: %w: %s", id, err, string(output))
 		}
-		return fmt.Errorf("runsc delete %s failed: %w: %s", id, err, string(output))
+	}
+	if pending != nil && c.startupWaits.CompareAndDelete(id, pending) {
+		pending.(*rpcClient).Close()
 	}
 	return nil
 }

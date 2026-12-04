@@ -40,3 +40,15 @@ func TestReadExitRejectsUnknownVersion(t *testing.T) {
 	_, err := ReadExit(path)
 	assert.ErrorContains(t, err, "unsupported")
 }
+
+func TestReadExitRejectsMissingEvidence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ExitFile)
+	for _, data := range []string{
+		`{"version":1,"started":true,"exited_at":"2026-05-08T00:00:00Z"}`,
+		`{"version":1,"started":true,"exit_code":0}`,
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(data), 0600))
+		_, err := ReadExit(path)
+		require.ErrorContains(t, err, "exit code or timestamp")
+	}
+}
