@@ -1717,12 +1717,12 @@ wait_for_process_exit() {
     local remaining=100
     local state=""
     while [ "${remaining}" -gt 0 ]; do
-        if [ ! -r "/proc/${pid}/stat" ]; then
+        if state="$(sed -n 's/^.*) \([^ ]\).*/\1/p' "/proc/${pid}/stat" 2>/dev/null)"; then
+            [ "${state}" = Z ] && return 0
+        elif [ ! -e "/proc/${pid}" ]; then
             return 0
-        fi
-        state="$(sed -n 's/^.*) \([^ ]\).*/\1/p' "/proc/${pid}/stat")"
-        if [ -z "${state}" ] || [ "${state}" = "Z" ]; then
-            return 0
+        else
+            fail "could not read process state for ${description} pid ${pid}"
         fi
         remaining=$((remaining - 1))
         sleep 0.1

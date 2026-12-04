@@ -246,3 +246,23 @@ trap 'printf "pid=%%s; events=%%s\n" "${SANDBOXD_PID}" "${EVENTS}"' EXIT
 		})
 	}
 }
+
+func TestWaitForProcessExitHandlesReapDuringStatRead(t *testing.T) {
+	script := e2eFunctions(t, "fail", "wait_for_process_exit") + `
+sleep 10 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+sed() {
+    kill "$pid"
+    for i in {1..100}; do
+        [ -e "/proc/$pid" ] || break
+        sleep .01
+    done
+    command sed "$@"
+}
+wait_for_process_exit "$pid" "test child"
+`
+	if output, err := runE2EHelper(t, script); err != nil {
+		t.Fatalf("wait for reaped child: %v\n%s", err, output)
+	}
+}
