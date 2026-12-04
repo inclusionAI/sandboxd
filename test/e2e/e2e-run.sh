@@ -1809,8 +1809,9 @@ assert_inspected_exit() {
 assert_wait_log() {
     local sandbox_id="$1"
     local oom="$2"
+    local attempts="${3:-100}"
     local i
-    for i in $(seq 1 100); do
+    for i in $(seq 1 "${attempts}"); do
         if grep -q "wait sandbox ${sandbox_id} finished.*oom: ${oom}" "${LOG_FILE}"; then
             return 0
         fi
@@ -2919,7 +2920,9 @@ EOF
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
     assert_sandbox_stats_field "${SANDBOX_ID}" "Memory Limit"
     echo "trigger" > "${HOST_MOUNT}/oom-trigger"
-    assert_wait_log "${SANDBOX_ID}" true
+    # Guest allocations can spend time in swap on CI. Use the same 60-second
+    # OOM window as the ordinary workload while the checkpoint stays read-only.
+    assert_wait_log "${SANDBOX_ID}" true 600
     jq -e '.ExitCode == 128' "${recovery_bundle}/status" >/dev/null
     umount "${recovery_bundle}"
     assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_OOM_KILLED 137
