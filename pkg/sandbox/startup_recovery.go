@@ -64,7 +64,7 @@ func (m *Manager) recoverRuntimeStates() {
 	}
 	var legacy []*Sandbox
 	for _, sb := range m.sandboxes.Items() {
-		if sb != nil && sb.Metadata != nil && sb.Status != nil && sb.Status.Get().ambiguousLegacyExit() {
+		if sb != nil && sb.Metadata != nil && sb.Status != nil && sb.Status.Get().legacyWaitErr == errLegacyInventoryPending {
 			needed[sb.Metadata.RuntimeHandler] = true
 			legacy = append(legacy, sb)
 		}
@@ -72,14 +72,12 @@ func (m *Manager) recoverRuntimeStates() {
 	if len(needed) == 0 {
 		return
 	}
-	states, _ := m.collectRuntimeStates(10*time.Second, slices.Collect(maps.Keys(needed))...)
+	states, polled := m.collectRuntimeStates(10*time.Second, slices.Collect(maps.Keys(needed))...)
 	for _, sb := range legacy {
 		id := sb.Metadata.ID
-		state := states[runtimeSandboxKey{sb.Metadata.RuntimeHandler, id}]
-		if state != nil && state.Status == svc.SandboxStatusRunning {
-			if err := m.reconcileStatus(id, sb, state); err != nil {
-				logrus.WithError(err).Warnf("reconcile legacy exit for %s during recovery", id)
-			}
+		owner := sb.Metadata.RuntimeHandler
+		if err := m.reconcileStatus(id, sb, states[runtimeSandboxKey{owner, id}], polled[owner]); err != nil {
+			logrus.WithError(err).Warnf("reconcile legacy exit for %s during recovery", id)
 		}
 	}
 }

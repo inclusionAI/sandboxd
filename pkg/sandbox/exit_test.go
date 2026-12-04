@@ -159,7 +159,7 @@ func TestWaitUsesExitEvidenceAcrossInventoryAndRecovery(t *testing.T) {
 	sb, _ := m.Get(id)
 	record := func(state svc.SandboxStatus) {
 		t.Helper()
-		require.NoError(t, m.reconcileStatus(id, sb, &svc.State{Status: state}))
+		require.NoError(t, m.reconcileStatus(id, sb, &svc.State{Status: state}, true))
 	}
 	record(svc.SandboxStatusExited)
 	require.Equal(t, api.SandboxState_SANDBOX_STATE_EXITED, sb.Status.Get().State())
@@ -225,10 +225,19 @@ func TestLateExitCannotAffectReusedID(t *testing.T) {
 
 type upgradeWaitHandler struct {
 	diagnosticWaitHandler
-	states []*svc.State
+	states     []*svc.State
+	listErr    error
+	beforeList func() error
 }
 
-func (h *upgradeWaitHandler) List(context.Context) ([]*svc.State, error) { return h.states, nil }
+func (h *upgradeWaitHandler) List(context.Context) ([]*svc.State, error) {
+	if h.beforeList != nil {
+		if err := h.beforeList(); err != nil {
+			return nil, err
+		}
+	}
+	return h.states, h.listErr
+}
 
 func TestUpgradeReconcilesAmbiguousLegacyExit(t *testing.T) {
 	const id = "sbox-legacy-wait"
@@ -247,13 +256,8 @@ func TestUpgradeReconcilesAmbiguousLegacyExit(t *testing.T) {
 	handlers.Set("kata", h)
 	// Another backend may still have a stale record under the same ID.
 	handlers.Set("runc", &upgradeWaitHandler{states: []*svc.State{{ID: id, Status: svc.SandboxStatusRunning}}})
+	legacyExitFixture(t, root, id, "kata", handlers)
 	m, err := NewManager(root, handlers, make(chan bool, 10), nil, 10)
-	require.NoError(t, err)
-	require.NoError(t, m.StoreMetadata(id, &api.SandboxMetadata{ID: id, RuntimeHandler: "kata"}))
-	m.Stop()
-	path := filepath.Join(root, "containers", id, config.SandboxStatusFile)
-	require.NoError(t, os.WriteFile(path, []byte(`{"Version":"v1","Pid":-1,"StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:01:00Z","ExitCode":128}`), 0600))
-	m, err = NewManager(root, handlers, make(chan bool, 10), nil, 10)
 	require.NoError(t, err)
 	t.Cleanup(m.Stop)
 	// Absent or stopped inventory still allows callers to read a real historical exit.
@@ -310,14 +314,9 @@ func TestUpgradeReconcilesBeforeServingFirstWait(t *testing.T) {
 			}}}
 			handlers := cmap.New[svc.Handler]()
 			handlers.Set(name, h)
-			m, err := NewManager(root, handlers, make(chan bool, 1), nil, 10)
-			require.NoError(t, err)
-			require.NoError(t, m.StoreMetadata(id, &api.SandboxMetadata{ID: id, RuntimeHandler: name}))
-			m.Stop()
-			status := filepath.Join(root, "containers", id, config.SandboxStatusFile)
-			require.NoError(t, os.WriteFile(status, []byte(`{"Version":"v1","FinishedAt":"2026-01-01T00:00:00Z","ExitCode":128}`), 0600))
+			legacyExitFixture(t, root, id, name, handlers)
 			h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusRunning, InitProcessPid: 412}}
-			m, err = NewManager(root, handlers, make(chan bool, 1), nil, 10)
+			m, err := NewManager(root, handlers, make(chan bool, 1), nil, 10)
 			require.NoError(t, err)
 			t.Cleanup(m.Stop)
 			require.Equal(t, api.SandboxState_SANDBOX_STATE_RUNNING, m.List()[0].Status.Get().State())

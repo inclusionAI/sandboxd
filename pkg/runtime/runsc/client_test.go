@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -52,6 +53,22 @@ printf '%s\n' '[{"id":"sandbox-1","pid":42,"status":"running","bundle":"/bundle"
 	}
 	if states[1]["created"] != nil {
 		t.Fatalf("invented a creation time for a concurrently deleted container: %s", output)
+	}
+}
+
+func TestListJSONReportsBoundedBackendDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(binary, []byte(`#!/bin/sh
+printf '%05000d\nowner inventory offline\n' 0 >&2
+exit 75
+`), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewClient(binary, dir).ListJSON(t.Context())
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 75 || !strings.HasSuffix(err.Error(), "owner inventory offline") || len(err.Error()) > 4200 {
+		t.Fatalf("unexpected inventory diagnostic: %v", err)
 	}
 }
 

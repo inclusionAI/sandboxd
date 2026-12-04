@@ -85,6 +85,8 @@ type Status struct {
 	// Unknown indicates that the sandbox status is not fully loaded.
 	// This field doesn't need to be checkpointed.
 	Unknown bool `json:"-"`
+	// legacyWaitErr is set on read while an old exit 128 needs verification or repair.
+	legacyWaitErr error
 	// Resources has sandbox runtime resource constraints
 	Resources *runtime.LinuxSandboxResources
 }
@@ -218,10 +220,11 @@ func LoadStatus(sandboxRoot string) (StatusStorage, error) {
 	if err := status.decode(data); err != nil {
 		return nil, fmt.Errorf("failed to decode status %q: %w", data, err)
 	}
-	return &statusStorage{
-		path:   path,
-		status: status,
-	}, nil
+	store := &statusStorage{path: path, status: status}
+	if status.ambiguousLegacyExit() {
+		return &legacyExitStatus{statusStorage: store, pending: errLegacyInventoryPending}, nil
+	}
+	return store, nil
 }
 
 func GenerateStatusFromState(state *svc.State, path string) StatusStorage {
@@ -340,8 +343,13 @@ func (s *statusStorage) UpdateSync(u UpdateFunc) error {
 		return err
 	}
 
-	// Don't do update if the new status equal with the old status
-	if s.status.Equal(newStatus) {
+	return s.checkpoint(newStatus, false)
+}
+
+// checkpoint runs under the storage lock. force also writes an unchanged
+// in-memory observation when the previous write of that observation failed.
+func (s *statusStorage) checkpoint(newStatus Status, force bool) error {
+	if !force && s.status.Equal(newStatus) {
 		return nil
 	}
 

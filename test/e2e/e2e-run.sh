@@ -2909,15 +2909,20 @@ run_runsc_checks() {
     crash_sandboxd
     # Older daemons wrote this record on a failed Wait for a live workload.
     # Restart immediately, including before the periodic cgroup lease save.
-    cat > "${SANDBOXD_ROOT}/containers/${SANDBOX_ID}/status" <<'EOF'
+    local recovery_bundle="${SANDBOXD_ROOT}/containers/${SANDBOX_ID}"
+    cat > "${recovery_bundle}/status" <<'EOF'
 {"Version":"v1","Pid":-1,"StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:01:00Z","ExitCode":128}
 EOF
+    mount --bind "${recovery_bundle}" "${recovery_bundle}"
+    mount -o remount,bind,ro "${recovery_bundle}"
     start_sandboxd
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
     assert_sandbox_stats_field "${SANDBOX_ID}" "Memory Limit"
     echo "trigger" > "${HOST_MOUNT}/oom-trigger"
-    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 600
     assert_wait_log "${SANDBOX_ID}" true
+    jq -e '.ExitCode == 128' "${recovery_bundle}/status" >/dev/null
+    umount "${recovery_bundle}"
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_OOM_KILLED 137
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 

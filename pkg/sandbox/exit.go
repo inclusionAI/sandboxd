@@ -193,6 +193,15 @@ func (m *Manager) WaitForExit(ctx context.Context, id string) (Status, error) {
 	s := sb.Status.Get()
 	n, _ := m.exitNotifiers.Get(id)
 	unlock()
+	if cause := s.legacyWaitErr; cause != nil {
+		owner := sb.Metadata.RuntimeHandler
+		if cause == errLegacyInventoryPending {
+			if pollErr := m.RuntimeHealthError(owner); pollErr != nil {
+				cause = fmt.Errorf("%w: %w", cause, pollErr)
+			}
+		}
+		return Status{}, fmt.Errorf("recover legacy exit for %s on %s: %w: %w", id, owner, errord.ErrUnavailable, cause)
+	}
 	if s.hasExitResult() {
 		return s, nil
 	}

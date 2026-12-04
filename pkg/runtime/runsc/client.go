@@ -391,11 +391,15 @@ func readOutputSnippet(path string) string {
 	if err != nil {
 		return ""
 	}
+	return outputSnippet(data)
+}
+
+func outputSnippet(data []byte) string {
 	const maxSnippetLen = 4096
 	if len(data) > maxSnippetLen {
 		data = data[len(data)-maxSnippetLen:]
 	}
-	return strings.TrimSpace(string(data))
+	return strings.TrimSpace(strings.ToValidUTF8(string(data), "?"))
 }
 
 // Start configures external networking with a cached TAP FD and starts the root
@@ -851,6 +855,12 @@ func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if detail := outputSnippet(exitErr.Stderr); detail != "" {
+				return nil, fmt.Errorf("runsc list failed: %w: %s", err, detail)
+			}
 		}
 		return nil, fmt.Errorf("runsc list failed: %w", err)
 	}

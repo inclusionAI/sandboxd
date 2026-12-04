@@ -293,10 +293,17 @@ func (m *Manager) housekeeping() {
 			m.sandboxes.Remove(id)
 			continue
 		}
-		// A failed or canceled list says nothing about these sandboxes.
-		// Preserve metadata/status and let their existing monitors continue.
-		if sb.Metadata == nil || !polled[sb.Metadata.RuntimeHandler] {
+		if sb.Metadata == nil {
 			continue
+		}
+		owner := sb.Metadata.RuntimeHandler
+		if !polled[owner] {
+			// An unsuccessful list supplies no evidence. A previously observed
+			// running sandbox can still retry its outstanding checkpoint.
+			legacy, ok := sb.Status.(*legacyExitStatus)
+			if !ok || !legacy.needsCheckpoint() {
+				continue
+			}
 		}
 
 		// check root
@@ -312,7 +319,7 @@ func (m *Manager) housekeeping() {
 			continue
 		}
 
-		if err := m.reconcileStatus(id, sb, cstates[runtimeSandboxKey{sb.Metadata.RuntimeHandler, id}]); err != nil {
+		if err := m.reconcileStatus(id, sb, cstates[runtimeSandboxKey{owner, id}], polled[owner]); err != nil {
 			ready = false
 			logrus.Errorf("update sandbox %s status failed: %v", id, err)
 		}
@@ -353,23 +360,26 @@ func (m *Manager) housekeeping() {
 	}
 }
 
-func (m *Manager) reconcileStatus(id string, sb *Sandbox, state *svc.State) error {
+func (m *Manager) reconcileStatus(id string, sb *Sandbox, state *svc.State, polled bool) error {
 	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
 	defer unlock()
 	if current, ok := m.sandboxes.Get(id); !ok || current != sb {
 		return nil
 	}
-	if sb.Status != nil {
-		rearm := false
-		err := sb.Status.UpdateSync(func(s Status) (Status, error) {
-			next := UpdateStatusByState(state, s)
-			rearm = s.hasExitResult() && !next.hasExitResult()
-			return next, nil
-		})
-		if err == nil && rearm {
+	if legacy, ok := sb.Status.(*legacyExitStatus); ok {
+		observedRunning, err := legacy.reconcile(state, polled)
+		if observedRunning {
 			m.startMonitorGoroutine(sb.Metadata, make(chan struct{}))
 		}
 		return err
+	}
+	if !polled {
+		return nil
+	}
+	if sb.Status != nil {
+		return sb.Status.UpdateSync(func(s Status) (Status, error) {
+			return UpdateStatusByState(state, s), nil
+		})
 	}
 	if state == nil {
 		logrus.Errorf("sandbox %s status is nil", id)
@@ -475,7 +485,7 @@ func (m *Manager) startMonitorGoroutine(metaData *runtime.SandboxMetadata, stop 
 		return
 	}
 	sb, ok := m.sandboxes.Get(metaData.ID)
-	if !ok || sb == nil || sb.Metadata == nil || (sb.Status != nil && sb.Status.Get().hasExitResult()) {
+	if !ok || sb == nil || sb.Metadata == nil || (sb.Status != nil && !sb.Status.Get().canMonitorExit()) {
 		return
 	}
 	handler, ok := m.serviceHandler.Get(sb.Metadata.RuntimeHandler)
@@ -543,7 +553,7 @@ func (m *Manager) waitRuntimeOrOOM(ctx context.Context, id, cgroupName string, o
 }
 
 func (m *Manager) bindOOM(sb *Sandbox) {
-	if !sb.Status.Get().hasExitResult() {
+	if sb.Status.Get().canMonitorExit() {
 		sb.oomEvent = m.subscribeOOM(sb.Metadata.ID, sandboxCgroupPath(sb.Spec))
 	}
 }
