@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -357,14 +358,15 @@ func (r *Handler) Restore(
 	}
 
 	startArgs := StartArgs{
-		ManagedFilestores: managedFilestores,
-		ID:                config.ID,
-		BundleDir:         bundlePath,
-		UserStdout:        config.Stdout,
-		UserStderr:        config.Stderr,
-		RootOverlay:       rootOverlay,
-		SeededRootfs:      privateManagedHosts(managedHosts),
-		FilestoreAdoptDir: adoptDir,
+		ObserveRestoreExit: true,
+		ManagedFilestores:  managedFilestores,
+		ID:                 config.ID,
+		BundleDir:          bundlePath,
+		UserStdout:         config.Stdout,
+		UserStderr:         config.Stderr,
+		RootOverlay:        rootOverlay,
+		SeededRootfs:       privateManagedHosts(managedHosts),
+		FilestoreAdoptDir:  adoptDir,
 		Network: NetworkConfig{
 			Interface:   config.Network.Interface,
 			LinkAddress: config.Network.GuestHardwareAddr(),
@@ -416,6 +418,9 @@ func (r *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if err := cleanupHostsMetadataMount(bundlePath); err != nil {
 		return err
 	}
+	if err := os.Remove(filepath.Join(bundlePath, restoreExitFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	logrus.WithField(trace.ContextKeyTraceId, traceID).Debugf("call runsc delete, cost: %v", time.Since(start))
 	return nil
 }
@@ -432,6 +437,17 @@ func (r *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
 
 func (r *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit, error) {
 	status, err := r.runsc.Wait(ctx, sandboxID)
+	if err != nil && ctx.Err() == nil {
+		bundle, pathErr := util.JoinWithinRoot(r.sandboxRoot, sandboxID)
+		if pathErr != nil {
+			return runtimecore.Exit{}, pathErr
+		}
+		if exit, readErr := restoredSentryExit(bundle); readErr == nil {
+			return exit, nil
+		} else if !errors.Is(readErr, os.ErrNotExist) && !errors.Is(readErr, io.EOF) {
+			return runtimecore.Exit{}, errors.Join(err, fmt.Errorf("read restored sentry exit: %w", readErr))
+		}
+	}
 	return runtimecore.Exit{
 		ExitedAt: time.Now(),
 		ExitCode: status,

@@ -19,9 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -47,11 +49,94 @@ printf '%s\n' '[{"id":"sandbox-1","pid":42,"status":"running","bundle":"/bundle"
 	if err := json.Unmarshal(output, &states); err != nil {
 		t.Fatal(err)
 	}
-	if states[0]["created"] != created || states[0]["bundle"] != "/bundle" {
+	if len(states) != 2 || states[0]["created"] != created || states[0]["bundle"] != "/bundle" {
 		t.Fatalf("missing creation time or lost OCI fields: %s", output)
 	}
 	if states[1]["created"] != nil {
 		t.Fatalf("invented a creation time for a concurrently deleted container: %s", output)
+	}
+}
+
+func TestListJSONKeepsOmittedContainersUnknown(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf '%s\\n' \"$RUNSC_TEST_LIST\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(binary, dir)
+	const omitted = "worker_1+2.3-4"
+	path := filepath.Join(dir, omitted+"_sandbox:parent.state")
+	for _, name := range []string{path, path + ".tmp", path + ".lock", filepath.Join(dir, "unrelated.state")} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(output string) []map[string]any {
+		t.Helper()
+		t.Setenv("RUNSC_TEST_LIST", output)
+		buf, err := client.ListJSON(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []map[string]any
+		if err := json.Unmarshal(buf, &rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	checkUnknown := func(row map[string]any) {
+		t.Helper()
+		if row["id"] != omitted || row["status"] != "unknown" || row["pid"] != float64(-1) || row["created"] != nil {
+			t.Fatalf("unexpected omitted container state: %v", row)
+		}
+	}
+	rows := read(`[{"id":"healthy","status":"running","pid":42,"bundle":"/bundle"}]`)
+	if len(rows) != 2 || rows[0]["pid"] != float64(42) || rows[0]["bundle"] != "/bundle" {
+		t.Fatalf("incomplete mixed inventory: %v", rows)
+	}
+	checkUnknown(rows[1])
+	rows = read("null") // runsc emits null when it cannot load any record.
+	if len(rows) != 1 {
+		t.Fatalf("missing native record in empty JSON inventory: %v", rows)
+	}
+	checkUnknown(rows[0])
+	rows = read(`[{"id":"` + omitted + `","status":"running","pid":43}]`)
+	if len(rows) != 1 || rows[0]["status"] != "running" || rows[0]["pid"] != float64(43) {
+		t.Fatalf("lost recovered runtime state: %v", rows)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if rows = read("null"); len(rows) != 0 {
+		t.Fatalf("removed container reported by stale temporary files: %v", rows)
+	}
+}
+
+func TestListJSONRequiresReadableStateDirectory(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\necho null\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewClient(binary, binary).ListJSON(t.Context())
+	if !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("expected state directory diagnostic, got %v", err)
+	}
+}
+
+func TestListJSONReportsBoundedBackendDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(binary, []byte(`#!/bin/sh
+printf '%05000d\nowner inventory offline\n' 0 >&2
+exit 75
+`), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewClient(binary, dir).ListJSON(t.Context())
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 75 || !strings.HasSuffix(err.Error(), "owner inventory offline") || len(err.Error()) > 4200 {
+		t.Fatalf("unexpected inventory diagnostic: %v", err)
 	}
 }
 

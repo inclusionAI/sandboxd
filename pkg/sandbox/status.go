@@ -57,6 +57,8 @@ import (
 // statusVersion is current version of sandbox status.
 const statusVersion = "v1"
 
+const exitFromInventory svc.ExitSource = "inventory"
+
 // versionedStatus is the internal used versioned sandbox status.
 type versionedStatus struct {
 	// Version indicates the version of the versioned sandbox status.
@@ -74,13 +76,17 @@ type Status struct {
 	FinishedAt string
 	// ExitCode is the sandbox exit code.
 	ExitCode int32
-	// OOMKilled indicates the sandbox's init process was killed by the
-	// kernel OOM killer (detected via the memory cgroup oom_control eventfd).
-	// Defaults to false, including for status files written by older versions.
+	// OOMKilled records a host cgroup OOM for this lease, including when the
+	// kernel selected a worker while sandbox init was still alive.
 	OOMKilled bool `json:"oom_killed,omitempty"`
+	// ExitSource distinguishes a monitor result from a stopped inventory entry
+	// without an exit code. Legacy checkpoints have no source.
+	ExitSource svc.ExitSource `json:"exit_source,omitempty"`
 	// Unknown indicates that the sandbox status is not fully loaded.
 	// This field doesn't need to be checkpointed.
 	Unknown bool `json:"-"`
+	// legacyWaitErr is set on read while an old exit 128 needs verification or repair.
+	legacyWaitErr error
 	// Resources has sandbox runtime resource constraints
 	Resources *runtime.LinuxSandboxResources
 }
@@ -89,7 +95,7 @@ type Status struct {
 func (s Status) Equal(other Status) bool {
 	if s.Pid != other.Pid || s.StartedAt != other.StartedAt ||
 		s.FinishedAt != other.FinishedAt || s.ExitCode != other.ExitCode ||
-		s.OOMKilled != other.OOMKilled ||
+		s.OOMKilled != other.OOMKilled || s.ExitSource != other.ExitSource ||
 		s.Unknown != other.Unknown {
 		return false
 	}
@@ -107,6 +113,31 @@ func (s Status) Equal(other Status) bool {
 		s.Resources.MemoryLimitInBytes == other.Resources.MemoryLimitInBytes &&
 		s.Resources.MemorySwapLimitInBytes == other.Resources.MemorySwapLimitInBytes &&
 		s.Resources.OomScoreAdj == other.Resources.OomScoreAdj
+}
+
+// Historical terminal records remain readable. Inventory alone cannot resolve Wait.
+func (s Status) hasExitResult() bool {
+	return s.FinishedAt != "" && s.ExitSource != exitFromInventory &&
+		(s.OOMKilled || s.ExitSource != "" || s.ExitCode >= 0)
+}
+
+func (s Status) ambiguousLegacyExit() bool {
+	return s.FinishedAt != "" && s.ExitSource == "" && !s.OOMKilled && s.ExitCode == 128
+}
+
+func (s Status) ExitReason() runtime.SandboxExitReason {
+	if s.hasExitResult() {
+		if s.OOMKilled {
+			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED
+		}
+		switch s.ExitSource {
+		case svc.ExitFromProcess:
+			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED
+		case svc.ExitFromRuntimeStop:
+			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED
+		}
+	}
+	return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_UNSPECIFIED
 }
 
 // State returns current state of the sandbox based on the sandbox status.
@@ -189,10 +220,11 @@ func LoadStatus(sandboxRoot string) (StatusStorage, error) {
 	if err := status.decode(data); err != nil {
 		return nil, fmt.Errorf("failed to decode status %q: %w", data, err)
 	}
-	return &statusStorage{
-		path:   path,
-		status: status,
-	}, nil
+	store := &statusStorage{path: path, status: status}
+	if status.ambiguousLegacyExit() {
+		return &legacyExitStatus{statusStorage: store, pending: errLegacyInventoryPending}, nil
+	}
+	return store, nil
 }
 
 func GenerateStatusFromState(state *svc.State, path string) StatusStorage {
@@ -208,15 +240,23 @@ func GenerateStatusFromState(state *svc.State, path string) StatusStorage {
 		path: path,
 	}
 
-	// means sandboxd didn't catch the exit event
-	if state.Status != svc.SandboxStatusRunning {
-		s.status.FinishedAt = time.Now().String()
+	switch state.Status {
+	case svc.SandboxStatusExited:
+		s.status = UpdateStatusByState(state, s.status)
+	case svc.SandboxStatusRunning:
+	default:
+		s.status.Unknown = true
 	}
 	return s
 }
 
 func UpdateStatusByState(state *svc.State, status Status) Status {
 	if state == nil {
+		return status
+	}
+	// Older managers persisted 128 with no source when runtime Wait failed.
+	// Only a running inventory entry for this attempt contradicts that record.
+	if status.hasExitResult() && !(status.ambiguousLegacyExit() && state.Status == svc.SandboxStatusRunning) {
 		return status
 	}
 	switch state.Status {
@@ -226,6 +266,7 @@ func UpdateStatusByState(state *svc.State, status Status) Status {
 			status.StartedAt = state.Created
 		}
 		status.FinishedAt = ""
+		status.ExitSource = ""
 		status.ExitCode = -1
 		status.Unknown = false
 	case svc.SandboxStatusExited:
@@ -235,7 +276,9 @@ func UpdateStatusByState(state *svc.State, status Status) Status {
 			status.StartedAt = state.Created
 		}
 		if status.FinishedAt == "" {
-			status.FinishedAt = time.Now().String()
+			status.FinishedAt = time.Now().Format(time.RFC3339Nano)
+			status.ExitCode = -1
+			status.ExitSource = exitFromInventory
 		}
 	}
 	return status
@@ -300,8 +343,13 @@ func (s *statusStorage) UpdateSync(u UpdateFunc) error {
 		return err
 	}
 
-	// Don't do update if the new status equal with the old status
-	if s.status.Equal(newStatus) {
+	return s.checkpoint(newStatus, false)
+}
+
+// checkpoint runs under the storage lock. force also writes an unchanged
+// in-memory observation when the previous write of that observation failed.
+func (s *statusStorage) checkpoint(newStatus Status, force bool) error {
+	if !force && s.status.Equal(newStatus) {
 		return nil
 	}
 

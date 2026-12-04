@@ -29,6 +29,9 @@ import (
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type checkpointDirectory struct {
@@ -139,7 +142,7 @@ func (h *sandboxService) Checkpoint(
 		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare managed runtime checkpoint: %w", err), cleanupErr))
 	}
 	captureStarted := time.Now()
-	err = h.withTransientFirecrackerCheckpointMemory(
+	captureErr := h.withTransientFirecrackerCheckpointMemory(
 		checkpointCtx,
 		sandbox.Metadata.RuntimeHandler,
 		request.ID,
@@ -158,14 +161,15 @@ func (h *sandboxService) Checkpoint(
 			})
 		},
 	)
-	if err != nil {
+	stopPending := errors.Is(captureErr, svc.ErrCheckpointSourceStopPending)
+	if captureErr != nil && !stopPending {
 		if checkpointCtx.Err() != nil {
-			err = checkpointCtx.Err()
+			captureErr = checkpointCtx.Err()
 		}
 		operationErr := fmt.Errorf(
 			"checkpoint sandbox %s failed; source sandbox state is not guaranteed: %w",
 			request.ID,
-			err,
+			captureErr,
 		)
 		if cleanupErr := directory.cleanup(); cleanupErr != nil {
 			operationErr = errors.Join(operationErr, fmt.Errorf(
@@ -178,8 +182,13 @@ func (h *sandboxService) Checkpoint(
 	}
 	captureDuration := time.Since(captureStarted)
 	syncStarted := time.Now()
+	syncState := "disabled"
 	if h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput {
 		if err := syncCheckpointOutput(checkpointCtx, directory.path); err != nil {
+			if stopPending {
+				captureErr = errors.Join(captureErr, fmt.Errorf("output synchronization incomplete: %w", err))
+				return nil, retainedCheckpointError(checkpointCtx, directory.path, request.ID, "incomplete", captureErr)
+			}
 			operationErr := fmt.Errorf(
 				"checkpoint sandbox %s output persistence barrier failed; source sandbox state is not guaranteed: %w",
 				request.ID, err,
@@ -192,6 +201,10 @@ func (h *sandboxService) Checkpoint(
 			}
 			return nil, errord.ToGRPCf(errord.ErrUnavailable, "%v", operationErr)
 		}
+		syncState = "complete"
+	}
+	if stopPending {
+		return nil, retainedCheckpointError(checkpointCtx, directory.path, request.ID, syncState, captureErr)
 	}
 	logrus.WithFields(logrus.Fields{
 		"sandbox_id":     request.ID,
@@ -201,6 +214,25 @@ func (h *sandboxService) Checkpoint(
 		"total_ms":       float64(time.Since(started).Microseconds()) / 1000,
 	}).Info("checkpoint stages completed")
 	return &runtime.CheckpointResponse{}, nil
+}
+
+// The runtime has already committed the artifact and its managed lease.
+// Retrying Delete can finish the source stop without recapturing the guest.
+func retainedCheckpointError(ctx context.Context, path, id, syncState string, cause error) error {
+	code := codes.Unavailable
+	if err := ctx.Err(); err != nil {
+		code = status.FromContextError(err).Code()
+	}
+	st := status.Newf(code, "sealed checkpoint retained at %s, retry Delete for source %s: %v", path, id, cause)
+	withInfo, err := st.WithDetails(&errdetails.ErrorInfo{
+		Reason:   "CHECKPOINT_SOURCE_STOP_UNCONFIRMED",
+		Domain:   runtime.SandboxService_ServiceDesc.ServiceName,
+		Metadata: map[string]string{"checkpoint_dir": path, "sandbox_id": id, "output_sync": syncState},
+	})
+	if err != nil {
+		return st.Err()
+	}
+	return withInfo.Err()
 }
 
 // syncCheckpointOutput applies the backing filesystem's synchronization

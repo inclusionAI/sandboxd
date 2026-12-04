@@ -34,6 +34,7 @@ import (
 	_ "github.com/inclusionAI/sandboxd/internal/metrics"
 	"github.com/inclusionAI/sandboxd/internal/server"
 	"github.com/inclusionAI/sandboxd/internal/trace"
+	"github.com/inclusionAI/sandboxd/pkg/runtime/runsc"
 	"github.com/inclusionAI/sandboxd/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sirupsen/logrus"
@@ -57,6 +58,13 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == runsc.RestoreObserverCommand {
+		if err := runsc.ObserveRestoreCreate(os.Args[2:], os.NewFile(3, "ready"), os.NewFile(4, "exit")); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	initFlag()
 	if versionFlag {
 		fmt.Printf("%s:\n", os.Args[0])

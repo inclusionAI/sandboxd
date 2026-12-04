@@ -33,11 +33,12 @@ const (
 
 // ExitRecord is the durable hand-off between runc-shim and sandboxd.
 type ExitRecord struct {
-	Version      int       `json:"version"`
-	Started      bool      `json:"started"`
-	ExitCode     int       `json:"exit_code"`
-	ExitedAt     time.Time `json:"exited_at"`
-	RuntimeError string    `json:"runtime_error,omitempty"`
+	Version        int       `json:"version"`
+	Started        bool      `json:"started"`
+	ExitCode       int       `json:"exit_code"`
+	ExitedAt       time.Time `json:"exited_at"`
+	RuntimeStopped bool      `json:"runtime_stopped,omitempty"`
+	RuntimeError   string    `json:"runtime_error,omitempty"`
 }
 
 func ReadExit(path string) (ExitRecord, error) {
@@ -46,12 +47,21 @@ func ReadExit(path string) (ExitRecord, error) {
 	if err != nil {
 		return record, err
 	}
-	if err := json.Unmarshal(data, &record); err != nil {
+	var wire struct {
+		*ExitRecord
+		Code *int `json:"exit_code"`
+	}
+	wire.ExitRecord = &record
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return record, err
 	}
 	if record.Version != ExitVersion {
 		return record, fmt.Errorf("unsupported runc exit record version %d", record.Version)
 	}
+	if wire.Code == nil || record.ExitedAt.IsZero() {
+		return record, fmt.Errorf("runc exit record lacks an exit code or timestamp")
+	}
+	record.ExitCode = *wire.Code
 	return record, nil
 }
 

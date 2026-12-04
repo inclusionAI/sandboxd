@@ -201,4 +201,12 @@ RUN set -eux; \
       /usr/local/bin/checkpoint-restore \
       /usr/local/bin/sandboxd-e2e-run
 
+# The systrap job also runs a restart with systemd as PID 1 in its own
+# container. Keep this dependency out of the other runtime fixtures.
+ARG E2E_SYSTEMD_RESTORE=0
+RUN if [ "${E2E_SYSTEMD_RESTORE}" = 1 ]; then \
+        apt-get update && apt-get install -y --no-install-recommends systemd && \
+        rm -rf /var/lib/apt/lists/*; \
+    fi
+
 ENTRYPOINT ["/usr/local/bin/sandboxd-e2e-run"]

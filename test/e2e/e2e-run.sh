@@ -1286,9 +1286,124 @@ run_checkpoint_restore_check() {
             /var/lib/native-checkpoint/state)"
         assert_eq "${persisted}" "native-checkpoint-ok" \
             "${suffix} native mount independent of checkpoint directory"
+        if [ "${FIRECRACKER_VIRTIOFS}" = "1" ]; then
+            run_firecracker_stopped_checkpoint_check "${checkpoint_root}" "${request_file}"
+        fi
+    fi
+    if [ "${runtime}" = runsc ]; then
+        local sentry_pid native_state
+        native_state="${SANDBOXD_ROOT}/runsc/${SANDBOX_ID}_sandbox:${SANDBOX_ID}.state"
+        sentry_pid="$(jq -er --arg id "${SANDBOX_ID}" 'select(.id == $id) | .sandbox.pid | select(. > 1)' "${native_state}")"
+        tr '\0' '\n' <"/proc/${sentry_pid}/cmdline" | grep -Fx -- "${SANDBOX_ID}" >/dev/null || \
+            fail "sentry PID ${sentry_pid} does not belong to ${SANDBOX_ID}"
+        crash_sandboxd
+        kill -KILL "${sentry_pid}"
+        wait_for_process_exit "${sentry_pid}" "offline restored runsc sentry"
+        start_sandboxd
+        assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 137
+    fi
+    if [[ "$runtime" == firecracker && "$FIRECRACKER_CHECKPOINT_MODE" == incremental ]]; then
+        run_firecracker_unconfirmed_stop_check "$checkpoint_root" "$request_file"
     fi
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
+}
+
+# The incremental writer creates its memory file before pausing the guest.
+# Hold this VMM across that boundary so only the post-capture stop loses
+# identity, irrespective of scheduling or snapshot speed.
+run_firecracker_unconfirmed_stop_check() {
+    local root="$1" request="$2" source="$SANDBOX_ID" target=sbox-e2e-fc-unconfirmed-restore
+    local state="$SANDBOXD_ROOT/containers/$source/firecracker/state.json"
+    local pid identity output
+    pid="$(jq -er '.pid | select(. > 1)' "$state")"
+    identity="/proc/$pid/cmdline"
+    tr '\0' '\n' < "$identity" | grep -Fx -- "$source" >/dev/null || fail "unexpected Firecracker PID $pid"
+    mkdir -p "$root"
+    output="$root/checkpoint.log"
+    sbox_cmd exec "$source" /bin/sh -c 'echo retained-after-stop >/tmp/stop-proof'
+    checkpoint-restore --action checkpoint --socket "$SOCKET" --sandbox-id "$source" \
+        --checkpoint-dir "$root/base" --snapshot-type Full --leave-running=true
+    (
+        kill -STOP "$pid"
+        trap 'kill -CONT "$pid" 2>/dev/null || true' EXIT
+        checkpoint-restore --action checkpoint --socket "$SOCKET" --sandbox-id "$source" \
+            --checkpoint-dir "$root/retained" --snapshot-type SoftDirty --leave-running=false >"$output" 2>&1 &
+        local rpc=$!
+        for ((i=0; i<500; i++)); do
+            [[ ! -e "$root/retained/memory" ]] || break
+            kill -0 "$rpc" 2>/dev/null || break
+            sleep 0.02
+        done
+        [[ -e "$root/retained/memory" ]] || fail "checkpoint did not reach memory layout"
+        mount --bind /dev/null "$identity"
+        trap 'umount "$identity"; kill -CONT "$pid" 2>/dev/null || true' EXIT
+        kill -CONT "$pid"
+        trap 'umount "$identity"' EXIT
+        if wait "$rpc"; then fail "checkpoint acknowledged an unconfirmed source stop"; fi
+        grep -F 'Unavailable' "$output" >/dev/null && grep -F "sealed checkpoint retained at $root/retained" "$output" >/dev/null ||
+            { cat "$output" >&2; fail "unexpected sealed checkpoint error"; }
+        kill -0 "$pid"
+        jq -e '.exited != true' "$state" >/dev/null
+        local restored
+        restored="$(checkpoint-restore --action restore --socket "$SOCKET" --request-file "$request" \
+            --target-id "$target" --checkpoint-dir "$root/retained")"
+        assert_eq "$restored" "$target" "retained Firecracker checkpoint target"
+        wait_for_exec_output "$target" retained-after-stop /bin/cat /tmp/stop-proof
+        sbox_cmd exec "$target" /bin/sh -c 'test ! -e /var/checkpoint-restarted'
+    )
+    sbox_cmd delete "$source"
+    wait_for_process_exit "$pid" "source after Delete retry"
+    SANDBOX_ID="$target"
+    rm -r -- "$root"
+    log "restored sealed Firecracker checkpoint while source identity was unreadable"
+}
+
+run_firecracker_stopped_checkpoint_check() {
+    local checkpoint="$1" request="$2" source="${SANDBOX_ID}"
+    local state="${SANDBOXD_ROOT}/containers/${source}/firecracker/state.json"
+    local socket socket_dir pid
+    socket="$(jq -er '.virtio_fs.socket_path' "${state}")"
+    socket_dir="$(dirname "${socket}")"
+    pid="$(jq -er '.pid' "${state}")"
+    [ -S "${socket}" ] || fail "source virtio-fs socket is missing"
+    # Keep the live process and its socket intact while its identity is unreadable.
+    (
+        local identity="/proc/${pid}/cmdline" delete_error
+        mount --bind /dev/null "${identity}"
+        trap 'umount "${identity}"' EXIT
+        if delete_error="$(sbox_cmd delete "${source}" 2>&1)"; then
+            fail "Delete succeeded with an unreadable source identity"
+        fi
+        [[ "${delete_error}" == *Unavailable* && "${delete_error}" == *"${identity}"* ]] ||
+            fail "unexpected source identity error: ${delete_error}"
+        kill -0 "${pid}"
+        jq -e '.exited != true' "${state}" >/dev/null
+    )
+    sbox_cmd exec "${source}" /bin/sh -c 'echo stopped-checkpoint >/tmp/checkpoint-marker'
+    (
+        mount --bind "${socket_dir}" "${socket_dir}"
+        trap 'umount "${socket_dir}"' EXIT
+        mount -o remount,bind,ro "${socket_dir}"
+        checkpoint-restore --action checkpoint --socket "${SOCKET}" --sandbox-id "${source}" \
+            --checkpoint-dir "${checkpoint}" --checkpoint-timeout-seconds 180 --leave-running=false
+        wait_for_process_exit "${pid}" "non-live checkpoint source VMM"
+        wait_for_state "${source}" SANDBOX_STATE_EXITED
+        local delete_error
+        if delete_error="$(sbox_cmd delete "${source}" 2>&1)"; then
+            fail "source Delete succeeded with read-only virtio-fs socket"
+        fi
+        [[ "${delete_error}" == *"FailedPrecondition"* && "${delete_error}" == *"${socket}"* ]] ||
+            fail "unexpected source cleanup error: ${delete_error}"
+    )
+    sbox_cmd delete "${source}"
+    [ ! -e "${socket_dir}" ] || fail "source socket directory survived Delete retry"
+    SANDBOX_ID="$(checkpoint-restore --action restore --socket "${SOCKET}" --request-file "${request}" \
+        --target-id sbox-e2e-fc-stopped-restore --checkpoint-dir "${checkpoint}")"
+    wait_for_exec_output "${SANDBOX_ID}" stopped-checkpoint /bin/cat /tmp/checkpoint-marker
+    sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c 'test ! -e /var/checkpoint-restarted'
+    rm -r -- "${checkpoint}"
+    log "restored non-live Firecracker checkpoint after source virtio-fs cleanup failed"
 }
 
 # Verify immutable reusable artifacts, independent writable clones, and another
@@ -1705,12 +1820,12 @@ wait_for_process_exit() {
     local remaining=100
     local state=""
     while [ "${remaining}" -gt 0 ]; do
-        if [ ! -r "/proc/${pid}/stat" ]; then
+        if state="$(sed -n 's/^.*) \([^ ]\).*/\1/p' "/proc/${pid}/stat" 2>/dev/null)"; then
+            [ "${state}" = Z ] && return 0
+        elif [ ! -e "/proc/${pid}" ]; then
             return 0
-        fi
-        state="$(sed -n 's/^.*) \([^ ]\).*/\1/p' "/proc/${pid}/stat")"
-        if [ -z "${state}" ] || [ "${state}" = "Z" ]; then
-            return 0
+        else
+            fail "could not read process state for ${description} pid ${pid}"
         fi
         remaining=$((remaining - 1))
         sleep 0.1
@@ -1780,11 +1895,26 @@ wait_for_exit_code_log() {
     fail "sandbox ${sandbox_id} did not record exit code ${exit_code}"
 }
 
+assert_inspected_exit() {
+    local sandbox_id="$1" reason="$2" code="$3" alternate="${4:-$2}" observed i
+    for i in $(seq 1 100); do
+        if observed="$(sbox_cmd inspect "${sandbox_id}" | jq -er --arg reason "${reason}" \
+            --arg alternate "${alternate}" --argjson code "${code}" \
+            'select(.exit_code == $code and .finished_at > 0) | .exit_reason | select(. == $reason or . == $alternate)')"; then
+            log "inspect ${sandbox_id} reported ${observed} with exit code ${code}"
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "inspect ${sandbox_id} did not report expected exit code ${code} and reason ${reason} or ${alternate}"
+}
+
 assert_wait_log() {
     local sandbox_id="$1"
     local oom="$2"
+    local attempts="${3:-100}"
     local i
-    for i in $(seq 1 100); do
+    for i in $(seq 1 "${attempts}"); do
         if grep -q "wait sandbox ${sandbox_id} finished.*oom: ${oom}" "${LOG_FILE}"; then
             return 0
         fi
@@ -1994,6 +2124,32 @@ run_storage_quota_check() {
     SANDBOX_ID=""
 }
 
+# Restart over a legacy status while one runtime record cannot be decoded.
+# The guest gates its own exit so recovery must find this same attempt.
+run_legacy_inventory_recovery() {
+    local runtime="$1" rootfs="$2" native_file="$3" bundle
+    log "testing ${runtime} recovery with incomplete ${native_file}"
+    SANDBOX_ID="$(sbox_cmd start --quiet --runtime "${runtime}" --sandbox-id sbox-e2e-incomplete \
+        --rootfs "${rootfs}" --cpu-millicores 500 --memory-mb 256 \
+        /bin/sh -c 'echo ready >/tmp/ready; while [ ! -e /tmp/release ]; do sleep .2; done; exit 41')"
+    wait_for_exec_output "${SANDBOX_ID}" ready /bin/cat /tmp/ready
+    bundle="${SANDBOXD_ROOT}/containers/${SANDBOX_ID}"
+    crash_sandboxd
+    echo '{"Version":"v1","Pid":-1,"StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:01:00Z","ExitCode":128}' >"${bundle}/status"
+    mount --bind /dev/null "${bundle}/${native_file}"
+    start_sandboxd
+    wait_for_state "${SANDBOX_ID}" SANDBOX_STATE_UNKNOWN
+    sbox_cmd inspect "${SANDBOX_ID}" | jq -e '.exit_code == -1 and (.finished_at // 0) == 0' >/dev/null
+    umount "${bundle}/${native_file}"
+    wait_for_state "${SANDBOX_ID}" SANDBOX_STATE_RUNNING 600
+    wait_for_exec_output "${SANDBOX_ID}" ready /bin/cat /tmp/ready
+    # The guest can exit before exec returns from touching its release file.
+    sbox_cmd exec "${SANDBOX_ID}" /bin/touch /tmp/release || true
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 41
+    sbox_cmd delete "${SANDBOX_ID}"
+    SANDBOX_ID=""
+}
+
 run_runc_checks() {
     log "testing runc directory rootfs, KVM injection, and recovery"
     SANDBOX_ID="$(sbox_cmd start \
@@ -2072,6 +2228,8 @@ run_runc_checks() {
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 
+    run_legacy_inventory_recovery runc "${ROOTFS}" runtime.json
+
     log "testing runc natural exit"
     SANDBOX_ID="$(sbox_cmd start \
         --quiet \
@@ -2082,7 +2240,7 @@ run_runc_checks() {
         --memory-mb 128 \
         /bin/sh -c 'exit 23')"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED"
-    wait_for_exit_code_log "${SANDBOX_ID}" 23
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 23
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 }
@@ -2163,6 +2321,8 @@ run_kata_checks() {
 
     run_dnat_check kata "Kata" "${ROOTFS}" 256
 
+    run_legacy_inventory_recovery kata "${ROOTFS}" address
+
     log "testing Kata natural exit"
     SANDBOX_ID="$(sbox_cmd start \
         --quiet \
@@ -2173,7 +2333,24 @@ run_kata_checks() {
         --memory-mb 256 \
         /bin/sh -c 'exit 23')"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 300
-    wait_for_exit_code_log "${SANDBOX_ID}" 23
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 23
+    sbox_cmd delete "${SANDBOX_ID}"
+    SANDBOX_ID=""
+
+    log "testing a Kata shim that exits while sandboxd is down"
+    SANDBOX_ID="$(sbox_cmd start --quiet --runtime kata --sandbox-id sbox-e2e-kata-offline \
+        --rootfs "${ROOTFS}" --cpu-millicores 100 --memory-mb 256 /bin/sleep 300)"
+    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING" 300
+    local shim_pid
+    shim_pid="$(cat "${SANDBOXD_ROOT}/containers/${SANDBOX_ID}/shim.pid")"
+    [[ "${shim_pid}" =~ ^[0-9]+$ ]] && [ "${shim_pid}" -gt 1 ] || fail "invalid Kata shim PID"
+    tr '\0' '\n' <"/proc/${shim_pid}/cmdline" | grep -Fx -- "${SANDBOX_ID}" >/dev/null || \
+        fail "shim PID ${shim_pid} does not belong to ${SANDBOX_ID}"
+    crash_sandboxd
+    kill -KILL "${shim_pid}"
+    wait_for_process_exit "${shim_pid}" "offline Kata shim"
+    start_sandboxd
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 255
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 }
@@ -2420,7 +2597,37 @@ run_firecracker_checks() {
     assert_eq "${got}" "sandboxd-network-ok" \
         "Firecracker recycled TAP has no stale ACL"
     local readonly_root_id="${SANDBOX_ID}"
+    local vmm_pid
+    vmm_pid="$(jq -er --arg id "${SANDBOX_ID}" 'select(.id == $id) | .pid | select(. > 1)' \
+        "${SANDBOXD_ROOT}/containers/${SANDBOX_ID}/firecracker/state.json")"
+    tr '\0' '\n' <"/proc/${vmm_pid}/cmdline" | grep -Fx -- "${SANDBOX_ID}" >/dev/null || \
+        fail "VMM PID ${vmm_pid} does not belong to ${SANDBOX_ID}"
+    kill -KILL "${vmm_pid}"
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 137
+    # A killed VMM leaves its API socket behind. Keep the read-only mount
+    # across a daemon restart so only the durable record can drive the retry.
+    local bundle="${SANDBOXD_ROOT}/containers/${SANDBOX_ID}"
+    local state="${bundle}/firecracker/state.json"
+    local socket_path socket_dir delete_error
+    socket_path="$(jq -er .api_path "${state}")"
+    socket_dir="$(dirname "${socket_path}")"
+    [ -S "${socket_path}" ] || fail "stopped Firecracker API socket is missing"
+    mount --bind "${socket_dir}" "${socket_dir}"
+    mount -o remount,bind,ro "${socket_dir}"
+    if delete_error="$(sbox_cmd delete "${SANDBOX_ID}" 2>&1)"; then
+        fail "sbox delete reported success with a read-only Firecracker socket directory"
+    fi
+    [[ "${delete_error}" == *"code = FailedPrecondition"* && "${delete_error}" == *"${socket_dir}"* && "${delete_error}" == *"read-only file system"* ]] ||
+        fail "unexpected Firecracker delete error: ${delete_error}"
+    [ -s "${state}" ] || fail "failed Firecracker delete lost its state"
+    crash_sandboxd
+    start_sandboxd
+    umount "${socket_dir}"
+    touch "${socket_dir}/write-probe"
+    rm "${socket_dir}/write-probe"
     sbox_cmd delete "${SANDBOX_ID}"
+    [ ! -e "${socket_dir}" ] && [ ! -e "${bundle}" ] || fail "Firecracker delete retry left runtime files"
+    log "Firecracker delete retry after restoring write access and restarting sandboxd succeeded"
     SANDBOX_ID=""
     [ ! -e "${FILESTORE}/.firecracker/${readonly_root_id}" ] || \
         fail "Firecracker read-only writable layer leaked after delete"
@@ -2444,7 +2651,7 @@ run_firecracker_checks() {
     sleep 3
     start_sandboxd
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 300
-    wait_for_exit_code_log "${SANDBOX_ID}" 23
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 23
     wait_for_process_exit "${exit_vmm_pid}" "exited Firecracker VMM"
     if sbox_cmd exec "${SANDBOX_ID}" /bin/true >/tmp/firecracker-exited-exec.log 2>&1; then
         cat /tmp/firecracker-exited-exec.log >&2
@@ -2453,6 +2660,9 @@ run_firecracker_checks() {
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 
+    if [ "${fc_runtime}" = firecracker ] && [ "${FIRECRACKER_CHECKPOINT_MODE:-full}" = full ] && [ "${FIRECRACKER_VIRTIOFS}" = 0 ]; then
+        run_legacy_inventory_recovery "${fc_runtime}" "${rootfs}" firecracker/state.json
+    fi
     run_dnat_check "${fc_runtime}" "Firecracker" "${rootfs}" 256
 
     run_checkpoint_restore_check "${fc_runtime}" "${rootfs}"
@@ -2591,6 +2801,7 @@ run_partial_oom_check() {
     wait "${hog_pid}" || true
     assert_wait_log "${SANDBOX_ID}" true
     wait_for_exit_code_log "${SANDBOX_ID}" 137
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_OOM_KILLED 137
     if [ "${CGROUP_MODE}" = v2 ]; then
         local oom_after
         oom_after="$(awk '$1 == "oom_kill" { print $2 }' "${child}/memory.events")"
@@ -2610,6 +2821,97 @@ run_partial_oom_check() {
         fail "partial OOM sandbox still inspectable after delete"
     fi
     SANDBOX_ID=""
+}
+
+# The saved init waits in the gVisor checkpoint FD and exits straight from
+# the shell builtin on restore, without an exec or a post-restore RPC.
+run_runsc_fast_restore_exit() {
+    local root="${SANDBOXD_HOME}/e2e-checkpoints/fast-restore"
+    local request="/tmp/runsc-fast-restore-request.json"
+    local source="sbox-e2e-fast-restore-src"
+    local target="sbox-e2e-fast-restore-dst"
+    mkdir -p "${root}"
+    SANDBOX_ID="$(checkpoint-restore --action start --socket "${SOCKET}" \
+        --runtime runsc --rootfs "${ROOTFS}" --sandbox-id "${source}" \
+        --request-file "${request}" --workload-cmd \
+        'exec 3</proc/gvisor/checkpoint; echo ready > /tmp/wait-armed; IFS= read -r event <&3; if [ "$event" = restore ]; then exit 73; fi; exec /bin/sleep 300')"
+    local attempt
+    for attempt in $(seq 1 100); do
+        if sbox_cmd exec "${source}" /bin/test -f /tmp/wait-armed >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    sbox_cmd exec "${source}" /bin/test -f /tmp/wait-armed
+    checkpoint-restore --action checkpoint --socket "${SOCKET}" --sandbox-id "${source}" \
+        --checkpoint-dir "${root}/image" --leave-running=true
+    sbox_cmd delete "${source}"
+    SANDBOX_ID=""
+    SANDBOX_ID="$(checkpoint-restore --action restore --socket "${SOCKET}" \
+        --request-file "${request}" --checkpoint-dir "${root}/image" --target-id "${target}")"
+    # A native guest reply and a closed listener with only the root sentry
+    # record have distinct reasons. Both must preserve the recognizable code.
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 73 SANDBOX_EXIT_REASON_RUNTIME_STOPPED
+    sbox_cmd delete "${SANDBOX_ID}"
+    SANDBOX_ID=""
+}
+
+# Run inside a dedicated PID-1 systemd fixture with a private cgroup namespace.
+run_systemd_restore_check() {
+    [ "$(cat /proc/1/comm)" = systemd ] || fail "systemd must be PID 1"
+    preflight systemd-restore
+    write_config
+    prepare_rootfs
+    local unit="sandboxd-restore-e2e.service" work="${SANDBOXD_HOME}/observer-test"
+    local hold="${work}/hold-restart" source="sbox-systemd-source" target="sbox-systemd-target"
+    mkdir -p "${work}"
+    systemd-run --quiet --unit="${unit}" --service-type=exec \
+        -p KillMode=control-group -p Restart=on-failure -p RestartSec=100ms -p UnsetEnvironment=INVOCATION_ID \
+        /bin/sh -ec 'while [ -f "$1" ]; do sleep .05; done; shift; exec "$@"' sh "${hold}" \
+        /usr/local/bin/sandboxd --root "${SANDBOXD_HOME}" --config "${CONFIG_FILE}" \
+        --socket "${SOCKET}" --log-level debug --log-file "${LOG_FILE}" --http-address 127.0.0.1:23001
+    local attempt
+    for attempt in $(seq 1 100); do
+        if [ -S "${SOCKET}" ] && sbox_cmd list >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+    sbox_cmd list >/dev/null
+    SANDBOX_ID="$(checkpoint-restore --action start --socket "${SOCKET}" --runtime runsc \
+        --rootfs "${ROOTFS}" --sandbox-id "${source}" --request-file "${work}/request" \
+        --mount "${HOST_MOUNT}:/mnt/host:bind:ro" --workload-cmd \
+        'while [ ! -f /mnt/host/release ]; do sleep .1; done; exit 73')"
+    wait_for_state "${source}" SANDBOX_STATE_RUNNING
+    checkpoint-restore --action checkpoint --socket "${SOCKET}" --sandbox-id "${source}" \
+        --checkpoint-dir "${work}/image" --leave-running=true
+    sbox_cmd delete "${source}"
+    SANDBOX_ID="$(checkpoint-restore --action restore --socket "${SOCKET}" --target-id "${target}" \
+        --request-file "${work}/request" --checkpoint-dir "${work}/image")"
+    wait_for_state "${target}" SANDBOX_STATE_RUNNING
+    sbox_cmd exec "${target}" /bin/true
+
+    # The replacement daemon cannot reattach until after the guest exits.
+    local pid state="${SANDBOXD_ROOT}/runsc/${target}_sandbox:${target}.state"
+    pid="$(jq -er --arg id "${target}" 'select(.id == $id) | .sandbox.pid | select(. > 1)' "${state}")"
+    touch "${hold}"
+    systemctl kill --kill-whom=main --signal=KILL "${unit}"
+    for attempt in $(seq 1 150); do
+        if [ "$(systemctl show -p NRestarts --value "${unit}")" -gt 0 ]; then break; fi
+        sleep .1
+    done
+    [ "$(systemctl show -p NRestarts --value "${unit}")" -gt 0 ] || fail "service did not restart"
+    kill -0 "${pid}" || fail "restored workload died during service cleanup"
+    touch "${HOST_MOUNT}/release"
+    wait_for_process_exit "${pid}" "restored workload"
+    rm -f "${hold}"
+    for attempt in $(seq 1 150); do
+        if [ -S "${SOCKET}" ] && sbox_cmd list >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+    assert_inspected_exit "${target}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 73
+    sbox_cmd delete "${target}"
+    SANDBOX_ID=""
+    systemctl stop "${unit}"
+    log "systemd service cleanup and offline runsc exit passed"
 }
 
 run_runsc_checks() {
@@ -2670,11 +2972,24 @@ run_runsc_checks() {
     fi
 
     run_dnat_check runsc "runsc" "${ROOTFS}" "${memory_mb}"
+    run_runsc_fast_restore_exit
     run_checkpoint_restore_check runsc "${ROOTFS}"
     run_host_mount_rw_check runsc "${ROOTFS}" "runsc-${RUNSC_PLATFORM}"
     run_storage_quota_check
 
     run_partial_oom_check
+
+    # The init can exit before Start has finished persisting the sandbox.
+    # Reuse the ID to catch stale results from earlier attempts as well.
+    local code
+    for code in 0 42 137; do
+        SANDBOX_ID="$(sbox_cmd start --quiet --runtime runsc \
+            --sandbox-id sbox-e2e-fast-exit --rootfs "${ROOTFS}" \
+            --cpu-millicores 1000 --memory-mb "${memory_mb}" /bin/sh -c "exit ${code}")"
+        assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED "${code}"
+        sbox_cmd delete "${SANDBOX_ID}"
+        SANDBOX_ID=""
+    done
 
     log "starting immediate OOM sandbox"
     local oom_memory_mb
@@ -2694,6 +3009,7 @@ run_runsc_checks() {
     cache_cgroup="$(wait_for_sandbox_cgroup "${SANDBOX_ID}")"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 600
     assert_wait_log "${SANDBOX_ID}" true
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_OOM_KILLED 137
     if [ "${CGROUP_MODE}" = "v2" ]; then
         local oom_kills
         oom_kills="$(awk '$1 == "oom_kill" { print $2 }' "${cache_cgroup}/memory.events")"
@@ -2738,7 +3054,7 @@ run_runsc_checks() {
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 
-    log "testing crash recovery and OOM watcher reattachment"
+    log "testing legacy exit 128, crash recovery and OOM watcher reattachment"
     rm -f "${HOST_MOUNT}/oom-trigger"
     SANDBOX_ID="$(sbox_cmd start \
         --quiet \
@@ -2750,13 +3066,42 @@ run_runsc_checks() {
         --memory-mb "${oom_memory_mb}" \
         /bin/oom-hog --wait-file /mnt/host/oom-trigger)"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
-    sleep 6
-    crash_and_restart_sandboxd
-    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
+    crash_sandboxd
+    # Older daemons wrote this record on a failed Wait for a live workload.
+    # Restart immediately, including before the periodic cgroup lease save.
+    local recovery_bundle="${SANDBOXD_ROOT}/containers/${SANDBOX_ID}"
+    cat > "${recovery_bundle}/status" <<'EOF'
+{"Version":"v1","Pid":-1,"StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:01:00Z","ExitCode":128}
+EOF
+    mount --bind "${recovery_bundle}" "${recovery_bundle}"
+    mount -o remount,bind,ro "${recovery_bundle}"
+    local native_root="${SANDBOXD_ROOT}/runsc" native_state="" sentry_pid
+    if [ "${RUNSC_PLATFORM}" = "systrap" ] && [ -z "${RUNSC_CHECKPOINT_MODE}" ]; then
+        native_state="${native_root}/${SANDBOX_ID}_sandbox:${SANDBOX_ID}.state"
+        sentry_pid="$(runsc --root "${native_root}" state "${SANDBOX_ID}" | jq -er 'select(.status == "running" and .pid > 0) | .pid')"
+        # Hide this record's contents while preserving its name and live sentry.
+        mount --bind /dev/null "${native_state}"
+        runsc --root "${native_root}" list --quiet | grep -Fx "${SANDBOX_ID}"
+        runsc --root "${native_root}" list --format json |
+            jq -e --arg id "${SANDBOX_ID}" 'all(.[]?; .id != $id)' >/dev/null
+    fi
+    start_sandboxd
+    if [ -n "${native_state}" ]; then
+        wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_UNKNOWN"
+        sbox_cmd inspect "${SANDBOX_ID}" |
+            jq -e '.exit_code == -1 and (.finished_at // 0) == 0' >/dev/null
+        umount "${native_state}"
+        assert_eq "$(runsc --root "${native_root}" state "${SANDBOX_ID}" | jq -er '.pid')" "${sentry_pid}" "surviving sentry PID"
+    fi
+    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING" 600
     assert_sandbox_stats_field "${SANDBOX_ID}" "Memory Limit"
     echo "trigger" > "${HOST_MOUNT}/oom-trigger"
-    wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_EXITED" 600
-    assert_wait_log "${SANDBOX_ID}" true
+    # Guest allocations can spend time in swap on CI. Use the same 60-second
+    # OOM window as the ordinary workload while the checkpoint stays read-only.
+    assert_wait_log "${SANDBOX_ID}" true 600
+    jq -e '.ExitCode == 128' "${recovery_bundle}/status" >/dev/null
+    umount "${recovery_bundle}"
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_OOM_KILLED 137
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 
@@ -2872,11 +3217,14 @@ case "${1:-e2e}" in
     serve)
         serve_sandboxd
         ;;
+    systemd-restore)
+        run_systemd_restore_check
+        ;;
     mount-contract)
         source /usr/local/libexec/sandboxd-mount-overrides.sh
         run_mount_contract_e2e
         ;;
     *)
-        fail "unknown mode $1; expected e2e, serve or mount-contract"
+        fail "unknown mode $1; expected e2e, serve, systemd-restore or mount-contract"
         ;;
 esac

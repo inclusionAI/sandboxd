@@ -80,6 +80,11 @@ func AtomicWriteFile(filename string, data []byte, perm os.FileMode) (retErr err
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if retErr != nil {
+			_ = os.Remove(f.Name())
+		}
+	}()
 	if err := os.Chmod(f.Name(), perm); err != nil {
 		f.Close()
 		return err

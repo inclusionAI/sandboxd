@@ -54,6 +54,8 @@ Both runsc platforms test `plugin.runtime.direct_resolv_conf_path` with network 
 
 The runsc and runc cases also launch a separate `mount-contract` phase with its own container, cgroup and disk fixture. A custom baseline binds a parent and read-only child; explicit `ro` and `rw` parent replacements must retain the child, preserve access modes and leave later baseline-only sandboxes unchanged. Runsc additionally checkpoints each mode, deletes the source, rejects an incompatible mode change, restores the original binding and verifies caller-owned data survives cleanup. Both systrap and KVM run this phase through the normal matrix entry points.
 
+The runsc systrap runtime case also boots systemd in a dedicated container with a private cgroup namespace. It restores a live workload, kills the sandboxd service’s main PID with `KillMode=control-group`, and holds the replacement daemon until the guest exits. The restarted daemon must report `RUNTIME_STOPPED` and the sentry’s exit code 73.
+
 ## Commands
 
 Run the default runsc and runc suite:

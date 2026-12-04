@@ -56,20 +56,29 @@ func (handler *Handler) Checkpoint(
 ) (retErr error) {
 	sandboxID := config.ID
 	tStarted := time.Now()
-	instance, err := handler.lookupInstance(sandboxID)
+	instance, err := handler.lookupInstance(ctx, sandboxID)
 	if err != nil {
 		return err
 	}
 	instance.operationMu.Lock()
 	defer instance.operationMu.Unlock()
 	state := instance.snapshot()
-	if state.Exited || !state.Configured ||
-		!firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+	vmm := state.vmm(handler.binary)
+	running, err := vmm.running()
+	if err != nil {
+		return err
+	}
+	if state.Exited || !state.Configured || !running {
 		return fmt.Errorf("Firecracker sandbox %s is not running", sandboxID)
 	}
-	if state.VirtioFS != nil &&
-		!firecrackerVirtioFSProcessMatches(state.VirtioFS, handler.virtiofsdPath) {
-		return fmt.Errorf("Firecracker sandbox %s virtiofsd is not running", sandboxID)
+	if state.VirtioFS != nil {
+		alive, err := state.VirtioFS.process(handler.virtiofsdPath).running()
+		if err != nil {
+			return err
+		}
+		if !alive {
+			return fmt.Errorf("Firecracker sandbox %s virtiofsd is not running", sandboxID)
+		}
 	}
 	hasVirtioFS := state.VirtioFS != nil
 
@@ -191,8 +200,10 @@ func (handler *Handler) Checkpoint(
 	// next FIFO reader, so cleanup is only safe before that first attempt.
 	handoffReleaseAttempted := false
 	defer func() {
-		if retErr == nil || handoffReleaseAttempted ||
-			!firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+		if retErr == nil || handoffReleaseAttempted || errors.Is(retErr, runtimecore.ErrCheckpointSourceStopPending) {
+			return
+		}
+		if running, err := vmm.running(); err != nil || !running {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(
@@ -363,7 +374,7 @@ func (handler *Handler) Checkpoint(
 	)
 
 	if !config.LeaveRunning {
-		return handler.finishCheckpointedSandbox(instance, state, sandboxID)
+		return handler.finishCheckpointedSandbox(ctx, instance)
 	}
 	if resumeErr != nil {
 		// The artifact is sealed and the base adopted; only the guest is
@@ -377,19 +388,17 @@ func (handler *Handler) Checkpoint(
 	return nil
 }
 
-func (handler *Handler) finishCheckpointedSandbox(
-	instance *firecrackerInstance,
-	state firecrackerPersistedState,
-	sandboxID string,
-) error {
-	handler.stopInstance(instance, true)
-	if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
-		return fmt.Errorf("stop Firecracker sandbox %s after checkpoint", sandboxID)
+func (handler *Handler) finishCheckpointedSandbox(ctx context.Context, instance *firecrackerInstance) error {
+	state := instance.snapshot()
+	// The checkpoint is sealed. Confirm the VMM has stopped. Its exit
+	// observer and the source's Delete own virtio-fs teardown.
+	if err := state.vmm(handler.binary).stop(ctx, 0); err != nil {
+		return fmt.Errorf("%w: stop Firecracker sandbox %s: %w", runtimecore.ErrCheckpointSourceStopPending, state.ID, err)
 	}
-	if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0}) && instance.shouldPersist() {
-		if err := handler.persistInstance(instance); err != nil {
-			logrus.Warnf("firecracker: persist checkpoint exit state for %s: %v", sandboxID, err)
-		}
+	// If another observer saw the exit first, keep its result on disk too.
+	instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0, Source: runtimecore.ExitFromRuntimeStop})
+	if err := handler.persistInstance(instance); err != nil {
+		logrus.Warnf("firecracker: persist checkpoint exit state for %s: %v", state.ID, err)
 	}
 	return nil
 }
@@ -872,6 +881,11 @@ func (handler *Handler) Restore(
 	ctx context.Context,
 	startConfig runtimecore.StartConfig,
 ) (retErr error) {
+	unlock, err := handler.recovery.Acquire(ctx, startConfig.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	tStarted := time.Now()
 	artifact, err := openFirecrackerCheckpoint(startConfig.CheckpointDir)
 	if err != nil {
@@ -1113,7 +1127,7 @@ func (handler *Handler) Restore(
 			return
 		}
 		instance.markDeleting()
-		handler.stopInstance(instance, true)
+		retErr = errors.Join(retErr, handler.stopInstance(instance))
 		handler.mu.Lock()
 		delete(handler.instances, startConfig.ID)
 		handler.mu.Unlock()

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
@@ -54,7 +55,21 @@ var InspectCmd = cli.Command{
 
 		sb := resp.Sandboxes[0]
 
-		formattedData, err := json.MarshalIndent(sb, "", " ")
+		var reason string
+		var exitCode *int32
+		if sb.ExitReason != runtime.SandboxExitReason_SANDBOX_EXIT_REASON_UNSPECIFIED {
+			reason = sb.ExitReason.String()
+		}
+		// Protobuf's ordinary JSON struct tag omits zero, including a
+		// confirmed successful exit. Keep its numeric code visible to callers.
+		if reason != "" || sb.ExitCode != 0 {
+			exitCode = &sb.ExitCode
+		}
+		formattedData, err := json.MarshalIndent(struct {
+			*runtime.SandboxStatus
+			ExitReason string `json:"exit_reason,omitempty"`
+			ExitCode   *int32 `json:"exit_code,omitempty"`
+		}{sb, reason, exitCode}, "", " ")
 		if err != nil {
 			return fmt.Errorf("marshal sandbox info %+v failed: %v", sb, err)
 		}

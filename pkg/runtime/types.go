@@ -17,10 +17,16 @@ package runtime
 import "time"
 
 type State struct {
-	ID             string        `json:"id"`
-	InitProcessPid int           `json:"pid"`
-	Status         SandboxStatus `json:"status"`
-	Created        string        `json:"created"`
+	ID               string        `json:"id"`
+	InitProcessPid   int           `json:"pid"`
+	Status           SandboxStatus `json:"status"`
+	Created          string        `json:"created"`
+	ObservationError error         `json:"-"`
+}
+
+// UnknownState records a per-container inventory failure without closing the backend.
+func UnknownState(id string, cause error) *State {
+	return &State{ID: id, InitProcessPid: -1, Status: SandboxStatusUnknown, ObservationError: cause}
 }
 
 type SandboxStatus string
@@ -36,7 +42,19 @@ const (
 	SandboxStatusUnknown SandboxStatus = "unknown"
 )
 
+// ExitSource identifies what the runtime actually observed. An ordinary
+// successful Wait supplies the process status. Adapters reporting a different
+// source (or an old ambiguous record) must identify it explicitly.
+type ExitSource string
+
+const (
+	ExitFromProcess     ExitSource = "monitor"
+	ExitFromRuntimeStop ExitSource = "runtime_stopped"
+	ExitFromUnknown     ExitSource = "unknown"
+)
+
 type Exit struct {
+	Source   ExitSource
 	ExitedAt time.Time
 	ExitCode int
 }

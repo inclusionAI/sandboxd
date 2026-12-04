@@ -288,7 +288,7 @@ func TestDeleteKeepsIDReservedUntilCleanupFinishes(t *testing.T) {
 	m.Delete(id)
 	assert.True(t, cleaned)
 	assert.False(t, m.sandboxes.Has(id))
-	for name, done := range map[string]<-chan struct{}{"monitor": monitorStop, "exit waiter": notifier.done} {
+	for name, done := range map[string]<-chan struct{}{"monitor": monitorStop, "exit waiter": notifier.observation().done} {
 		select {
 		case <-done:
 		default:
@@ -519,7 +519,10 @@ func TestWaitForExit_NotFound(t *testing.T) {
 func TestReceiveCreatePublishesExitNotifierBeforeReturn(t *testing.T) {
 	const id = "sbox-create-wait"
 	handlers := cmap.New[svc.Handler]()
-	handlers.Set("runsc", svc.NewFakeRuntimeHandler())
+	handlers.Set("runsc", &diagnosticWaitHandler{wait: func(ctx context.Context) (svc.Exit, error) {
+		<-ctx.Done()
+		return svc.Exit{}, ctx.Err()
+	}})
 	m := &Manager{
 		sandboxes:       cmap.New[*Sandbox](),
 		serviceHandler:  handlers,
@@ -557,6 +560,7 @@ func TestReceiveCreateAfterStopDoesNotPublishMonitor(t *testing.T) {
 	}
 	metadata := &runtime.SandboxMetadata{ID: id, RuntimeHandler: "runsc"}
 
+	m.sandboxes.Set(id, &Sandbox{Metadata: metadata})
 	m.Stop()
 	m.ReceiveEvent(Event{Type: EventTypeCreate, MetaData: metadata, SandboxID: id})
 
@@ -579,6 +583,7 @@ func TestReceiveCreateAndStopAreLinearized(t *testing.T) {
 			stopChan:        make(chan struct{}),
 		}
 		metadata := &runtime.SandboxMetadata{ID: id, RuntimeHandler: "runsc"}
+		m.sandboxes.Set(id, &Sandbox{Metadata: metadata})
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -603,7 +608,7 @@ func TestReceiveCreateAndStopAreLinearized(t *testing.T) {
 		assert.False(t, m.monitorStopChan.Has(id))
 		if notifier, ok := m.exitNotifiers.Get(id); ok {
 			select {
-			case <-notifier.done:
+			case <-notifier.observation().done:
 			default:
 				t.Fatal("exit notifier remained open after Stop")
 			}
@@ -723,11 +728,7 @@ func TestWaitForExit_DeleteWakesWaitersThenNotFound(t *testing.T) {
 
 	select {
 	case err := <-done:
-		// Either the waiter sees the closed notifier and returns the
-		// (still-Running) status with no error, or the sandbox has
-		// already been removed and it sees ErrNotFound. Both are
-		// acceptable terminations; what matters is that it doesn't block.
-		_ = err
+		assert.ErrorIs(t, err, errord.ErrNotFound)
 	case <-time.After(2 * time.Second):
 		t.Fatal("waiter did not wake up after Delete")
 	}
@@ -757,11 +758,7 @@ func TestWaitForExit_StopWakesWaiters(t *testing.T) {
 
 	select {
 	case err := <-done:
-		// After Stop the waiter should observe the closed notifier and
-		// return the current (Running) status without error, or context
-		// cancellation if its ctx was canceled by some other mechanism.
-		// We only assert it does not block.
-		_ = err
+		assert.ErrorIs(t, err, errord.ErrUnavailable)
 	case <-time.After(2 * time.Second):
 		t.Fatal("waiter did not wake up after Stop")
 	}

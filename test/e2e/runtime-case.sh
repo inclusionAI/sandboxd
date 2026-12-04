@@ -56,8 +56,10 @@ for version_name in "${required_versions[@]}"; do
         fail "${version_name} is empty in ${VERSIONS_FILE}"
 done
 
+systemd_restore=0
 case "${E2E_CASE}" in
     runsc-systrap)
+        systemd_restore=1
         runtime=runsc
         platform=systrap
         needs_kvm=0
@@ -145,6 +147,7 @@ log "building targeted image ${image}"
 "${DOCKER}" build \
     --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
     --build-arg http_proxy --build-arg https_proxy --build-arg no_proxy \
+    --build-arg "E2E_SYSTEMD_RESTORE=${systemd_restore}" \
     --build-arg "E2E_RUNTIME=${runtime}" \
     --build-arg "E2E_VIRTIOFS=${fc_virtiofs:-0}" \
     --build-arg "VIRTIOFSD_REVISION=${VIRTIOFSD_REVISION}" \
@@ -178,3 +181,24 @@ SANDBOXD_E2E_IMAGE="${image}" \
     E2E_SKIP_BUILD=1 \
     RUN_UNIT_TESTS=0 \
     bash test/e2e/run.sh
+
+if [ "${systemd_restore}" = 1 ]; then
+    log "testing restored runsc exit across systemd service-cgroup cleanup"
+    # A private cgroup namespace and an anonymous disk-backed volume keep
+    # this PID-1 fixture's units and runtime state inside the container.
+    fixture="$("${DOCKER}" run --detach --rm --privileged --cgroupns=private \
+        --tmpfs /run --tmpfs /run/lock --tmpfs /e2e:rw,exec,size=512m \
+        --mount type=volume,dst=/home/akernel --env container=docker --env E2E_RUNTIME=runsc \
+        --entrypoint /lib/systemd/systemd "${image}" --unit=basic.target)"
+    trap '"${DOCKER}" rm -fv "${fixture}" >/dev/null 2>&1 || true' EXIT
+    "${DOCKER}" exec "${fixture}" bash -ec '
+        for attempt in {1..100}; do
+            if systemctl is-active --quiet basic.target 2>/dev/null; then break; fi
+            sleep .1
+        done
+        systemctl is-active --quiet basic.target
+        # Leave the delegated cgroup root empty so controllers can be enabled.
+        echo $$ > /sys/fs/cgroup/init.scope/cgroup.procs
+        exec /usr/local/bin/sandboxd-e2e-run systemd-restore
+    '
+fi

@@ -27,9 +27,17 @@ import (
 type Handler interface {
 	Start(context.Context, StartConfig) error
 	Delete(context.Context, string) error
+	// List returns the known attempts. Only confirmed absence may omit an ID.
+	// Return Unknown for an inconclusive record and an error if membership itself
+	// cannot be determined. Subsequent polls retry incomplete observations.
 	List(context.Context) ([]*State, error)
 	Wait(context.Context, string) (Exit, error)
 }
+
+// ErrCheckpointSourceStopPending means a complete checkpoint is already sealed,
+// but the runtime could not confirm termination of the non-live source. The
+// caller owns the checkpoint and may retry source termination through Delete.
+var ErrCheckpointSourceStopPending = errors.New("checkpoint sealed, source stop unconfirmed")
 
 // CheckpointHandler is an optional capability implemented by runtimes that
 // can save and restore caller-owned checkpoint artifacts.

@@ -336,6 +336,19 @@ message WaitRequest {
   string id = 1;
 }
 
+// SandboxExitReason describes the evidence recorded for one sandbox attempt.
+enum SandboxExitReason {
+  // No exit reason was recorded, including by older servers.
+  SANDBOX_EXIT_REASON_UNSPECIFIED = 0;
+  // The runtime reported an exit and sandboxd observed no host cgroup OOM.
+  SANDBOX_EXIT_REASON_EXITED = 1;
+  // Sandboxd observed a kernel OOM event in the sandbox's cgroup lease.
+  SANDBOX_EXIT_REASON_OOM_KILLED = 2;
+  // The backend stopped before it could report the workload process status.
+  // The numeric code is the runtime status or a backend fallback.
+  SANDBOX_EXIT_REASON_RUNTIME_STOPPED = 3;
+}
+
 // WaitResponse is returned after waiting for a sandbox.
 message WaitResponse {
   // Status is reserved and is 0 for a successful Wait response in v0.1.0.
@@ -344,6 +357,8 @@ message WaitResponse {
   int32 exit_code = 2;
   // Message contains details about the sandbox state.
   string message = 3;
+  // ExitReason is independent of the numeric exit code.
+  SandboxExitReason exit_reason = 4;
 }
 
 // ListSandboxesRequest describes a sandbox list request.
@@ -402,6 +417,8 @@ message SandboxStatus {
   // ProcessUser reports the user configured in the persisted OCI bundle.
   // It does not observe live or restored snapshot credentials.
   ProcessUser process_user = 16;
+  // ExitReason is unspecified until sandboxd has recorded exit evidence.
+  SandboxExitReason exit_reason = 17;
 }
 
 // KeyValue represents a string key-value pair.

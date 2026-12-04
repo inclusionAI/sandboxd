@@ -16,12 +16,13 @@ package kata
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"time"
 
 	tasktypes "github.com/containerd/containerd/api/types/task"
@@ -50,6 +51,10 @@ type Handler struct {
 	ociLoader    runtimecore.OciLoader
 	mountEROFS   runtimecommon.EROFSImageMounter
 	shims        cmap.ConcurrentMap[string, *kataShimInstance]
+	// Pending recovered stops retain their first observation time across
+	// storage failures. Serialize their retry with deletion and ID reuse.
+	pendingStops sync.Map // sandbox ID -> time.Time
+	recovery     runtimecommon.BundleRecovery
 }
 
 func NewHandler(cfg config.Config, binary string, loader runtimecore.OciLoader) (*Handler, error) {
@@ -88,7 +93,9 @@ func NewHandler(cfg config.Config, binary string, loader runtimecore.OciLoader) 
 		mountEROFS:   mountEROFS,
 		shims:        cmap.New[*kataShimInstance](),
 	}
-	handler.recoverShims()
+	if _, err := handler.recoverShims(context.Background()); err != nil {
+		logrus.WithError(err).Warn("kata: initial inventory unavailable")
+	}
 	return handler, nil
 }
 
@@ -132,6 +139,15 @@ func (k *Handler) Start(ctx context.Context, startConfig runtimecore.StartConfig
 	bundlePath, err := k.bundlePath(startConfig.ID)
 	if err != nil {
 		return err
+	}
+	unlock, err := k.recovery.Acquire(ctx, startConfig.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	err = k.clearStoppedShim(startConfig.ID, bundlePath)
+	if err != nil {
+		return fmt.Errorf("clear previous Kata shim exit: %w", err)
 	}
 	rootfsKind, err := classifyKataRootfs(startConfig.Rootfs)
 	if err != nil {
@@ -281,6 +297,17 @@ func (k *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := k.recovery.Acquire(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, pending := k.pendingStops.Load(sandboxID); pending {
+		// A now-recycled PID can never be a force-stop target.
+		if err := removeDeadShimPID(bundlePath); err != nil {
+			return err
+		}
+	}
 	var deleteErrors []error
 	stopErr := k.stopShim(ctx, sandboxID)
 	if stopErr != nil {
@@ -301,23 +328,38 @@ func (k *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if len(deleteErrors) > 0 {
 		return errors.Join(deleteErrors...)
 	}
+	if err := k.clearStoppedShim(sandboxID, bundlePath); err != nil {
+		return err
+	}
+	k.recovery.Forget(sandboxID)
 	return nil
 }
 
 func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit, error) {
 	instance, ok := k.shims.Get(sandboxID)
 	if !ok {
-		return runtimecore.Exit{}, fmt.Errorf("kata shim for %s is not available", sandboxID)
+		bundle, err := k.bundlePath(sandboxID)
+		if err != nil {
+			return runtimecore.Exit{}, err
+		}
+		observed, err := k.recoveredStop(ctx, sandboxID, bundle)
+		if err != nil {
+			return runtimecore.Exit{}, err
+		}
+		return stoppedShimExit(observed), nil
 	}
 	client, err := connectKataShim(instance.address)
-	if err != nil {
-		return runtimecore.Exit{}, err
+	var response *shimWaitResponse
+	if err == nil {
+		defer client.Close()
+		response, err = k.waitTask(ctx, client, sandboxID)
 	}
-	defer client.Close()
-	response, err := k.waitTask(ctx, client, sandboxID)
 	if err != nil {
-		if !kataProcessAlive(instance.pid) {
-			return runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255}, nil
+		if ctx.Err() != nil {
+			return runtimecore.Exit{}, ctx.Err()
+		}
+		if instance.pid > 0 && !kataProcessAlive(instance.pid) {
+			return stoppedShimExit(time.Now()), nil
 		}
 		return runtimecore.Exit{}, err
 	}
@@ -328,16 +370,27 @@ func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 	return runtimecore.Exit{ExitedAt: exitedAt, ExitCode: int(response.ExitStatus)}, nil
 }
 
+func stoppedShimExit(observed time.Time) runtimecore.Exit {
+	return runtimecore.Exit{ExitedAt: observed, ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}
+}
+
 func (k *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
-	result := make([]*runtimecore.State, 0, k.shims.Count())
-	for sandboxID, instance := range k.shims.Items() {
+	result, err := k.recoverShims(ctx)
+	if err != nil {
+		return nil, err
+	}
+	shims := k.shims.Items()
+	// A concurrent poll may already have recovered an inconclusive entry.
+	result = slices.DeleteFunc(result, func(state *runtimecore.State) bool { return shims[state.ID] != nil })
+	for sandboxID, instance := range shims {
 		status := runtimecore.SandboxStatusUnknown
 		pid := instance.pid
 		client, err := connectKataShim(instance.address)
 		if err == nil {
-			state, stateErr := k.stateTask(ctx, client, sandboxID)
+			var state *shimStateResponse
+			state, err = k.stateTask(ctx, client, sandboxID)
 			_ = client.Close()
-			if stateErr == nil {
+			if err == nil {
 				status = kataSandboxStatus(state.Status)
 				if state.Pid != 0 {
 					pid = int(state.Pid)
@@ -345,10 +398,11 @@ func (k *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
 			}
 		}
 		result = append(result, &runtimecore.State{
-			ID:             sandboxID,
-			InitProcessPid: pid,
-			Status:         status,
-			Created:        instance.createdAt.Format(time.RFC3339Nano),
+			ID:               sandboxID,
+			InitProcessPid:   pid,
+			Status:           status,
+			Created:          instance.createdAt.Format(time.RFC3339Nano),
+			ObservationError: err,
 		})
 	}
 	return result, nil
@@ -387,15 +441,4 @@ func kataSandboxStatus(status tasktypes.Status) runtimecore.SandboxStatus {
 	default:
 		return runtimecore.SandboxStatusUnknown
 	}
-}
-
-func isKataRuntimeBundle(bundlePath string) bool {
-	data, err := os.ReadFile(filepath.Join(bundlePath, "runtime.json"))
-	if err != nil {
-		return false
-	}
-	var marker struct {
-		Runtime string `json:"runtime"`
-	}
-	return json.Unmarshal(data, &marker) == nil && marker.Runtime == config.RuntimeNameKata
 }

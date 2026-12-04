@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // WriteSandboxRuntimeMarker records which adapter owns an OCI bundle.
@@ -43,7 +44,8 @@ func WriteSandboxRuntimeMarker(bundlePath, runtimeName string) error {
 // and skip rather than adopt when multiple runtime variants share the
 // same containers root.
 func ReadSandboxRuntimeMarker(bundlePath string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(bundlePath, "runtime.json"))
+	path := filepath.Join(bundlePath, "runtime.json")
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
@@ -54,7 +56,10 @@ func ReadSandboxRuntimeMarker(bundlePath string) (string, error) {
 		Runtime string `json:"runtime"`
 	}
 	if err := json.Unmarshal(data, &marker); err != nil {
-		return "", fmt.Errorf("decode runtime marker: %w", err)
+		return "", fmt.Errorf("decode runtime marker %s: %w", path, err)
+	}
+	if strings.TrimSpace(marker.Runtime) == "" {
+		return "", fmt.Errorf("runtime marker %s has no runtime name", path)
 	}
 	return marker.Runtime, nil
 }

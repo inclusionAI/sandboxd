@@ -56,16 +56,7 @@ func (handler *Handler) withCheckpointSnapshotMemoryCharge(
 		snapshot,
 		attachFirecrackerProcess,
 		func() error {
-			handler.stopInstance(instance, true)
-			if firecrackerProcessMatches(
-				state.PID,
-				handler.binary,
-				state.APIPath,
-				state.ID,
-			) {
-				return fmt.Errorf("Firecracker VMM pid %d is still running", state.PID)
-			}
-			return nil
+			return handler.stopInstance(instance)
 		},
 	)
 }

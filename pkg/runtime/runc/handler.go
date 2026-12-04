@@ -17,7 +17,6 @@ package runc
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -395,9 +394,33 @@ func (r *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
 	for _, state := range states {
 		bundlePath := state.Bundle
 		if bundlePath == "" {
-			bundlePath, _ = util.JoinWithinRoot(r.sandboxRoot, state.ID)
+			bundlePath, err = util.JoinWithinRoot(r.sandboxRoot, state.ID)
+			if err != nil {
+				return nil, err
+			}
 		}
-		if !isRuncRuntimeBundle(bundlePath) {
+		owner, markerErr := runtimecommon.ReadSandboxRuntimeMarker(bundlePath)
+		if markerErr != nil {
+			result = append(result, runtimecore.UnknownState(state.ID, fmt.Errorf("read runc runtime marker: %w", markerErr)))
+			continue
+		}
+		if owner == "" {
+			// A managed bundle can outlive its ownership marker.
+			_, err := os.Stat(filepath.Join(bundlePath, config.SandboxMetaFile))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err == nil {
+				err = errors.New("managed runc bundle has no runtime marker")
+			}
+			result = append(result, runtimecore.UnknownState(state.ID, err))
+			continue
+		}
+		if owner != config.RuntimeNameRunc {
+			continue
+		}
+		if state.Status == "unknown" {
+			result = append(result, runtimecore.UnknownState(state.ID, errors.New("runc native state exists but its status is unavailable")))
 			continue
 		}
 		result = append(result, &runtimecore.State{
@@ -436,10 +459,18 @@ func (r *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 	for {
 		record, err := runcshim.ReadExit(exitPath)
 		if err == nil {
-			if record.RuntimeError != "" && !record.Started {
-				return runtimecore.Exit{}, errors.New(record.RuntimeError)
+			if !record.Started {
+				if record.RuntimeError != "" {
+					return runtimecore.Exit{}, errors.New(record.RuntimeError)
+				}
+				return runtimecore.Exit{}, fmt.Errorf("runc stopped before recording a started task (exit code %d)", record.ExitCode)
 			}
-			return runtimecore.Exit{ExitedAt: record.ExitedAt, ExitCode: record.ExitCode}, nil
+			exit := runtimecore.Exit{ExitedAt: record.ExitedAt, ExitCode: record.ExitCode}
+			// Older shims recorded -1 when the host runc process was signaled.
+			if record.RuntimeStopped || record.ExitCode < 0 {
+				exit.Source = runtimecore.ExitFromRuntimeStop
+			}
+			return exit, nil
 		}
 		if !os.IsNotExist(err) {
 			return runtimecore.Exit{}, err
@@ -616,12 +647,6 @@ func (r *Handler) reconcileOrphans() error {
 }
 
 func isRuncRuntimeBundle(bundlePath string) bool {
-	data, err := os.ReadFile(filepath.Join(bundlePath, "runtime.json"))
-	if err != nil {
-		return false
-	}
-	var marker struct {
-		Runtime string `json:"runtime"`
-	}
-	return json.Unmarshal(data, &marker) == nil && marker.Runtime == config.RuntimeNameRunc
+	owner, err := runtimecommon.ReadSandboxRuntimeMarker(bundlePath)
+	return err == nil && owner == config.RuntimeNameRunc
 }

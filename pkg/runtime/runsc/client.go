@@ -24,7 +24,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -55,7 +58,8 @@ type Client struct {
 	RootDir string
 	Options Options
 
-	connectControl func(string) (controlRPC, error)
+	// Wait requests submitted during startup, before the monitor owns them.
+	startupWaits sync.Map // sandbox ID -> *rpcClient
 }
 
 type Options struct {
@@ -78,7 +82,8 @@ type StartArgs struct {
 	UserStderr  string
 	RootOverlay string
 	// SeededRootfs makes the bundle-relative managed seed annotation resolvable.
-	SeededRootfs bool
+	SeededRootfs       bool
+	ObserveRestoreExit bool
 	// FilestoreAdoptDir is per-restore state, never a persistent global option.
 	FilestoreAdoptDir string
 	ManagedFilestores bool
@@ -97,9 +102,6 @@ func NewClientWithOptions(binary, rootDir string, options Options) *Client {
 		Binary:  binary,
 		RootDir: rootDir,
 		Options: options,
-		connectControl: func(path string) (controlRPC, error) {
-			return connectRPC(path)
-		},
 	}
 }
 
@@ -200,7 +202,12 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 	cmd.Stderr = stderr
 	start := time.Now()
 	logrus.Debugf("runsc create command started, id: %s, args: %v", args.ID, cmdArgs)
-	if err := cmd.Run(); err != nil {
+	if args.ObserveRestoreExit {
+		err = createObserved(ctx, cmd, c.stateFilePath(args.ID), args.BundleDir)
+	} else {
+		err = cmd.Run()
+	}
+	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -241,7 +248,7 @@ func validateExtraArgs(args []string) error {
 // forSeededCreate changes only this invocation. Keep the old meaning of every
 // host path affected by cmd.Dir; bare executable names still use PATH lookup.
 func (c *Client) forSeededCreate(args StartArgs) (*Client, StartArgs, error) {
-	normalized := *c
+	normalized := Client{Binary: c.Binary, RootDir: c.RootDir, Options: c.Options}
 	normalized.Options.ExtraArgs = append([]string(nil), c.Options.ExtraArgs...)
 	paths := []*string{&normalized.RootDir, &normalized.Options.FilestoreDir, &normalized.Options.DebugLogPath, &args.BundleDir, &args.FilestoreAdoptDir}
 	if strings.ContainsRune(normalized.Binary, filepath.Separator) {
@@ -386,11 +393,15 @@ func readOutputSnippet(path string) string {
 	if err != nil {
 		return ""
 	}
+	return outputSnippet(data)
+}
+
+func outputSnippet(data []byte) string {
 	const maxSnippetLen = 4096
 	if len(data) > maxSnippetLen {
 		data = data[len(data)-maxSnippetLen:]
 	}
-	return strings.TrimSpace(string(data))
+	return strings.TrimSpace(strings.ToValidUTF8(string(data), "?"))
 }
 
 // Start configures external networking with a cached TAP FD and starts the root
@@ -418,23 +429,21 @@ func (c *Client) Start(ctx context.Context, args StartArgs) error {
 	logrus.Debugf("runsc start built network args, id: %s", args.ID)
 
 	logrus.Debugf("runsc start connecting control socket, id: %s, socket: %s", args.ID, state.Sandbox.ControlSocketPath)
-	conn, err := c.connectControl(state.Sandbox.ControlSocketPath)
+	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
 		return fmt.Errorf("connect runsc control socket for %s: %w", args.ID, err)
 	}
-	defer conn.Close()
 	logrus.Debugf("runsc start connected control socket, id: %s", args.ID)
 
 	if err := callContextWithTimeout(ctx, conn, contMgrSetNetworkArgs, networkArgs, nil, 30*time.Second); err != nil {
+		conn.Close()
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
 	if err := callContextWithTimeout(ctx, conn, contMgrRootContainerStart, &args.ID, nil, 30*time.Second); err != nil {
+		conn.Close()
 		return fmt.Errorf("start root container %s: %w", args.ID, err)
 	}
-	if err := c.markStateRunning(args.ID); err != nil {
-		return fmt.Errorf("mark runsc state running for %s: %w", args.ID, err)
-	}
-	return nil
+	return c.finishStart(args.ID, conn)
 }
 
 // Checkpoint saves a sandbox to imageDir using the stable upstream runsc CLI.
@@ -542,7 +551,7 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	if err != nil {
 		return err
 	}
-	conn, err := c.connectControl(state.Sandbox.ControlSocketPath)
+	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
 		return fmt.Errorf("connect runsc control socket for %s: %w", args.ID, err)
 	}
@@ -571,11 +580,66 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 		opts.HaveDeviceFile = true
 		opts.payload.Files = append(opts.payload.Files, device)
 	}
-	if err := callContext(ctx, conn, contMgrRestore, opts, nil); err != nil {
-		return fmt.Errorf("restore root container %s: %w", args.ID, err)
+	// Restore replaces the control server and can resume init before replying.
+	// Open Wait's connection while the original listener is still available.
+	waitConn, err := connectRPC(state.Sandbox.ControlSocketPath)
+	if err != nil {
+		logrus.WithError(err).Debugf("open runsc wait connection during restore for %s", args.ID)
 	}
-	if err := c.markStateRunning(args.ID); err != nil {
-		return fmt.Errorf("mark runsc state running for %s: %w", args.ID, err)
+	return c.restoreAndWait(ctx, args.ID, conn, waitConn, opts)
+}
+
+func (c *Client) restoreAndWait(ctx context.Context, id string, restoreConn, waitConn *rpcClient, opts *restoreOpts) error {
+	err := withRPCContext(ctx, restoreConn, func() error {
+		if err := restoreConn.sendRequest(contMgrRestore, opts); err != nil {
+			return err
+		}
+		waitConn = submitWait(id, waitConn)
+		return restoreConn.readReply(contMgrRestore, nil)
+	})
+	if err != nil {
+		if waitConn != nil {
+			waitConn.Close()
+		}
+		return fmt.Errorf("restore root container %s: %w", id, err)
+	}
+	return c.storeStartupWait(id, waitConn)
+}
+
+// Queue the request while the caller owns the startup connection. The monitor
+// consumes its reply, or reconnects if the runtime retired this connection.
+func submitWait(id string, conn *rpcClient) *rpcClient {
+	if conn != nil {
+		if err := conn.sendRequest(contMgrWait, id); err != nil {
+			logrus.WithError(err).Debugf("submit runsc wait during startup for %s", id)
+			conn.Close()
+			return nil
+		}
+	}
+	return conn
+}
+
+func (c *Client) finishStart(id string, conn *rpcClient) error {
+	return c.storeStartupWait(id, submitWait(id, conn))
+}
+
+func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
+	if err := c.markStateRunning(id); err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return fmt.Errorf("mark runsc state running for %s: %w", id, err)
+	}
+	// A start can succeed without a queued wait (for example, after restore
+	// has replaced the listener). Retire any unclaimed prior attempt too.
+	var previous any
+	if conn == nil {
+		previous, _ = c.startupWaits.LoadAndDelete(id)
+	} else {
+		previous, _ = c.startupWaits.Swap(id, conn)
+	}
+	if previous != nil {
+		previous.(*rpcClient).Close()
 	}
 	return nil
 }
@@ -658,21 +722,29 @@ func (c *Client) openPlatformDevice() (*os.File, error) {
 }
 
 func callContext(ctx context.Context, conn controlRPC, method string, arg, result any) error {
-	done := make(chan error, 1)
-	go func() {
-		done <- conn.Call(method, arg, result)
-	}()
-	select {
-	case err := <-done:
+	return withRPCContext(ctx, conn, func() error { return conn.Call(method, arg, result) })
+}
+
+func withRPCContext(ctx context.Context, conn controlRPC, call func() error) error {
+	if err := ctx.Err(); err != nil {
 		return err
-	case <-ctx.Done():
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
 		if interruptible, ok := conn.(interruptibleControlRPC); ok {
 			_ = interruptible.Interrupt()
 		} else {
 			_ = conn.Close()
 		}
+		close(interrupted)
+	})
+	err := call()
+	if !stop() {
+		// The caller can close or reuse the FD as soon as we return.
+		<-interrupted
 		return ctx.Err()
 	}
+	return err
 }
 
 func callContextWithTimeout(ctx context.Context, conn controlRPC, method string, arg, result any, timeout time.Duration) error {
@@ -695,36 +767,58 @@ func callContextWithTimeout(ctx context.Context, conn controlRPC, method string,
 }
 
 func (c *Client) Wait(ctx context.Context, id string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if pending, ok := c.startupWaits.LoadAndDelete(id); ok {
+		conn := pending.(*rpcClient)
+		var status *uint32
+		err := withRPCContext(ctx, conn, func() error { return conn.readReply(contMgrWait, &status) })
+		conn.Close()
+		if err == nil {
+			return decodeWaitStatus(status)
+		}
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		logrus.WithError(err).Debugf("reattach runsc wait for %s", id)
+	}
 	state, err := c.loadState(id)
 	if err != nil {
 		return 0, fmt.Errorf("load runsc state for %s: %w", id, err)
 	}
-	conn, err := c.connectControl(state.Sandbox.ControlSocketPath)
+	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
 		return 0, fmt.Errorf("connect runsc control socket for %s: %w", id, err)
 	}
 	defer conn.Close()
 
-	var status uint32
+	var status *uint32
 	if err := callContext(ctx, conn, contMgrWait, &id, &status); err != nil {
 		return 0, err
 	}
-	return waitStatusExitCode(unix.WaitStatus(status)), nil
+	return decodeWaitStatus(status)
 }
 
-func waitStatusExitCode(status unix.WaitStatus) int {
-	if status.Exited() {
-		return status.ExitStatus()
+func decodeWaitStatus(raw *uint32) (int, error) {
+	if raw == nil {
+		return 0, errors.New("runsc wait response is missing the process status")
 	}
-	if status.Signaled() {
-		return 128 + int(status.Signal())
+	status := unix.WaitStatus(*raw)
+	switch {
+	case status.Exited():
+		return status.ExitStatus(), nil
+	case status.Signaled():
+		return 128 + int(status.Signal()), nil
+	default:
+		return 0, fmt.Errorf("runsc wait returned nonterminal status %#x", *raw)
 	}
-	return int(status)
 }
 
 // Delete delegates to runsc delete because that path is upstream's host-side
 // cleanup boundary and calls Container.Destroy() internally.
 func (c *Client) Delete(ctx context.Context, id string, force bool) error {
+	pending, _ := c.startupWaits.Load(id)
 	args := append(c.globalArgs(), "delete")
 	if force {
 		args = append(args, "--force")
@@ -740,10 +834,12 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if force && isRunscNotFound(output) {
-			return nil
+		if !force || !isRunscNotFound(output) {
+			return fmt.Errorf("runsc delete %s failed: %w: %s", id, err, string(output))
 		}
-		return fmt.Errorf("runsc delete %s failed: %w: %s", id, err, string(output))
+	}
+	if pending != nil && c.startupWaits.CompareAndDelete(id, pending) {
+		pending.(*rpcClient).Close()
 	}
 	return nil
 }
@@ -751,6 +847,9 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 func isRunscNotFound(output []byte) bool {
 	return bytes.Contains(output, []byte("does not exist")) || bytes.Contains(output, []byte("not found"))
 }
+
+// runsc names its native records <container ID>_sandbox:<sandbox ID>.state.
+var nativeStateFilename = regexp.MustCompile(`^([\w+.-]+)_sandbox:[\w+.-]+\.state$`)
 
 func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 	args := append(c.globalArgs(), "list", "--format", "json")
@@ -762,6 +861,12 @@ func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if detail := outputSnippet(exitErr.Stderr); detail != "" {
+				return nil, fmt.Errorf("runsc list failed: %w: %s", err, detail)
+			}
+		}
 		return nil, fmt.Errorf("runsc list failed: %w", err)
 	}
 	// runsc's OCI State JSON omits CreatedAt. Read it from the persisted
@@ -770,11 +875,13 @@ func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 	if err := json.Unmarshal(out, &states); err != nil {
 		return nil, fmt.Errorf("parse runsc list: %w", err)
 	}
+	reported := make(map[string]bool, len(states))
 	for _, state := range states {
 		var id string
 		if err := json.Unmarshal(state["id"], &id); err != nil || id == "" {
 			continue
 		}
+		reported[id] = true
 		data, err := os.ReadFile(c.stateFilePath(id))
 		if err != nil {
 			// A container may be deleted between list and reading metadata.
@@ -794,6 +901,25 @@ func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 				return nil, fmt.Errorf("encode runsc creation time: %w", err)
 			}
 		}
+	}
+	// A successful runsc list silently omits containers whose state it could
+	// not load. Check membership without opening those records a second time.
+	entries, err := os.ReadDir(c.RootDir)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate runsc state directory: %w", err)
+	}
+	for _, entry := range entries {
+		match := nativeStateFilename.FindStringSubmatch(entry.Name())
+		if match == nil || reported[match[1]] {
+			continue
+		}
+		id := match[1]
+		states = append(states, map[string]json.RawMessage{
+			"id":     json.RawMessage(strconv.Quote(id)),
+			"status": json.RawMessage(`"unknown"`),
+			"pid":    json.RawMessage(`-1`),
+		})
+		reported[id] = true
 	}
 	return json.Marshal(states)
 }

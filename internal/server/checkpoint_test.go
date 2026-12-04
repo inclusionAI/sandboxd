@@ -28,6 +28,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -157,6 +158,64 @@ func TestCheckpointFailureCleansResidualsWithoutDeletingSource(t *testing.T) {
 	require.NoError(t, readErr)
 	assert.Empty(t, entries)
 	assert.Zero(t, handler.deleteCalls)
+}
+
+func TestCheckpointRetainsSealedOutputWhenSourceStopPending(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		sync, badSync, cancel bool
+		code                  codes.Code
+	}{
+		{name: "retained", code: codes.Unavailable},
+		{name: "synced", sync: true, code: codes.Unavailable},
+		{name: "sync failure", sync: true, badSync: true, code: codes.Unavailable},
+		{name: "canceled after seal", sync: true, cancel: true, code: codes.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			handler := newCheckpointTestHandler()
+			handler.checkpointFn = func(_ context.Context, cfg svc.CheckpointConfig) error {
+				require.NoError(t, os.WriteFile(filepath.Join(cfg.Directory, "manifest.json"), []byte("sealed"), 0600))
+				if tc.badSync {
+					require.NoError(t, os.Symlink("missing", filepath.Join(cfg.Directory, "bad")))
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return errors.Join(svc.ErrCheckpointSourceStopPending, errors.New("unreadable process identity"))
+			}
+			h := newTestService(t, map[string]svc.Handler{"runsc": handler})
+			h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput = tc.sync
+			const id = "sbox-sealed"
+			storeRunningSandbox(t, h, id, "runsc")
+			directory := filepath.Join(t.TempDir(), "checkpoint")
+			_, err := h.Checkpoint(ctx, &runtime.CheckpointRequest{ID: id, CheckpointDir: directory, TimeoutSeconds: 5})
+			require.Equal(t, tc.code, status.Code(err))
+			require.ErrorContains(t, err, "sealed checkpoint retained at "+directory)
+			require.ErrorContains(t, err, "retry Delete for source "+id)
+			require.ErrorContains(t, err, "unreadable process identity")
+			details := status.Convert(err).Details()
+			require.Len(t, details, 1)
+			info, ok := details[0].(*errdetails.ErrorInfo)
+			require.True(t, ok)
+			require.Equal(t, "CHECKPOINT_SOURCE_STOP_UNCONFIRMED", info.Reason)
+			require.Equal(t, runtime.SandboxService_ServiceDesc.ServiceName, info.Domain)
+			syncState := "disabled"
+			if tc.sync {
+				syncState = "complete"
+			}
+			if tc.badSync || tc.cancel {
+				require.ErrorContains(t, err, "output synchronization incomplete")
+				syncState = "incomplete"
+			}
+			require.Equal(t, map[string]string{"sandbox_id": id, "checkpoint_dir": directory, "output_sync": syncState}, info.Metadata)
+			data, err := os.ReadFile(filepath.Join(directory, "manifest.json"))
+			require.NoError(t, err)
+			require.Equal(t, "sealed", string(data))
+			require.Zero(t, handler.deleteCalls)
+		})
+	}
 }
 
 func TestCheckpointTimeoutCleansCreatedDirectory(t *testing.T) {

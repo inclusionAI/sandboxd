@@ -61,3 +61,21 @@ exit 17
 func TestRunRejectsIncompleteOptions(t *testing.T) {
 	assert.Equal(t, 125, Run(Options{}))
 }
+
+func TestHostRuncSignalIsDistinctFromProcessExit(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runc")
+	script := `#!/bin/sh
+while [ "$1" != "--pid-file" ]; do shift; done
+echo $$ > "$2"
+kill -TERM "$$"
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0700))
+	code := Run(Options{Binary: binary, Root: dir, Bundle: dir, ID: "sbox-host-signal"})
+	require.Equal(t, 143, code)
+	record, err := ReadExit(filepath.Join(dir, ExitFile))
+	require.NoError(t, err)
+	require.True(t, record.Started)
+	require.True(t, record.RuntimeStopped)
+	require.Equal(t, 143, record.ExitCode)
+}

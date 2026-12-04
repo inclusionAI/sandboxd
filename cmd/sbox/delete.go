@@ -21,9 +21,10 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
-	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var DeleteCmd = cli.Command{
@@ -38,19 +39,21 @@ var DeleteCmd = cli.Command{
 		if err != nil {
 			return err
 		}
+		defer client.Close()
 
+		var failures []error
 		for _, id := range context.Args() {
 			if !config.IsValidSandboxID(id) {
-				logrus.Warnf("sandbox id %q must use %s<suffix> as one path component; skipping", id, config.SandboxIDPrefix)
+				failures = append(failures, fmt.Errorf("sandbox id %q must use %s<suffix> as one path component", id, config.SandboxIDPrefix))
 				continue
 			}
 			start := time.Now()
-			if _, err := client.DeleteSandbox(&runtime.DeleteRequest{ID: id}); err != nil && !errors.Is(err, errord.ErrNotFound) {
-				logrus.Warnf("delete sandbox %s failed: %v", id, err)
+			if _, err := client.DeleteSandbox(&runtime.DeleteRequest{ID: id}); err != nil && status.Code(err) != codes.NotFound {
+				failures = append(failures, fmt.Errorf("delete sandbox %s: %w", id, err))
 				continue
 			}
 			logrus.Infof("delete sandbox %s success, client cost: %v ms", id, time.Since(start).Milliseconds())
 		}
-		return nil
+		return errors.Join(failures...)
 	},
 }
