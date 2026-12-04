@@ -27,6 +27,9 @@ import (
 type Handler interface {
 	Start(context.Context, StartConfig) error
 	Delete(context.Context, string) error
+	// List returns the known attempts. Only confirmed absence may omit an ID.
+	// Return Unknown for an inconclusive record and an error if membership itself
+	// cannot be determined. Subsequent polls retry incomplete observations.
 	List(context.Context) ([]*State, error)
 	Wait(context.Context, string) (Exit, error)
 }

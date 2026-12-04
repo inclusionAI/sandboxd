@@ -147,6 +147,19 @@ func TestRuncHandlerListFiltersRuntimeMarker(t *testing.T) {
 	require.Len(t, states, 1)
 	assert.Equal(t, "sbox-runc", states[0].ID)
 	assert.Equal(t, runtimecore.SandboxStatusRunning, states[0].Status)
+	// A temporary marker failure affects only this ID and is retried on List.
+	require.NoError(t, os.WriteFile(filepath.Join(runcBundle, "runtime.json"), []byte("{"), 0600))
+	states, err = handler.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	require.Equal(t, runtimecore.SandboxStatusUnknown, states[0].Status)
+	require.ErrorContains(t, states[0].ObservationError, "runtime marker")
+	require.NoError(t, runtimecommon.WriteSandboxRuntimeMarker(runcBundle, config.RuntimeNameRunc))
+	states, err = handler.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	require.Equal(t, 10, states[0].InitProcessPid)
+
 }
 
 func TestRuncHandlerWaitReadsDurableExit(t *testing.T) {

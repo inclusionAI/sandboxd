@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/inclusionAI/sandboxd/config"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
@@ -78,7 +80,7 @@ func TestRecoverInstancesPreservesBackendRuntimeOwnership(t *testing.T) {
 				sandboxRoot: sandboxRoot, storageRoot: storageRoot, runtimeRoot: runtimeRoot,
 				runtimeName: name, instances: make(map[string]*firecrackerInstance),
 			}
-			handler.recoverInstances()
+			handler.recoverInstances(t.Context())
 			for _, fixture := range fixtures {
 				_, adopted := handler.instances[fixture.id]
 				expected := !fixture.malformed && (fixture.marker == name || (fixture.marker == "" && name == config.RuntimeNameFirecracker))
@@ -86,6 +88,61 @@ func TestRecoverInstancesPreservesBackendRuntimeOwnership(t *testing.T) {
 					t.Errorf("recovery of %s: adopted=%v, want %v", fixture.id, adopted, expected)
 				}
 			}
+		})
+	}
+}
+
+func TestFirecrackerRecoveryRetriesBundleReadsAndChecksOwner(t *testing.T) {
+	for _, fault := range []string{"runtime.json", filepath.Join(firecrackerArtifactsDir, firecrackerStateFilename)} {
+		t.Run(fault, func(t *testing.T) {
+			const id = "sbox-retry"
+			root := t.TempDir()
+			h := &Handler{
+				sandboxRoot: filepath.Join(root, "containers"), storageRoot: filepath.Join(root, "storage"),
+				runtimeRoot: filepath.Join(root, "runtime"), runtimeName: config.RuntimeNameFirecracker,
+				instances: make(map[string]*firecrackerInstance),
+			}
+			bundle := filepath.Join(h.sandboxRoot, id)
+			require.NoError(t, os.MkdirAll(filepath.Join(bundle, firecrackerArtifactsDir), 0700))
+			state := firecrackerPersistedState{
+				ID: id, BundlePath: bundle, Exited: true, ExitCode: 23, ExitSource: runtimecore.ExitFromProcess,
+				APIPath:     filepath.Join(h.runtimeDirectory(id), firecrackerAPISocket),
+				VsockPath:   filepath.Join(h.runtimeDirectory(id), firecrackerVsock),
+				OverlayPath: filepath.Join(h.storageRoot, id, "overlay.ext4"),
+			}
+			data, err := json.Marshal(state)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(bundle, firecrackerArtifactsDir, firecrackerStateFilename), data, 0600))
+			require.NoError(t, runtimecommon.WriteSandboxRuntimeMarker(bundle, h.runtimeName))
+			path := filepath.Join(bundle, fault)
+			saved, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, []byte("{"), 0600))
+
+			foreign := &Handler{sandboxRoot: h.sandboxRoot, storageRoot: h.storageRoot, runtimeRoot: h.runtimeRoot,
+				runtimeName: config.RuntimeNameFirecrackerPVM, instances: make(map[string]*firecrackerInstance)}
+			_, err = foreign.Wait(t.Context(), id)
+			require.Error(t, err)
+			require.Empty(t, foreign.instances)
+			for range 2 {
+				rows, err := h.List(t.Context())
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				require.Equal(t, id, rows[0].ID)
+				require.Equal(t, runtimecore.SandboxStatusUnknown, rows[0].Status)
+				require.Error(t, rows[0].ObservationError)
+			}
+			require.NoError(t, os.WriteFile(path, saved, 0600))
+			rows, err := h.List(t.Context())
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, runtimecore.SandboxStatusExited, rows[0].Status)
+			exit, err := h.Wait(t.Context(), id)
+			require.NoError(t, err)
+			require.Equal(t, 23, exit.ExitCode)
+			_, err = foreign.Wait(t.Context(), id)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			require.Empty(t, foreign.instances)
 		})
 	}
 }

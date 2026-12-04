@@ -2021,6 +2021,32 @@ run_storage_quota_check() {
     SANDBOX_ID=""
 }
 
+# Restart over a legacy status while one runtime record cannot be decoded.
+# The guest gates its own exit so recovery must find this same attempt.
+run_legacy_inventory_recovery() {
+    local runtime="$1" rootfs="$2" native_file="$3" bundle
+    log "testing ${runtime} recovery with incomplete ${native_file}"
+    SANDBOX_ID="$(sbox_cmd start --quiet --runtime "${runtime}" --sandbox-id sbox-e2e-incomplete \
+        --rootfs "${rootfs}" --cpu-millicores 500 --memory-mb 256 \
+        /bin/sh -c 'echo ready >/tmp/ready; while [ ! -e /tmp/release ]; do sleep .2; done; exit 41')"
+    wait_for_exec_output "${SANDBOX_ID}" ready /bin/cat /tmp/ready
+    bundle="${SANDBOXD_ROOT}/containers/${SANDBOX_ID}"
+    crash_sandboxd
+    echo '{"Version":"v1","Pid":-1,"StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:01:00Z","ExitCode":128}' >"${bundle}/status"
+    mount --bind /dev/null "${bundle}/${native_file}"
+    start_sandboxd
+    wait_for_state "${SANDBOX_ID}" SANDBOX_STATE_UNKNOWN
+    sbox_cmd inspect "${SANDBOX_ID}" | jq -e '.exit_code == -1 and (.finished_at // 0) == 0' >/dev/null
+    umount "${bundle}/${native_file}"
+    wait_for_state "${SANDBOX_ID}" SANDBOX_STATE_RUNNING 600
+    wait_for_exec_output "${SANDBOX_ID}" ready /bin/cat /tmp/ready
+    # The guest can exit before exec returns from touching its release file.
+    sbox_cmd exec "${SANDBOX_ID}" /bin/touch /tmp/release || true
+    assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_EXITED 41
+    sbox_cmd delete "${SANDBOX_ID}"
+    SANDBOX_ID=""
+}
+
 run_runc_checks() {
     log "testing runc directory rootfs, KVM injection, and recovery"
     SANDBOX_ID="$(sbox_cmd start \
@@ -2098,6 +2124,8 @@ run_runc_checks() {
     assert_eq "${got}" "erofs-overlay-ok" "runc EROFS writable overlay"
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
+
+    run_legacy_inventory_recovery runc "${ROOTFS}" runtime.json
 
     log "testing runc natural exit"
     SANDBOX_ID="$(sbox_cmd start \
@@ -2189,6 +2217,8 @@ run_kata_checks() {
     sbox_cmd delete "${deleted_id}"
 
     run_dnat_check kata "Kata" "${ROOTFS}" 256
+
+    run_legacy_inventory_recovery kata "${ROOTFS}" address
 
     log "testing Kata natural exit"
     SANDBOX_ID="$(sbox_cmd start \
@@ -2504,6 +2534,9 @@ run_firecracker_checks() {
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
 
+    if [ "${fc_runtime}" = firecracker ] && [ "${FIRECRACKER_CHECKPOINT_MODE:-full}" = full ] && [ "${FIRECRACKER_VIRTIOFS}" = 0 ]; then
+        run_legacy_inventory_recovery "${fc_runtime}" "${rootfs}" firecracker/state.json
+    fi
     run_dnat_check "${fc_runtime}" "Firecracker" "${rootfs}" 256
 
     run_checkpoint_restore_check "${fc_runtime}" "${rootfs}"

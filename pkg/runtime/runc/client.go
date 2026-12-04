@@ -134,6 +134,21 @@ func (c *Client) List(ctx context.Context) ([]State, error) {
 	if err := json.Unmarshal(output, &states); err != nil {
 		return nil, fmt.Errorf("decode runc list: %w", err)
 	}
+	// runc logs native state load failures to stderr and omits those rows
+	// from a successful list. Its private root has one directory per ID.
+	entries, err := os.ReadDir(c.root)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate runc state directory: %w", err)
+	}
+	reported := make(map[string]bool, len(states))
+	for _, state := range states {
+		reported[state.ID] = true
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && !reported[entry.Name()] {
+			states = append(states, State{ID: entry.Name(), PID: -1, Status: "unknown"})
+		}
+	}
 	return states, nil
 }
 

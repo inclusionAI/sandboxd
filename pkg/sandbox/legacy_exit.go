@@ -65,6 +65,9 @@ func (s *legacyExitStatus) observe(state *svc.State) bool {
 		return true
 	case s.status.ambiguousLegacyExit():
 		s.pending = fmt.Errorf("%w: runtime entry exists with status %q", errLegacyInventoryPending, state.Status)
+		if state.ObservationError != nil {
+			s.pending = fmt.Errorf("%w: %w", s.pending, state.ObservationError)
+		}
 	}
 	return false
 }

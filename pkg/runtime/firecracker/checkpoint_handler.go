@@ -56,7 +56,7 @@ func (handler *Handler) Checkpoint(
 ) (retErr error) {
 	sandboxID := config.ID
 	tStarted := time.Now()
-	instance, err := handler.lookupInstance(sandboxID)
+	instance, err := handler.lookupInstance(ctx, sandboxID)
 	if err != nil {
 		return err
 	}
@@ -872,6 +872,11 @@ func (handler *Handler) Restore(
 	ctx context.Context,
 	startConfig runtimecore.StartConfig,
 ) (retErr error) {
+	unlock, err := handler.recovery.Acquire(ctx, startConfig.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	tStarted := time.Now()
 	artifact, err := openFirecrackerCheckpoint(startConfig.CheckpointDir)
 	if err != nil {

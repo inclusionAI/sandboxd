@@ -613,7 +613,7 @@ func TestRecoverShimsCleansDeadKataBundle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(bundlePath, "shim.pid"), []byte("invalid"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(bundlePath, "shim.pid"), []byte("1073741824"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bundlePath, "address"), []byte("unix://stale"), 0644); err != nil {
@@ -638,7 +638,7 @@ func TestRecoverShimsCleansDeadKataBundle(t *testing.T) {
 		sharedRoot:  sharedRoot,
 		shims:       cmap.New[*kataShimInstance](),
 	}
-	handler.recoverShims()
+	handler.recoverShims(t.Context())
 
 	for _, path := range []string{
 		filepath.Join(bundlePath, "shim.pid"),
@@ -656,6 +656,31 @@ func TestRecoverShimsCleansDeadKataBundle(t *testing.T) {
 	}
 }
 
+func TestRecoverKataDoesNotCleanAnUnreadablePID(t *testing.T) {
+	root := t.TempDir()
+	const id = "sbox-live-shim"
+	bundle := filepath.Join(root, id)
+	require.NoError(t, os.Mkdir(bundle, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "address"), []byte("still-present"), 0600))
+	pidFile := filepath.Join(bundle, "shim.pid")
+	h := &Handler{binary: "/bin/true", sandboxRoot: root, shims: cmap.New[*kataShimInstance]()}
+	for _, malformed := range []bool{false, true} {
+		if malformed {
+			require.NoError(t, os.WriteFile(pidFile, []byte("invalid"), 0600))
+		}
+		states, err := h.List(t.Context())
+		require.NoError(t, err)
+		require.Len(t, states, 1)
+		require.Equal(t, runtimecore.SandboxStatusUnknown, states[0].Status)
+		require.ErrorContains(t, states[0].ObservationError, "PID")
+		require.FileExists(t, filepath.Join(bundle, "address"))
+	}
+	require.NoError(t, os.RemoveAll(bundle))
+	states, err := h.List(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, states)
+}
+
 func TestWaitForRecoveredDeadShim(t *testing.T) {
 	root := t.TempDir()
 	id := "sbox-recovered-kata"
@@ -667,7 +692,7 @@ func TestWaitForRecoveredDeadShim(t *testing.T) {
 		return &Handler{binary: "/bin/true", sandboxRoot: root, shims: cmap.New[*kataShimInstance]()}
 	}
 	h := newHandler()
-	h.recoverShims()
+	h.recoverShims(t.Context())
 	require.NoFileExists(t, filepath.Join(bundle, "shim.pid"))
 	got, err := h.Wait(t.Context(), id)
 	require.NoError(t, err)
@@ -680,7 +705,7 @@ func TestWaitForRecoveredDeadShim(t *testing.T) {
 	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "shim.pid"), []byte(strconv.Itoa(child.Process.Pid)), 0600))
 	h = newHandler()
-	h.recoverShims()
+	h.recoverShims(t.Context())
 	require.True(t, kataProcessAlive(child.Process.Pid))
 	require.NoFileExists(t, filepath.Join(bundle, "shim.pid"))
 	again, err := h.Wait(t.Context(), id)
@@ -961,7 +986,7 @@ func TestRecoveredShimRetriesReadOnlyBundle(t *testing.T) {
 	}
 	h := &Handler{binary: "/bin/true", sandboxRoot: root, shims: cmap.New[*kataShimInstance]()}
 	before := time.Now()
-	h.recoverShims()
+	h.recoverShims(t.Context())
 	after := time.Now()
 	require.FileExists(t, filepath.Join(bundle, "shim.pid"))
 	_, err := h.Wait(t.Context(), id)

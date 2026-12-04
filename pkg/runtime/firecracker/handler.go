@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -234,6 +235,7 @@ type Handler struct {
 
 	mu        sync.RWMutex
 	instances map[string]*firecrackerInstance
+	recovery  runtimecommon.BundleRecovery
 
 	// compatMu guards the cached binary/kernel digests behind the
 	// compatibility tuple; hashing a vmlinux is a one-off per daemon.
@@ -537,7 +539,9 @@ func NewHandlerForRuntime(
 			)
 		}
 	}
-	handler.recoverInstances()
+	if _, err := handler.recoverInstances(context.Background()); err != nil {
+		logrus.WithError(err).Warnf("%s: initial inventory unavailable", handler.runtimeName)
+	}
 	return handler, nil
 }
 
@@ -647,6 +651,11 @@ func (handler *Handler) Start(
 	ctx context.Context,
 	startConfig runtimecore.StartConfig,
 ) (retErr error) {
+	unlock, err := handler.recovery.Acquire(ctx, startConfig.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if startConfig.DisableCgroup || startConfig.CgroupPath == "" {
 		return errors.New("Firecracker requires a managed cgroup")
 	}
@@ -1106,9 +1115,15 @@ func (handler *Handler) machineSize(
 }
 
 func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
-	instance, err := handler.lookupInstance(sandboxID)
+	unlock, err := handler.recovery.Acquire(ctx, sandboxID)
 	if err != nil {
-		if os.IsNotExist(err) {
+		return err
+	}
+	defer unlock()
+	instance, err := handler.lookupInstanceLocked(sandboxID)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			handler.recovery.Forget(sandboxID)
 			return nil
 		}
 		return err
@@ -1137,11 +1152,15 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 	handler.mu.Lock()
 	delete(handler.instances, sandboxID)
 	handler.mu.Unlock()
-	return errors.Join(
+	err = errors.Join(
 		os.RemoveAll(filepath.Join(state.BundlePath, firecrackerArtifactsDir)),
 		handler.cleanupRuntimeDirectory(sandboxID, state.APIPath),
 		cleanupFirecrackerOverlay(handler.storageRoot, sandboxID),
 	)
+	if err == nil {
+		handler.recovery.Forget(sandboxID)
+	}
+	return err
 }
 
 func (handler *Handler) runtimeDirectory(sandboxID string) string {
@@ -1173,14 +1192,18 @@ func (handler *Handler) cleanupRuntimeDirectory(
 	return nil
 }
 
-func (handler *Handler) List(context.Context) ([]*runtimecore.State, error) {
+func (handler *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
+	result, err := handler.recoverInstances(ctx)
+	if err != nil {
+		return nil, err
+	}
 	handler.mu.RLock()
+	result = slices.DeleteFunc(result, func(state *runtimecore.State) bool { return handler.instances[state.ID] != nil })
 	instances := make([]*firecrackerInstance, 0, len(handler.instances))
 	for _, instance := range handler.instances {
 		instances = append(instances, instance)
 	}
 	handler.mu.RUnlock()
-	result := make([]*runtimecore.State, 0, len(instances))
 	for _, instance := range instances {
 		state := instance.snapshot()
 		status := runtimecore.SandboxStatusRunning
@@ -1203,7 +1226,7 @@ func (handler *Handler) Wait(
 	ctx context.Context,
 	sandboxID string,
 ) (runtimecore.Exit, error) {
-	instance, err := handler.lookupInstance(sandboxID)
+	instance, err := handler.lookupInstance(ctx, sandboxID)
 	if err != nil {
 		return runtimecore.Exit{}, err
 	}
@@ -1215,9 +1238,18 @@ func (handler *Handler) Wait(
 	}
 }
 
-func (handler *Handler) lookupInstance(
-	sandboxID string,
-) (*firecrackerInstance, error) {
+func (handler *Handler) lookupInstance(ctx context.Context, sandboxID string) (*firecrackerInstance, error) {
+	unlock, err := handler.recovery.Acquire(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return handler.lookupInstanceLocked(sandboxID)
+}
+
+// The ID lock covers recovery's side effects, including starting guest and VMM
+// observers. List, Wait, Checkpoint and Delete must all see the same instance.
+func (handler *Handler) lookupInstanceLocked(sandboxID string) (*firecrackerInstance, error) {
 	handler.mu.RLock()
 	instance := handler.instances[sandboxID]
 	handler.mu.RUnlock()
@@ -1228,7 +1260,23 @@ func (handler *Handler) lookupInstance(
 	if err != nil {
 		return nil, err
 	}
+	owner, err := runtimecommon.ReadSandboxRuntimeMarker(bundlePath)
+	if err != nil {
+		return nil, fmt.Errorf("read Firecracker runtime marker: %w", err)
+	}
+	// Only hardware Firecracker may adopt a legacy bundle without a marker.
+	if owner != handler.runtimeName && !(owner == "" && handler.runtimeName == config.RuntimeNameFirecracker) {
+		return nil, fmt.Errorf("sandbox %s belongs to runtime %q: %w", sandboxID, owner, os.ErrNotExist)
+	}
 	state, err := readFirecrackerState(bundlePath)
+	if errors.Is(err, os.ErrNotExist) {
+		socket := filepath.Join(handler.runtimeDirectory(sandboxID), firecrackerAPISocket)
+		if _, statErr := os.Stat(socket); statErr == nil {
+			return nil, fmt.Errorf("Firecracker API socket exists but the state file is missing for %s", sandboxID)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1237,11 +1285,7 @@ func (handler *Handler) lookupInstance(
 	}
 	instance = handler.recoverState(state)
 	handler.mu.Lock()
-	if existing := handler.instances[sandboxID]; existing != nil {
-		instance = existing
-	} else {
-		handler.instances[sandboxID] = instance
-	}
+	handler.instances[sandboxID] = instance
 	handler.mu.Unlock()
 	return instance, nil
 }
@@ -1521,60 +1565,17 @@ func (handler *Handler) validatePersistedState(
 	return nil
 }
 
-func (handler *Handler) recoverInstances() {
-	entries, err := os.ReadDir(handler.sandboxRoot)
-	if err != nil {
-		logrus.Warnf("firecracker: scan runtime state: %v", err)
-		return
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() || !config.IsValidSandboxID(entry.Name()) {
-			continue
+func (handler *Handler) recoverInstances(ctx context.Context) ([]*runtimecore.State, error) {
+	return handler.recovery.Retry(ctx, handler.sandboxRoot, func(id string) error {
+		if !config.IsValidSandboxID(id) {
+			return nil
 		}
-		bundlePath, err := util.JoinWithinRoot(handler.sandboxRoot, entry.Name())
-		if err != nil {
-			continue
+		_, err := handler.lookupInstanceLocked(id)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		// Filter by the persisted runtime marker: a firecracker-pvm
-		// handler must not adopt a sandbox created by the plain
-		// firecracker handler (and vice versa) after a daemon restart,
-		// because the two variants enforce different backend identities
-		// and compat gates. An absent marker is a legacy bundle; only
-		// the plain firecracker handler adopts those for backward
-		// compatibility.
-		markerRuntime, markerErr := runtimecommon.ReadSandboxRuntimeMarker(bundlePath)
-		if markerErr != nil {
-			logrus.Warnf(
-				"firecracker (%s): read runtime marker for %s: %v",
-				handler.runtimeName, entry.Name(), markerErr,
-			)
-			continue
-		}
-		if markerRuntime != handler.runtimeName {
-			if markerRuntime == "" && handler.runtimeName == config.RuntimeNameFirecracker {
-				// Legacy bundle (pre-marker) on the plain firecracker
-				// handler: adopt for backward compatibility.
-			} else {
-				logrus.Infof(
-					"firecracker (%s): skip sandbox %s owned by runtime %q",
-					handler.runtimeName, entry.Name(), markerRuntime,
-				)
-				continue
-			}
-		}
-		state, err := readFirecrackerState(bundlePath)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				logrus.Warnf("firecracker: read state for %s: %v", entry.Name(), err)
-			}
-			continue
-		}
-		if err := handler.validatePersistedState(entry.Name(), bundlePath, state); err != nil {
-			logrus.Warnf("firecracker: ignore inconsistent state for %s: %v", entry.Name(), err)
-			continue
-		}
-		handler.instances[state.ID] = handler.recoverState(state)
-	}
+		return err
+	})
 }
 
 func (handler *Handler) recoverState(

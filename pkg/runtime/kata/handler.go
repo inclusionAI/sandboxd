@@ -16,18 +16,17 @@ package kata
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/inclusionAI/sandboxd/config"
-	"github.com/inclusionAI/sandboxd/internal/keyedlock"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
@@ -55,7 +54,7 @@ type Handler struct {
 	// Pending recovered stops retain their first observation time across
 	// storage failures. Serialize their retry with deletion and ID reuse.
 	pendingStops sync.Map // sandbox ID -> time.Time
-	stopLocks    keyedlock.Locks
+	recovery     runtimecommon.BundleRecovery
 }
 
 func NewHandler(cfg config.Config, binary string, loader runtimecore.OciLoader) (*Handler, error) {
@@ -94,7 +93,9 @@ func NewHandler(cfg config.Config, binary string, loader runtimecore.OciLoader) 
 		mountEROFS:   mountEROFS,
 		shims:        cmap.New[*kataShimInstance](),
 	}
-	handler.recoverShims()
+	if _, err := handler.recoverShims(context.Background()); err != nil {
+		logrus.WithError(err).Warn("kata: initial inventory unavailable")
+	}
 	return handler, nil
 }
 
@@ -139,12 +140,12 @@ func (k *Handler) Start(ctx context.Context, startConfig runtimecore.StartConfig
 	if err != nil {
 		return err
 	}
-	unlock, err := k.stopLocks.Acquire(ctx, startConfig.ID)
+	unlock, err := k.recovery.Acquire(ctx, startConfig.ID)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	err = k.clearStoppedShim(startConfig.ID, bundlePath)
-	unlock()
 	if err != nil {
 		return fmt.Errorf("clear previous Kata shim exit: %w", err)
 	}
@@ -296,7 +297,7 @@ func (k *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return err
 	}
-	unlock, err := k.stopLocks.Acquire(ctx, sandboxID)
+	unlock, err := k.recovery.Acquire(ctx, sandboxID)
 	if err != nil {
 		return err
 	}
@@ -327,7 +328,11 @@ func (k *Handler) Delete(ctx context.Context, sandboxID string) error {
 	if len(deleteErrors) > 0 {
 		return errors.Join(deleteErrors...)
 	}
-	return k.clearStoppedShim(sandboxID, bundlePath)
+	if err := k.clearStoppedShim(sandboxID, bundlePath); err != nil {
+		return err
+	}
+	k.recovery.Forget(sandboxID)
+	return nil
 }
 
 func (k *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit, error) {
@@ -370,15 +375,22 @@ func stoppedShimExit(observed time.Time) runtimecore.Exit {
 }
 
 func (k *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
-	result := make([]*runtimecore.State, 0, k.shims.Count())
-	for sandboxID, instance := range k.shims.Items() {
+	result, err := k.recoverShims(ctx)
+	if err != nil {
+		return nil, err
+	}
+	shims := k.shims.Items()
+	// A concurrent poll may already have recovered an inconclusive entry.
+	result = slices.DeleteFunc(result, func(state *runtimecore.State) bool { return shims[state.ID] != nil })
+	for sandboxID, instance := range shims {
 		status := runtimecore.SandboxStatusUnknown
 		pid := instance.pid
 		client, err := connectKataShim(instance.address)
 		if err == nil {
-			state, stateErr := k.stateTask(ctx, client, sandboxID)
+			var state *shimStateResponse
+			state, err = k.stateTask(ctx, client, sandboxID)
 			_ = client.Close()
-			if stateErr == nil {
+			if err == nil {
 				status = kataSandboxStatus(state.Status)
 				if state.Pid != 0 {
 					pid = int(state.Pid)
@@ -386,10 +398,11 @@ func (k *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
 			}
 		}
 		result = append(result, &runtimecore.State{
-			ID:             sandboxID,
-			InitProcessPid: pid,
-			Status:         status,
-			Created:        instance.createdAt.Format(time.RFC3339Nano),
+			ID:               sandboxID,
+			InitProcessPid:   pid,
+			Status:           status,
+			Created:          instance.createdAt.Format(time.RFC3339Nano),
+			ObservationError: err,
 		})
 	}
 	return result, nil
@@ -428,15 +441,4 @@ func kataSandboxStatus(status tasktypes.Status) runtimecore.SandboxStatus {
 	default:
 		return runtimecore.SandboxStatusUnknown
 	}
-}
-
-func isKataRuntimeBundle(bundlePath string) bool {
-	data, err := os.ReadFile(filepath.Join(bundlePath, "runtime.json"))
-	if err != nil {
-		return false
-	}
-	var marker struct {
-		Runtime string `json:"runtime"`
-	}
-	return json.Unmarshal(data, &marker) == nil && marker.Runtime == config.RuntimeNameKata
 }

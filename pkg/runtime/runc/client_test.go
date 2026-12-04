@@ -34,14 +34,31 @@ func TestClientListUsesPrivateRoot(t *testing.T) {
 	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + trace + "\nprintf '[{\"id\":\"sbox-one\",\"pid\":42,\"status\":\"running\"}]'\n"
 	require.NoError(t, os.WriteFile(binary, []byte(script), 0755))
 
-	states, err := NewClient(binary, "/run/private-runc").List(context.Background())
+	root := t.TempDir()
+	states, err := NewClient(binary, root).List(context.Background())
 	require.NoError(t, err)
 	require.Len(t, states, 1)
 	assert.Equal(t, "sbox-one", states[0].ID)
 	assert.Equal(t, 42, states[0].PID)
 	args, err := os.ReadFile(trace)
 	require.NoError(t, err)
-	assert.Equal(t, "--root\n/run/private-runc\nlist\n--format\njson\n", string(args))
+	assert.Equal(t, "--root\n"+root+"\nlist\n--format\njson\n", string(args))
+}
+
+func TestClientListKeepsMissingNativeRow(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runc")
+	require.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\necho null\n"), 0755))
+	native := filepath.Join(dir, "sbox-omitted")
+	require.NoError(t, os.Mkdir(native, 0700))
+	client := NewClient(binary, dir)
+	got, err := client.List(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []State{{ID: "sbox-omitted", PID: -1, Status: "unknown"}}, got)
+	require.NoError(t, os.Remove(native))
+	got, err = client.List(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, got)
 }
 
 func TestClientListIgnoresSuccessfulRuntimeStderr(t *testing.T) {

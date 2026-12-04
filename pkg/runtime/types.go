@@ -17,10 +17,16 @@ package runtime
 import "time"
 
 type State struct {
-	ID             string        `json:"id"`
-	InitProcessPid int           `json:"pid"`
-	Status         SandboxStatus `json:"status"`
-	Created        string        `json:"created"`
+	ID               string        `json:"id"`
+	InitProcessPid   int           `json:"pid"`
+	Status           SandboxStatus `json:"status"`
+	Created          string        `json:"created"`
+	ObservationError error         `json:"-"`
+}
+
+// UnknownState records a per-container inventory failure without closing the backend.
+func UnknownState(id string, cause error) *State {
+	return &State{ID: id, InitProcessPid: -1, Status: SandboxStatusUnknown, ObservationError: cause}
 }
 
 type SandboxStatus string
