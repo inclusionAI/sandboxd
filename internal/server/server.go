@@ -371,7 +371,7 @@ func (h *sandboxService) deleteRuntimeBounded(ctx context.Context, id string, ha
 		return err
 	}
 	// Shared deletion owns the lease until teardown succeeds. Kill only that
-	// child's processes, then give runsc one bounded cleanup retry.
+	// child's processes, then give the runtime one bounded cleanup retry.
 	name := resource.Resources[config.ResourceNameCgroup]
 	if name == "" {
 		return err

@@ -1054,12 +1054,16 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 
 type timeoutThenDeleteHandler struct {
 	*svc.FakeRuntimeHandler
-	calls int
+	calls    int
+	firstErr error
 }
 
 func (h *timeoutThenDeleteHandler) Delete(ctx context.Context, _ string) error {
 	h.calls++
 	if h.calls == 1 {
+		if h.firstErr != nil {
+			return h.firstErr
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -1067,13 +1071,36 @@ func (h *timeoutThenDeleteHandler) Delete(ctx context.Context, _ string) error {
 }
 
 func TestRuntimeDeleteTimeoutDrainsOnlyOwnedCgroupAndRetries(t *testing.T) {
-	h := &timeoutThenDeleteHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler()}
-	s := &sandboxService{runtimeDeleteTimeout: time.Millisecond}
-	kills := 0
-	err := s.deleteRuntimeBounded(context.Background(), "sbox-delete", h, sandbox.OccupiedResource{Resources: map[string]string{config.ResourceNameCgroup: "/sandbox/owned"}}, func(name string) error { assert.Equal(t, "/sandbox/owned", name); kills++; return nil })
-	assert.NoError(t, err)
-	assert.Equal(t, 1, kills)
-	assert.Equal(t, 2, h.calls)
+	for _, tc := range []struct {
+		name     string
+		firstErr error
+		retry    bool
+	}{
+		{"attempt deadline", nil, true},
+		{"runtime exit timeout", fmt.Errorf("wait for VMM exit: %w", context.DeadlineExceeded), true},
+		{"read-only cleanup", &os.PathError{Op: "unlink", Path: "api.sock", Err: syscall.EROFS}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &timeoutThenDeleteHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler(), firstErr: tc.firstErr}
+			s := &sandboxService{runtimeDeleteTimeout: time.Millisecond}
+			lease := sandbox.OccupiedResource{Resources: map[string]string{config.ResourceNameCgroup: "/sandbox/owned"}}
+			kills := 0
+			err := s.deleteRuntimeBounded(t.Context(), "sbox-delete", h, lease, func(name string) error {
+				require.Equal(t, "/sandbox/owned", name)
+				kills++
+				return nil
+			})
+			if tc.retry {
+				require.NoError(t, err)
+				require.Equal(t, 1, kills)
+				require.Equal(t, 2, h.calls)
+			} else {
+				require.ErrorIs(t, err, syscall.EROFS)
+				require.Zero(t, kills)
+				require.Equal(t, 1, h.calls)
+			}
+		})
+	}
 }
 
 func TestStart_And_Delete(t *testing.T) {

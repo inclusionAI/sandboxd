@@ -1445,9 +1445,11 @@ func (handler *Handler) stopInstance(
 	} else if force || !waitFirecrackerProcess(state, handler.binary, firecrackerShutdownTimeout) {
 		_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGTERM)
 		if !waitFirecrackerProcess(state, handler.binary, 500*time.Millisecond) {
-			_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL)
+			if err := signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return fmt.Errorf("kill Firecracker VMM pid %d: %w", state.PID, err)
+			}
 			if !waitFirecrackerProcess(state, handler.binary, time.Second) {
-				return fmt.Errorf("Firecracker VMM pid %d did not exit after SIGKILL", state.PID)
+				return fmt.Errorf("Firecracker VMM pid %d did not exit after SIGKILL: %w", state.PID, context.DeadlineExceeded)
 			}
 		}
 	}

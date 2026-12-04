@@ -246,9 +246,11 @@ func stopFirecrackerVirtioFS(state *firecrackerVirtioFSState, binary string) err
 	if waitFirecrackerVirtioFS(state, binary, 500*time.Millisecond) {
 		return nil
 	}
-	_ = signalFirecrackerVirtioFS(state, binary, syscall.SIGKILL)
+	if err := signalFirecrackerVirtioFS(state, binary, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("kill virtiofsd pid %d: %w", state.PID, err)
+	}
 	if !waitFirecrackerVirtioFS(state, binary, time.Second) {
-		return fmt.Errorf("virtiofsd pid %d did not exit after SIGKILL", state.PID)
+		return fmt.Errorf("virtiofsd pid %d did not exit after SIGKILL: %w", state.PID, context.DeadlineExceeded)
 	}
 	return nil
 }
