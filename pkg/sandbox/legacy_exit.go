@@ -9,7 +9,10 @@ import (
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 )
 
-var errLegacyInventoryPending = errors.New("waiting for owning runtime inventory to verify legacy exit 128")
+var (
+	errLegacyInventoryPending  = errors.New("waiting for owning runtime inventory to verify legacy exit 128")
+	errLegacyCheckpointPending = errors.New("waiting to checkpoint the running observation")
+)
 
 // Old managers also wrote exit 128 when runtime Wait failed. Keep the original
 // checkpoint until the owning runtime can distinguish a real exit from a live
@@ -45,36 +48,22 @@ func (s *legacyExitStatus) needsCheckpoint() bool {
 	return s.pending != nil && s.pending != errLegacyInventoryPending
 }
 
-// Only a successful inventory can verify an old exit. A pending write can
-// retry independently using the running observation already held in memory.
-func (s *legacyExitStatus) reconcile(state *svc.State, polled bool) (observedRunning bool, err error) {
+// observe consumes a successful inventory. Publish running in memory before
+// touching disk so the monitor can collect a process exit even during slow I/O.
+func (s *legacyExitStatus) observe(state *svc.State) bool {
 	s.Lock()
 	defer s.Unlock()
-	if !polled {
-		if s.pending != nil && s.pending != errLegacyInventoryPending {
-			s.pending = s.checkpoint(s.status, true)
-			return false, s.pending
+	switch {
+	case state == nil || state.Status == svc.SandboxStatusExited:
+		if s.pending == errLegacyInventoryPending {
+			s.pending = nil
 		}
-		return false, nil
+	case state.Status == svc.SandboxStatusRunning && s.status.ambiguousLegacyExit():
+		s.status = UpdateStatusByState(state, s.status)
+		s.pending = errLegacyCheckpointPending
+		return true
 	}
-	if s.pending == errLegacyInventoryPending {
-		if state != nil && state.Status != svc.SandboxStatusExited && state.Status != svc.SandboxStatusRunning {
-			return false, nil
-		}
-		s.pending = nil
-	}
-	observedRunning = s.status.ambiguousLegacyExit() && state != nil && state.Status == svc.SandboxStatusRunning
-	next := UpdateStatusByState(state, s.status)
-	err = s.checkpoint(next, s.pending != nil)
-	if observedRunning && err != nil {
-		// Start observing the real exit now, including while the bundle is
-		// read-only. Keep Wait retryable until a checkpoint succeeds.
-		s.status = next
-	}
-	if observedRunning || s.pending != nil {
-		s.pending = err
-	}
-	return observedRunning, err
+	return false
 }
 
 func (s *legacyExitStatus) UpdateSync(update UpdateFunc) error {
@@ -84,11 +73,10 @@ func (s *legacyExitStatus) UpdateSync(update UpdateFunc) error {
 	if err != nil {
 		return err
 	}
-	if err := s.checkpoint(next, s.pending != nil && s.pending != errLegacyInventoryPending); err != nil {
-		return err
+	correcting := s.pending != nil && s.pending != errLegacyInventoryPending
+	err = s.checkpoint(next, correcting)
+	if correcting || (err == nil && !next.ambiguousLegacyExit()) {
+		s.pending = err
 	}
-	if !next.ambiguousLegacyExit() {
-		s.pending = nil
-	}
-	return nil
+	return err
 }

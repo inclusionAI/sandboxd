@@ -366,15 +366,14 @@ func (m *Manager) reconcileStatus(id string, sb *Sandbox, state *svc.State, poll
 	if current, ok := m.sandboxes.Get(id); !ok || current != sb {
 		return nil
 	}
-	if legacy, ok := sb.Status.(*legacyExitStatus); ok {
-		observedRunning, err := legacy.reconcile(state, polled)
-		if observedRunning {
-			m.startMonitorGoroutine(sb.Metadata, make(chan struct{}))
-		}
-		return err
-	}
+	legacy, recovering := sb.Status.(*legacyExitStatus)
 	if !polled {
-		return nil
+		if !recovering || !legacy.needsCheckpoint() {
+			return nil
+		}
+		state = nil // Retry only the observation retained from a successful poll.
+	} else if recovering && legacy.observe(state) {
+		m.startMonitorGoroutine(sb.Metadata, make(chan struct{}))
 	}
 	if sb.Status != nil {
 		return sb.Status.UpdateSync(func(s Status) (Status, error) {

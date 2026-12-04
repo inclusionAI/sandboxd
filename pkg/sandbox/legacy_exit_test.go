@@ -189,3 +189,45 @@ func TestLegacyExitRetainsRunningAcrossCheckpointFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyExitArmsMonitorBeforeWritingRunningCheckpoint(t *testing.T) {
+	const id = "sbox-legacy-slow-write"
+	root := t.TempDir()
+	h := &upgradeWaitHandler{listErr: errors.New("owner offline")}
+	h.wait = func(ctx context.Context) (svc.Exit, error) {
+		<-ctx.Done()
+		return svc.Exit{}, ctx.Err()
+	}
+	handlers := cmap.New[svc.Handler]()
+	handlers.Set("kata", h)
+	path := legacyExitFixture(t, root, id, "kata", handlers)
+	m, err := NewManager(root, handlers, make(chan bool, 1), nil, 10)
+	require.NoError(t, err)
+	t.Cleanup(m.Stop)
+	sb, err := m.Get(id)
+	require.NoError(t, err)
+	h.listErr = nil
+	h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusRunning}}
+	finished := make(chan struct{})
+	func() {
+		// Pause monitor registration. A slow checkpoint must only be allowed
+		// to start after registration, so an exit during disk I/O is observable.
+		m.lifecycleMu.Lock()
+		defer m.lifecycleMu.Unlock()
+		go func() {
+			defer close(finished)
+			m.housekeeping()
+		}()
+		require.Eventually(t, func() bool {
+			return sb.Status.Get().State() == api.SandboxState_SANDBOX_STATE_RUNNING
+		}, 3*time.Second, 5*time.Millisecond)
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var disk Status
+		require.NoError(t, disk.decode(raw))
+		require.True(t, disk.ambiguousLegacyExit(), "checkpoint started before monitor registration")
+	}()
+	<-finished
+	require.True(t, m.monitorStopChan.Has(id))
+	require.NoError(t, sb.Status.Get().legacyWaitErr)
+}
