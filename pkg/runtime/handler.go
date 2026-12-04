@@ -34,6 +34,11 @@ type Handler interface {
 	Wait(context.Context, string) (Exit, error)
 }
 
+// ErrCheckpointSourceStopPending means a complete checkpoint is already sealed,
+// but the runtime could not confirm termination of the non-live source. The
+// caller owns the checkpoint and may retry source termination through Delete.
+var ErrCheckpointSourceStopPending = errors.New("checkpoint sealed, source stop unconfirmed")
+
 // CheckpointHandler is an optional capability implemented by runtimes that
 // can save and restore caller-owned checkpoint artifacts.
 type CheckpointHandler interface {

@@ -1314,6 +1314,19 @@ run_firecracker_stopped_checkpoint_check() {
     socket_dir="$(dirname "${socket}")"
     pid="$(jq -er '.pid' "${state}")"
     [ -S "${socket}" ] || fail "source virtio-fs socket is missing"
+    # Keep the live process and its socket intact while its identity is unreadable.
+    (
+        local identity="/proc/${pid}/cmdline" delete_error
+        mount --bind /dev/null "${identity}"
+        trap 'umount "${identity}"' EXIT
+        if delete_error="$(sbox_cmd delete "${source}" 2>&1)"; then
+            fail "Delete succeeded with an unreadable source identity"
+        fi
+        [[ "${delete_error}" == *Unavailable* && "${delete_error}" == *"${identity}"* ]] ||
+            fail "unexpected source identity error: ${delete_error}"
+        kill -0 "${pid}"
+        jq -e '.exited != true' "${state}" >/dev/null
+    )
     sbox_cmd exec "${source}" /bin/sh -c 'echo stopped-checkpoint >/tmp/checkpoint-marker'
     (
         mount --bind "${socket_dir}" "${socket_dir}"

@@ -26,7 +26,6 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -869,7 +868,7 @@ func (handler *Handler) Start(
 			return
 		}
 		instance.markDeleting()
-		retErr = errors.Join(retErr, handler.stopInstance(instance, true))
+		retErr = errors.Join(retErr, handler.stopInstance(instance))
 		handler.mu.Lock()
 		delete(handler.instances, startConfig.ID)
 		handler.mu.Unlock()
@@ -1136,9 +1135,8 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 	}
 	instance.operationMu.Lock()
 	defer instance.operationMu.Unlock()
-	instance.markDeleting()
 	state := instance.snapshot()
-	if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+	if running, _ := state.vmm(handler.binary).running(); running {
 		shutdownCtx, cancel := context.WithTimeout(
 			context.WithoutCancel(ctx),
 			500*time.Millisecond,
@@ -1154,7 +1152,11 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 			logrus.Debugf("firecracker: guest shutdown %s: %v", sandboxID, err)
 		}
 	}
-	if err := handler.stopInstance(instance, false); err != nil {
+	if err := handler.stopVMM(ctx, instance, firecrackerShutdownTimeout); err != nil {
+		return err
+	}
+	instance.markDeleting()
+	if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
 		return err
 	}
 	// Both external directories can be cleaned independently. A retry,
@@ -1244,9 +1246,17 @@ func (handler *Handler) List(ctx context.Context) ([]*runtimecore.State, error) 
 	for _, instance := range instances {
 		state := instance.snapshot()
 		status := runtimecore.SandboxStatusRunning
-		if state.Exited ||
-			!firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+		if state.Exited {
 			status = runtimecore.SandboxStatusExited
+		} else {
+			running, err := state.vmm(handler.binary).running()
+			if err != nil {
+				result = append(result, runtimecore.UnknownState(state.ID, err))
+				continue
+			}
+			if !running {
+				status = runtimecore.SandboxStatusExited
+			}
 		}
 		result = append(result, &runtimecore.State{
 			ID:             state.ID,
@@ -1326,7 +1336,10 @@ func (handler *Handler) lookupInstanceLocked(sandboxID string) (*firecrackerInst
 	if err := handler.validatePersistedState(sandboxID, bundlePath, state); err != nil {
 		return nil, err
 	}
-	instance = handler.recoverState(state)
+	instance, err = handler.recoverState(state)
+	if err != nil {
+		return nil, err
+	}
 	handler.mu.Lock()
 	handler.instances[sandboxID] = instance
 	handler.mu.Unlock()
@@ -1376,15 +1389,14 @@ func (handler *Handler) waitVirtioFS(
 	default:
 	}
 	state := instance.snapshot()
-	if !firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
-		return
-	}
 	logrus.Errorf(
 		"firecracker: virtiofsd for sandbox %s exited unexpectedly: %v",
 		state.ID,
 		err,
 	)
-	_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL)
+	if err := state.vmm(handler.binary).waitForExit(context.Background(), syscall.SIGKILL, time.Second); err != nil {
+		logrus.Warnf("firecracker: stop sandbox %s after virtiofsd exit: %v", state.ID, err)
+	}
 }
 
 func (handler *Handler) waitGuest(
@@ -1430,76 +1442,26 @@ func (handler *Handler) waitGuest(
 }
 
 func (handler *Handler) stopAfterExit(instance *firecrackerInstance) {
-	if err := instance.withActiveArtifacts(func() error { return handler.stopInstance(instance, true) }); err != nil {
+	if err := instance.withActiveArtifacts(func() error { return handler.stopInstance(instance) }); err != nil {
 		logrus.Warnf("firecracker: stop exited sandbox %s: %v", instance.snapshot().ID, err)
 	}
 }
 
-func (handler *Handler) stopInstance(
-	instance *firecrackerInstance,
-	force bool,
-) error {
+func (handler *Handler) stopVMM(ctx context.Context, instance *firecrackerInstance, grace time.Duration) error {
 	state := instance.snapshot()
-	if !firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+	vmm := state.vmm(handler.binary)
+	if running, err := vmm.running(); err == nil && !running {
 		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: state.ExitCode, Source: runtimecore.ExitFromRuntimeStop})
-	} else if err := handler.stopVMM(state, force); err != nil {
+		return nil
+	}
+	return vmm.stop(ctx, grace)
+}
+
+func (handler *Handler) stopInstance(instance *firecrackerInstance) error {
+	if err := handler.stopVMM(context.Background(), instance, 0); err != nil {
 		return err
 	}
-	return cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath)
-}
-
-func (handler *Handler) stopVMM(state firecrackerPersistedState, force bool) error {
-	if !force && waitFirecrackerProcess(state, handler.binary, firecrackerShutdownTimeout) {
-		return nil
-	}
-	_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGTERM)
-	if waitFirecrackerProcess(state, handler.binary, 500*time.Millisecond) {
-		return nil
-	}
-	if err := signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("kill Firecracker VMM pid %d: %w", state.PID, err)
-	}
-	if !waitFirecrackerProcess(state, handler.binary, time.Second) {
-		return fmt.Errorf("Firecracker VMM pid %d did not exit after SIGKILL: %w", state.PID, context.DeadlineExceeded)
-	}
-	return nil
-}
-
-func waitFirecrackerProcess(
-	state firecrackerPersistedState,
-	binary string,
-	timeout time.Duration,
-) bool {
-	deadline := time.Now().Add(timeout)
-	for {
-		if !firecrackerProcessMatches(
-			state.PID,
-			binary,
-			state.APIPath,
-			state.ID,
-		) {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-func signalFirecrackerProcess(
-	state firecrackerPersistedState,
-	binary string,
-	signal syscall.Signal,
-) error {
-	if !firecrackerProcessMatches(state.PID, binary, state.APIPath, state.ID) {
-		return nil
-	}
-	group, err := syscall.Getpgid(state.PID)
-	if err == nil && group == state.PID {
-		return syscall.Kill(-state.PID, signal)
-	}
-	return syscall.Kill(state.PID, signal)
+	return cleanupFirecrackerVirtioFS(instance.snapshot().VirtioFS, handler.virtiofsdPath)
 }
 
 func firecrackerHostExitCode(err error) int {
@@ -1630,7 +1592,7 @@ func (handler *Handler) recoverInstances(ctx context.Context) ([]*runtimecore.St
 
 func (handler *Handler) recoverState(
 	state firecrackerPersistedState,
-) *firecrackerInstance {
+) (*firecrackerInstance, error) {
 	instance := &firecrackerInstance{state: state, done: make(chan struct{})}
 	if state.Exited {
 		exitTime, _ := time.Parse(time.RFC3339Nano, state.ExitedAt)
@@ -1643,21 +1605,16 @@ func (handler *Handler) recoverState(
 			source = runtimecore.ExitFromUnknown
 		}
 		instance.finish(runtimecore.Exit{ExitedAt: exitTime, ExitCode: state.ExitCode, Source: source})
-		if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
-			go handler.stopAfterExit(instance)
-		} else if err := cleanupFirecrackerVirtioFS(
-			state.VirtioFS,
-			handler.virtiofsdPath,
-		); err != nil {
-			logrus.Warnf("firecracker: clean exited virtio-fs for %s: %v", state.ID, err)
-		}
-		return instance
+		go handler.stopAfterExit(instance)
+		return instance, nil
 	}
-	if !firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
-		if err := cleanupFirecrackerVirtioFS(
-			state.VirtioFS,
-			handler.virtiofsdPath,
-		); err != nil {
+	vmm := state.vmm(handler.binary)
+	running, err := vmm.running()
+	if err != nil {
+		return nil, err
+	}
+	if !running {
+		if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
 			logrus.Warnf("firecracker: clean orphaned virtio-fs for %s: %v", state.ID, err)
 		}
 		exitTime, _ := time.Parse(time.RFC3339Nano, state.ExitedAt)
@@ -1665,45 +1622,28 @@ func (handler *Handler) recoverState(
 			exitTime = time.Now()
 		}
 		instance.finish(runtimecore.Exit{ExitedAt: exitTime, ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop})
-		return instance
+		return instance, nil
 	}
-	if state.VirtioFS != nil &&
-		!firecrackerVirtioFSProcessMatches(state.VirtioFS, handler.virtiofsdPath) {
-		logrus.Warnf(
-			"firecracker: terminate sandbox %s because virtiofsd is unavailable",
-			state.ID,
-		)
-		_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL)
-		if err := cleanupFirecrackerVirtioFS(
-			state.VirtioFS,
-			handler.virtiofsdPath,
-		); err != nil {
-			logrus.Warnf("firecracker: clean missing virtio-fs for %s: %v", state.ID, err)
+	ready := state.Configured
+	if ready && state.VirtioFS != nil {
+		ready, err = state.VirtioFS.process(handler.virtiofsdPath).running()
+		if err != nil {
+			return nil, err
 		}
-		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop})
-		if err := handler.persistInstance(instance); err != nil {
-			logrus.Warnf("firecracker: persist missing virtiofsd state: %v", err)
-		}
-		return instance
 	}
-	if !state.Configured {
-		logrus.Warnf(
-			"firecracker: terminate incomplete sandbox %s pid=%d",
-			state.ID,
-			state.PID,
-		)
-		_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL)
-		if err := cleanupFirecrackerVirtioFS(
-			state.VirtioFS,
-			handler.virtiofsdPath,
-		); err != nil {
+	if !ready {
+		logrus.Warnf("firecracker: terminate incomplete sandbox %s pid=%d", state.ID, state.PID)
+		if err := vmm.waitForExit(context.Background(), syscall.SIGKILL, time.Second); err != nil {
+			return nil, err
+		}
+		if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
 			logrus.Warnf("firecracker: clean incomplete virtio-fs for %s: %v", state.ID, err)
 		}
 		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop})
 		if err := handler.persistInstance(instance); err != nil {
 			logrus.Warnf("firecracker: persist incomplete state: %v", err)
 		}
-		return instance
+		return instance, nil
 	}
 	// A daemon restart cannot know which generation the surviving VMM's
 	// dirty-page ledger is armed against: a checkpoint may have completed in
@@ -1725,7 +1665,7 @@ func (handler *Handler) recoverState(
 	go handler.waitGuest(instance)
 	go handler.monitorRecovered(instance)
 	logrus.Infof("firecracker: recovered sandbox %s pid=%d", state.ID, state.PID)
-	return instance
+	return instance, nil
 }
 
 func (handler *Handler) monitorRecovered(
@@ -1735,11 +1675,21 @@ func (handler *Handler) monitorRecovered(
 	defer ticker.Stop()
 	for range ticker.C {
 		state := instance.snapshot()
-		if state.VirtioFS != nil &&
-			!firecrackerVirtioFSProcessMatches(state.VirtioFS, handler.virtiofsdPath) {
-			_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL)
+		vmm := state.vmm(handler.binary)
+		running, err := vmm.running()
+		if err != nil {
+			continue
 		}
-		if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+		if running {
+			if state.VirtioFS != nil {
+				alive, err := state.VirtioFS.process(handler.virtiofsdPath).running()
+				if err == nil && !alive {
+					// Observe the VMM exit on the following poll.
+					if err := vmm.waitForExit(context.Background(), syscall.SIGKILL, time.Second); err != nil {
+						logrus.Warnf("firecracker: stop sandbox %s after virtiofsd exit: %v", state.ID, err)
+					}
+				}
+			}
 			continue
 		}
 		if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}) {
@@ -1754,53 +1704,6 @@ func (handler *Handler) monitorRecovered(
 		}
 		return
 	}
-}
-
-func firecrackerProcessMatches(pid int, binary, apiPath, id string) bool {
-	if pid <= 1 || syscall.Kill(pid, 0) != nil {
-		return false
-	}
-	stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-	if err != nil {
-		return false
-	}
-	closeParen := strings.LastIndexByte(string(stat), ')')
-	if closeParen < 0 || len(stat) <= closeParen+2 || stat[closeParen+2] == 'Z' {
-		return false
-	}
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
-	if err != nil || len(data) == 0 {
-		return false
-	}
-	arguments := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
-	if len(arguments) == 0 ||
-		filepath.Clean(arguments[0]) != filepath.Clean(binary) {
-		return false
-	}
-	executable, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
-	if err != nil {
-		return false
-	}
-	executable = strings.TrimSuffix(executable, " (deleted)")
-	if filepath.Clean(executable) != filepath.Clean(binary) {
-		return false
-	}
-	hasAPI := false
-	hasID := false
-	for index := 0; index < len(arguments); index++ {
-		switch {
-		case arguments[index] == "--api-sock" && index+1 < len(arguments):
-			hasAPI = filepath.Clean(arguments[index+1]) == filepath.Clean(apiPath)
-		case strings.HasPrefix(arguments[index], "--api-sock="):
-			hasAPI = filepath.Clean(strings.TrimPrefix(arguments[index], "--api-sock=")) ==
-				filepath.Clean(apiPath)
-		case arguments[index] == "--id" && index+1 < len(arguments):
-			hasID = arguments[index+1] == id
-		case strings.HasPrefix(arguments[index], "--id="):
-			hasID = strings.TrimPrefix(arguments[index], "--id=") == id
-		}
-	}
-	return hasAPI && hasID
 }
 
 func attachFirecrackerProcess(cgroupPath string, pid int) error {

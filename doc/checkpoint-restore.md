@@ -106,7 +106,7 @@ Runsc's per-execution host staging overlay first tries the Linux 5.10+ `volatile
 sync_output = true
 ```
 
-The server synchronizes every regular file and directory, including the capture root's parent directory entry, after the runtime finishes capture and before acknowledging the Checkpoint RPC. In runsc reflink mode this includes the cloned files and manifest under `filestores/`. Symlinks and special files are rejected. A synchronization failure fails the RPC and cleans partial output without deleting the source sandbox; it does not roll back the runtime's checkpoint operation, so callers must reconcile source state. The request deadline and cancellation are checked between filesystem operations; an in-flight operating-system `fsync` cannot be interrupted. This option relies on the configured filesystem's persistence contract and does not configure storage replication.
+The server synchronizes every regular file and directory, including the capture root's parent directory entry, after the runtime finishes capture and before acknowledging the Checkpoint RPC. In runsc reflink mode this includes the cloned files and manifest under `filestores/`. Symlinks and special files are rejected. A synchronization failure fails the RPC. When a sealed Firecracker checkpoint has an unconfirmed source stop, the server retains its output and lease. For other synchronization failures the server cleans partial output without deleting the source sandbox. This cleanup does not roll back the runtime's checkpoint operation, so callers must reconcile source state. The request deadline and cancellation are checked between filesystem operations; an in-flight operating-system `fsync` cannot be interrupted. This option relies on the configured filesystem's persistence contract and does not configure storage replication.
 
 ## runsc background restore
 
@@ -439,6 +439,10 @@ deletes the source through the normal sandbox API to release its metadata and
 resources.
 
 Firecracker confirms that the source VMM has stopped before returning a non-live checkpoint. Once the checkpoint RPC succeeds, `Restore` can use the artifact even if the VMM exit observer encountered a virtio-fs cleanup error. The source's `Delete` reports any remaining socket or staging-directory error and can be retried after the filesystem recovers, including after a sandboxd restart.
+
+During a non-live Firecracker capture, sandboxd retries transient failures reading the source process identity before sending a signal or recording its exit. If the snapshot is sealed and the source stop remains unconfirmed, the RPC returns `Unavailable` with the retained checkpoint directory and source ID. The source may still be paused. Restore the sealed directory into another sandbox, and retry `Delete` on the original ID when its identity can be verified. This also works after a sandboxd restart. A new Checkpoint request requires an empty destination.
+
+When output synchronization is enabled, sandboxd attempts the configured barrier on the retained checkpoint. If the barrier also fails, the error identifies the incomplete synchronization and the directory remains available for recovery. A canceled or expired request keeps its corresponding gRPC status.
 
 On cgroup-v1 hosts, source deletion removes each physical controller hierarchy once, including when controllers such as `net_cls` and `net_prio` share a mount. Already removed controller paths are skipped on retry, while the cgroup library still rejects removal of groups containing live processes. This prevents partial controller cleanup from leaving stale memory-controller entries that break later daemon recovery when their `pids.max` is absent.
 

@@ -56,7 +56,7 @@ func (handler *Handler) withCheckpointSnapshotMemoryCharge(
 		snapshot,
 		attachFirecrackerProcess,
 		func() error {
-			return handler.stopInstance(instance, true)
+			return handler.stopInstance(instance)
 		},
 	)
 }

@@ -41,7 +41,7 @@ func TestCheckpointHandoffLostACKKeepsNextFIFOBlocked(t *testing.T) {
 		{name: "capture_failure", snapshotFail: true, wantOutcome: "error", wantError: "create Firecracker Full snapshot"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			patches := gomonkey.ApplyFunc(firecrackerProcessMatches, func(int, string, string, string) bool { return true })
+			patches := gomonkey.ApplyFunc(processIdentity.running, func(processIdentity) (bool, error) { return true, nil })
 			defer patches.Reset()
 			patches.ApplyFunc((*Handler).withCheckpointSnapshotMemoryCharge, func(_ *Handler, _ string, _ *firecrackerInstance, _ firecrackerPersistedState, snapshot func() error) error {
 				return snapshot()

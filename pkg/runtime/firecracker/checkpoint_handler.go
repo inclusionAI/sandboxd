@@ -63,13 +63,22 @@ func (handler *Handler) Checkpoint(
 	instance.operationMu.Lock()
 	defer instance.operationMu.Unlock()
 	state := instance.snapshot()
-	if state.Exited || !state.Configured ||
-		!firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+	vmm := state.vmm(handler.binary)
+	running, err := vmm.running()
+	if err != nil {
+		return err
+	}
+	if state.Exited || !state.Configured || !running {
 		return fmt.Errorf("Firecracker sandbox %s is not running", sandboxID)
 	}
-	if state.VirtioFS != nil &&
-		!firecrackerVirtioFSProcessMatches(state.VirtioFS, handler.virtiofsdPath) {
-		return fmt.Errorf("Firecracker sandbox %s virtiofsd is not running", sandboxID)
+	if state.VirtioFS != nil {
+		alive, err := state.VirtioFS.process(handler.virtiofsdPath).running()
+		if err != nil {
+			return err
+		}
+		if !alive {
+			return fmt.Errorf("Firecracker sandbox %s virtiofsd is not running", sandboxID)
+		}
 	}
 	hasVirtioFS := state.VirtioFS != nil
 
@@ -191,8 +200,10 @@ func (handler *Handler) Checkpoint(
 	// next FIFO reader, so cleanup is only safe before that first attempt.
 	handoffReleaseAttempted := false
 	defer func() {
-		if retErr == nil || handoffReleaseAttempted ||
-			!firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
+		if retErr == nil || handoffReleaseAttempted || errors.Is(retErr, runtimecore.ErrCheckpointSourceStopPending) {
+			return
+		}
+		if running, err := vmm.running(); err != nil || !running {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(
@@ -363,7 +374,7 @@ func (handler *Handler) Checkpoint(
 	)
 
 	if !config.LeaveRunning {
-		return handler.finishCheckpointedSandbox(instance)
+		return handler.finishCheckpointedSandbox(ctx, instance)
 	}
 	if resumeErr != nil {
 		// The artifact is sealed and the base adopted; only the guest is
@@ -377,12 +388,12 @@ func (handler *Handler) Checkpoint(
 	return nil
 }
 
-func (handler *Handler) finishCheckpointedSandbox(instance *firecrackerInstance) error {
+func (handler *Handler) finishCheckpointedSandbox(ctx context.Context, instance *firecrackerInstance) error {
 	state := instance.snapshot()
 	// The checkpoint is sealed. Confirm the VMM has stopped. Its exit
 	// observer and the source's Delete own virtio-fs teardown.
-	if err := handler.stopVMM(state, true); err != nil {
-		return fmt.Errorf("stop checkpointed Firecracker sandbox %s: %w", state.ID, err)
+	if err := state.vmm(handler.binary).stop(ctx, 0); err != nil {
+		return fmt.Errorf("%w: stop Firecracker sandbox %s: %w", runtimecore.ErrCheckpointSourceStopPending, state.ID, err)
 	}
 	// If another observer saw the exit first, keep its result on disk too.
 	instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0, Source: runtimecore.ExitFromRuntimeStop})
@@ -1116,7 +1127,7 @@ func (handler *Handler) Restore(
 			return
 		}
 		instance.markDeleting()
-		retErr = errors.Join(retErr, handler.stopInstance(instance, true))
+		retErr = errors.Join(retErr, handler.stopInstance(instance))
 		handler.mu.Lock()
 		delete(handler.instances, startConfig.ID)
 		handler.mu.Unlock()

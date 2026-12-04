@@ -239,94 +239,32 @@ func startFirecrackerVirtioFS(
 }
 
 func stopFirecrackerVirtioFS(state *firecrackerVirtioFSState, binary string) error {
-	if state == nil || !firecrackerVirtioFSProcessMatches(state, binary) {
+	if state == nil {
 		return nil
 	}
-	_ = signalFirecrackerVirtioFS(state, binary, syscall.SIGTERM)
-	if waitFirecrackerVirtioFS(state, binary, 500*time.Millisecond) {
-		return nil
-	}
-	if err := signalFirecrackerVirtioFS(state, binary, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("kill virtiofsd pid %d: %w", state.PID, err)
-	}
-	if !waitFirecrackerVirtioFS(state, binary, time.Second) {
-		return fmt.Errorf("virtiofsd pid %d did not exit after SIGKILL: %w", state.PID, context.DeadlineExceeded)
-	}
-	return nil
+	return state.process(binary).stop(context.Background(), 0)
 }
 
-func waitFirecrackerVirtioFS(
-	state *firecrackerVirtioFSState,
-	binary string,
-	timeout time.Duration,
-) bool {
-	deadline := time.Now().Add(timeout)
-	for {
-		if !firecrackerVirtioFSProcessMatches(state, binary) {
-			return true
+func (state *firecrackerVirtioFSState) process(binary string) processIdentity {
+	return processIdentity{state.PID, func(executable string, arguments []string) (bool, error) {
+		if executable != filepath.Clean(binary) {
+			resolved, err := filepath.EvalSymlinks(binary)
+			if err != nil {
+				return false, err
+			}
+			if executable != filepath.Clean(resolved) {
+				return false, nil
+			}
 		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-func signalFirecrackerVirtioFS(
-	state *firecrackerVirtioFSState,
-	binary string,
-	signal syscall.Signal,
-) error {
-	if !firecrackerVirtioFSProcessMatches(state, binary) {
-		return nil
-	}
-	group, err := syscall.Getpgid(state.PID)
-	if err == nil && group == state.PID {
-		return syscall.Kill(-state.PID, signal)
-	}
-	return syscall.Kill(state.PID, signal)
-}
-
-func firecrackerVirtioFSProcessMatches(
-	state *firecrackerVirtioFSState,
-	binary string,
-) bool {
-	if state == nil || state.PID <= 1 || syscall.Kill(state.PID, 0) != nil {
-		return false
-	}
-	stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(state.PID), "stat"))
-	if err != nil {
-		return false
-	}
-	closeParen := strings.LastIndexByte(string(stat), ')')
-	if closeParen < 0 || len(stat) <= closeParen+2 || stat[closeParen+2] == 'Z' {
-		return false
-	}
-	executable, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(state.PID), "exe"))
-	if err != nil {
-		return false
-	}
-	resolvedBinary, err := filepath.EvalSymlinks(binary)
-	if err != nil {
-		resolvedBinary = binary
-	}
-	executable = strings.TrimSuffix(executable, " (deleted)")
-	if filepath.Clean(executable) != filepath.Clean(resolvedBinary) {
-		return false
-	}
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(state.PID), "cmdline"))
-	if err != nil || len(data) == 0 {
-		return false
-	}
-	arguments := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
-	return commandHasOption(arguments, "--socket-path", state.SocketPath) &&
-		commandHasOption(arguments, "--shared-dir", state.SharedDir) &&
-		commandHasOption(arguments, "--sandbox", "namespace") &&
-		commandHasOption(arguments, "--migration-mode", "find-paths") &&
-		commandHasOption(arguments, "--migration-on-error", "abort") &&
-		commandHasFlag(arguments, "--readonly") == !state.Writable &&
-		commandHasFlag(arguments, "--no-announce-submounts") &&
-		commandHasFlag(arguments, "--inode-file-handles=never")
+		return commandHasOption(arguments, "--socket-path", state.SocketPath) &&
+			commandHasOption(arguments, "--shared-dir", state.SharedDir) &&
+			commandHasOption(arguments, "--sandbox", "namespace") &&
+			commandHasOption(arguments, "--migration-mode", "find-paths") &&
+			commandHasOption(arguments, "--migration-on-error", "abort") &&
+			commandHasFlag(arguments, "--readonly") == !state.Writable &&
+			commandHasFlag(arguments, "--no-announce-submounts") &&
+			commandHasFlag(arguments, "--inode-file-handles=never"), nil
+	}}
 }
 
 func commandHasOption(arguments []string, option, value string) bool {

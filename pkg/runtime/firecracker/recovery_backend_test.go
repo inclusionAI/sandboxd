@@ -160,7 +160,8 @@ func TestRecoverFirecrackerExitSource(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Handler{}
-			instance := h.recoverState(tc.state)
+			instance, err := h.recoverState(tc.state)
+			require.NoError(t, err)
 			got := instance.result()
 			if got.ExitCode != 255 || got.Source != tc.want || instance.snapshot().ExitSource != tc.want {
 				t.Fatalf("recovered exit = %+v, want 255 from %q", got, tc.want)
