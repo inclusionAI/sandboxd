@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
@@ -316,6 +317,9 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 	if err != nil && !errors.Is(err, errord.ErrNotFound) {
 		metrics.RecordRuntimeCallResult("delete", "failed", c.Metadata.RuntimeHandler)
 		logrus.WithField(trace.ContextKeyTraceId, traceID).Errorf("runtime handler force delete sandbox failed: %v", err)
+		if errors.Is(err, syscall.EROFS) {
+			return errord.ToGRPCf(errord.ErrFailedPrecondition, "delete %s sandbox %s after restoring write access: %v", c.Metadata.RuntimeHandler, sandboxID, err)
+		}
 		return errord.ToGRPC(err)
 	}
 	metrics.RecordRuntimeCallResult("delete", "success", c.Metadata.RuntimeHandler)

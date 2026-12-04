@@ -47,6 +47,7 @@ import (
 const (
 	firecrackerArtifactsDir    = "firecracker"
 	firecrackerStateFilename   = "state.json"
+	firecrackerDeletingState   = "firecracker-deleting.json"
 	firecrackerAPISocket       = "api.sock"
 	firecrackerVsock           = firecrackerproto.HostAgentSocketName
 	firecrackerVirtioFSSocket  = "virtiofs.sock"
@@ -118,8 +119,10 @@ type firecrackerInstance struct {
 	done        chan struct{}
 	vmmExit     chan error
 	doneOnce    sync.Once
-	deleting    bool
 	operationMu sync.Mutex
+	// Serialize background filesystem operations with retirement and ID reuse.
+	artifactsMu sync.Mutex
+	deleting    bool
 }
 
 func (instance *firecrackerInstance) snapshot() firecrackerPersistedState {
@@ -129,9 +132,9 @@ func (instance *firecrackerInstance) snapshot() firecrackerPersistedState {
 }
 
 func (instance *firecrackerInstance) markDeleting() {
-	instance.mu.Lock()
+	instance.artifactsMu.Lock()
 	instance.deleting = true
-	instance.mu.Unlock()
+	instance.artifactsMu.Unlock()
 }
 
 func (instance *firecrackerInstance) markConfigured() {
@@ -208,10 +211,13 @@ func (instance *firecrackerInstance) result() runtimecore.Exit {
 	return instance.exit
 }
 
-func (instance *firecrackerInstance) shouldPersist() bool {
-	instance.mu.RLock()
-	defer instance.mu.RUnlock()
-	return !instance.deleting
+func (instance *firecrackerInstance) withActiveArtifacts(action func() error) error {
+	instance.artifactsMu.Lock()
+	defer instance.artifactsMu.Unlock()
+	if instance.deleting {
+		return nil
+	}
+	return action()
 }
 
 // Handler manages the Firecracker microVM lifecycle.
@@ -863,7 +869,7 @@ func (handler *Handler) Start(
 			return
 		}
 		instance.markDeleting()
-		handler.stopInstance(instance, true)
+		retErr = errors.Join(retErr, handler.stopInstance(instance, true))
 		handler.mu.Lock()
 		delete(handler.instances, startConfig.ID)
 		handler.mu.Unlock()
@@ -1148,19 +1154,43 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 			logrus.Debugf("firecracker: guest shutdown %s: %v", sandboxID, err)
 		}
 	}
-	handler.stopInstance(instance, false)
+	if err := handler.stopInstance(instance, false); err != nil {
+		return err
+	}
+	// Both external directories can be cleaned independently. A retry,
+	// including after restart, still needs the validated instance record.
+	if err := errors.Join(
+		handler.cleanupRuntimeDirectory(sandboxID, state.APIPath),
+		cleanupFirecrackerOverlay(handler.storageRoot, sandboxID),
+	); err != nil {
+		return err
+	}
+	if err := removeFirecrackerArtifacts(state.BundlePath); err != nil {
+		return fmt.Errorf("remove Firecracker artifacts for %s: %w", sandboxID, err)
+	}
 	handler.mu.Lock()
 	delete(handler.instances, sandboxID)
 	handler.mu.Unlock()
-	err = errors.Join(
-		os.RemoveAll(filepath.Join(state.BundlePath, firecrackerArtifactsDir)),
-		handler.cleanupRuntimeDirectory(sandboxID, state.APIPath),
-		cleanupFirecrackerOverlay(handler.storageRoot, sandboxID),
-	)
-	if err == nil {
-		handler.recovery.Forget(sandboxID)
+	handler.recovery.Forget(sandboxID)
+	return nil
+}
+
+// Keep the existing record outside the recursive removal. A restored bundle
+// may contain checkpoint files, any one of which can fail to unlink after
+// RemoveAll has already unlinked state.json.
+func removeFirecrackerArtifacts(bundle string) error {
+	dir := filepath.Join(bundle, firecrackerArtifactsDir)
+	pending := filepath.Join(bundle, firecrackerDeletingState)
+	if err := os.Rename(filepath.Join(dir, firecrackerStateFilename), pending); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return err
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.Remove(pending); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (handler *Handler) runtimeDirectory(sandboxID string) string {
@@ -1268,13 +1298,19 @@ func (handler *Handler) lookupInstanceLocked(sandboxID string) (*firecrackerInst
 	if owner != handler.runtimeName && !(owner == "" && handler.runtimeName == config.RuntimeNameFirecracker) {
 		return nil, fmt.Errorf("sandbox %s belongs to runtime %q: %w", sandboxID, owner, os.ErrNotExist)
 	}
-	state, err := readFirecrackerState(bundlePath)
+	state, err := readFirecrackerState(filepath.Join(bundlePath, firecrackerArtifactsDir, firecrackerStateFilename))
 	if errors.Is(err, os.ErrNotExist) {
 		socket := filepath.Join(handler.runtimeDirectory(sandboxID), firecrackerAPISocket)
 		if _, statErr := os.Stat(socket); statErr == nil {
 			return nil, fmt.Errorf("Firecracker API socket exists but the state file is missing for %s", sandboxID)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return nil, statErr
+		}
+		// The external directories were already removed before staging this
+		// record. It cannot establish ownership of a newly appeared socket.
+		pending, pendingErr := readFirecrackerState(filepath.Join(bundlePath, firecrackerDeletingState))
+		if !errors.Is(pendingErr, os.ErrNotExist) {
+			state, err = pending, pendingErr
 		}
 	}
 	if err != nil {
@@ -1304,7 +1340,9 @@ func (handler *Handler) waitCommand(
 		instance.vmmExit <- exitErr
 	}
 	state := instance.snapshot()
-	if cleanupErr := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); cleanupErr != nil {
+	if cleanupErr := instance.withActiveArtifacts(func() error {
+		return cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath)
+	}); cleanupErr != nil {
 		logrus.Warnf("firecracker: clean virtio-fs after VMM exit: %v", cleanupErr)
 	}
 	select {
@@ -1313,7 +1351,7 @@ func (handler *Handler) waitCommand(
 	case <-time.After(250 * time.Millisecond):
 	}
 	exit := runtimecore.Exit{ExitedAt: time.Now(), ExitCode: firecrackerHostExitCode(err), Source: runtimecore.ExitFromRuntimeStop}
-	if instance.finish(exit) && instance.shouldPersist() {
+	if instance.finish(exit) {
 		if persistErr := handler.persistInstance(instance); persistErr != nil {
 			logrus.Warnf("firecracker: persist exit state: %v", persistErr)
 		}
@@ -1372,7 +1410,7 @@ func (handler *Handler) waitGuest(
 		ExitedAt: time.Now(),
 		ExitCode: exitCode,
 		Source:   runtimecore.ExitFromProcess,
-	}) || !instance.shouldPersist() {
+	}) {
 		return
 	}
 	if err := handler.persistInstance(instance); err != nil {
@@ -1381,38 +1419,32 @@ func (handler *Handler) waitGuest(
 	}
 	// The agent remains guest PID 1 after the sandbox command exits. Stop the
 	// VMM once its exit status is durable so it cannot retain guest resources.
-	handler.stopInstance(instance, true)
+	handler.stopAfterExit(instance)
+}
+
+func (handler *Handler) stopAfterExit(instance *firecrackerInstance) {
+	if err := instance.withActiveArtifacts(func() error { return handler.stopInstance(instance, true) }); err != nil {
+		logrus.Warnf("firecracker: stop exited sandbox %s: %v", instance.snapshot().ID, err)
+	}
 }
 
 func (handler *Handler) stopInstance(
 	instance *firecrackerInstance,
 	force bool,
-) {
+) error {
 	state := instance.snapshot()
-	defer func() {
-		if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
-			logrus.Warnf("firecracker: clean virtio-fs for %s: %v", state.ID, err)
-		}
-	}()
 	if !firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
 		instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: state.ExitCode, Source: runtimecore.ExitFromRuntimeStop})
-		return
+	} else if force || !waitFirecrackerProcess(state, handler.binary, firecrackerShutdownTimeout) {
+		_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGTERM)
+		if !waitFirecrackerProcess(state, handler.binary, 500*time.Millisecond) {
+			_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL)
+			if !waitFirecrackerProcess(state, handler.binary, time.Second) {
+				return fmt.Errorf("Firecracker VMM pid %d did not exit after SIGKILL", state.PID)
+			}
+		}
 	}
-	if !force && waitFirecrackerProcess(
-		state,
-		handler.binary,
-		firecrackerShutdownTimeout,
-	) {
-		return
-	}
-	_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGTERM)
-	if waitFirecrackerProcess(state, handler.binary, 500*time.Millisecond) {
-		return
-	}
-	_ = signalFirecrackerProcess(state, handler.binary, syscall.SIGKILL)
-	if !waitFirecrackerProcess(state, handler.binary, time.Second) {
-		logrus.Warnf("firecracker: VMM pid %d did not exit after SIGKILL", state.PID)
-	}
+	return cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath)
 }
 
 func waitFirecrackerProcess(
@@ -1471,7 +1503,12 @@ func firecrackerHostExitCode(err error) int {
 func (handler *Handler) persistInstance(
 	instance *firecrackerInstance,
 ) error {
-	state := instance.snapshot()
+	return instance.withActiveArtifacts(func() error {
+		return writeFirecrackerState(instance.snapshot())
+	})
+}
+
+func writeFirecrackerState(state firecrackerPersistedState) error {
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -1487,12 +1524,7 @@ func (handler *Handler) persistInstance(
 	return nil
 }
 
-func readFirecrackerState(bundlePath string) (firecrackerPersistedState, error) {
-	path := filepath.Join(
-		bundlePath,
-		firecrackerArtifactsDir,
-		firecrackerStateFilename,
-	)
+func readFirecrackerState(path string) (firecrackerPersistedState, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return firecrackerPersistedState{}, err
@@ -1594,7 +1626,7 @@ func (handler *Handler) recoverState(
 		}
 		instance.finish(runtimecore.Exit{ExitedAt: exitTime, ExitCode: state.ExitCode, Source: source})
 		if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
-			go handler.stopInstance(instance, true)
+			go handler.stopAfterExit(instance)
 		} else if err := cleanupFirecrackerVirtioFS(
 			state.VirtioFS,
 			handler.virtiofsdPath,
@@ -1692,16 +1724,14 @@ func (handler *Handler) monitorRecovered(
 		if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
 			continue
 		}
-		if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}) &&
-			instance.shouldPersist() {
+		if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 255, Source: runtimecore.ExitFromRuntimeStop}) {
 			if err := handler.persistInstance(instance); err != nil {
 				logrus.Warnf("firecracker: persist recovered exit state: %v", err)
 			}
 		}
-		if err := cleanupFirecrackerVirtioFS(
-			state.VirtioFS,
-			handler.virtiofsdPath,
-		); err != nil {
+		if err := instance.withActiveArtifacts(func() error {
+			return cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath)
+		}); err != nil {
 			logrus.Warnf("firecracker: clean recovered virtio-fs for %s: %v", state.ID, err)
 		}
 		return

@@ -363,7 +363,7 @@ func (handler *Handler) Checkpoint(
 	)
 
 	if !config.LeaveRunning {
-		return handler.finishCheckpointedSandbox(instance, state, sandboxID)
+		return handler.finishCheckpointedSandbox(instance, sandboxID)
 	}
 	if resumeErr != nil {
 		// The artifact is sealed and the base adopted; only the guest is
@@ -379,14 +379,12 @@ func (handler *Handler) Checkpoint(
 
 func (handler *Handler) finishCheckpointedSandbox(
 	instance *firecrackerInstance,
-	state firecrackerPersistedState,
 	sandboxID string,
 ) error {
-	handler.stopInstance(instance, true)
-	if firecrackerProcessMatches(state.PID, handler.binary, state.APIPath, state.ID) {
-		return fmt.Errorf("stop Firecracker sandbox %s after checkpoint", sandboxID)
+	if err := handler.stopInstance(instance, true); err != nil {
+		return fmt.Errorf("stop checkpointed Firecracker sandbox %s: %w", sandboxID, err)
 	}
-	if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0, Source: runtimecore.ExitFromRuntimeStop}) && instance.shouldPersist() {
+	if instance.finish(runtimecore.Exit{ExitedAt: time.Now(), ExitCode: 0, Source: runtimecore.ExitFromRuntimeStop}) {
 		if err := handler.persistInstance(instance); err != nil {
 			logrus.Warnf("firecracker: persist checkpoint exit state for %s: %v", sandboxID, err)
 		}
@@ -1118,7 +1116,7 @@ func (handler *Handler) Restore(
 			return
 		}
 		instance.markDeleting()
-		handler.stopInstance(instance, true)
+		retErr = errors.Join(retErr, handler.stopInstance(instance, true))
 		handler.mu.Lock()
 		delete(handler.instances, startConfig.ID)
 		handler.mu.Unlock()

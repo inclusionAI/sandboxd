@@ -2501,7 +2501,30 @@ run_firecracker_checks() {
         fail "VMM PID ${vmm_pid} does not belong to ${SANDBOX_ID}"
     kill -KILL "${vmm_pid}"
     assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 137
+    # A killed VMM leaves its API socket behind. Keep the read-only mount
+    # across a daemon restart so only the durable record can drive the retry.
+    local bundle="${SANDBOXD_ROOT}/containers/${SANDBOX_ID}"
+    local state="${bundle}/firecracker/state.json"
+    local socket_path socket_dir delete_error
+    socket_path="$(jq -er .api_path "${state}")"
+    socket_dir="$(dirname "${socket_path}")"
+    [ -S "${socket_path}" ] || fail "stopped Firecracker API socket is missing"
+    mount --bind "${socket_dir}" "${socket_dir}"
+    mount -o remount,bind,ro "${socket_dir}"
+    if delete_error="$(sbox_cmd delete "${SANDBOX_ID}" 2>&1)"; then
+        fail "sbox delete reported success with a read-only Firecracker socket directory"
+    fi
+    [[ "${delete_error}" == *"code = FailedPrecondition"* && "${delete_error}" == *"${socket_dir}"* && "${delete_error}" == *"read-only file system"* ]] ||
+        fail "unexpected Firecracker delete error: ${delete_error}"
+    [ -s "${state}" ] || fail "failed Firecracker delete lost its state"
+    crash_sandboxd
+    start_sandboxd
+    umount "${socket_dir}"
+    touch "${socket_dir}/write-probe"
+    rm "${socket_dir}/write-probe"
     sbox_cmd delete "${SANDBOX_ID}"
+    [ ! -e "${socket_dir}" ] && [ ! -e "${bundle}" ] || fail "Firecracker delete retry left runtime files"
+    log "Firecracker delete retry after restoring write access and restarting sandboxd succeeded"
     SANDBOX_ID=""
     [ ! -e "${FILESTORE}/.firecracker/${readonly_root_id}" ] || \
         fail "Firecracker read-only writable layer leaked after delete"

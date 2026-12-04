@@ -238,16 +238,19 @@ func startFirecrackerVirtioFS(
 	}
 }
 
-func stopFirecrackerVirtioFS(state *firecrackerVirtioFSState, binary string) {
+func stopFirecrackerVirtioFS(state *firecrackerVirtioFSState, binary string) error {
 	if state == nil || !firecrackerVirtioFSProcessMatches(state, binary) {
-		return
+		return nil
 	}
 	_ = signalFirecrackerVirtioFS(state, binary, syscall.SIGTERM)
 	if waitFirecrackerVirtioFS(state, binary, 500*time.Millisecond) {
-		return
+		return nil
 	}
 	_ = signalFirecrackerVirtioFS(state, binary, syscall.SIGKILL)
-	_ = waitFirecrackerVirtioFS(state, binary, time.Second)
+	if !waitFirecrackerVirtioFS(state, binary, time.Second) {
+		return fmt.Errorf("virtiofsd pid %d did not exit after SIGKILL", state.PID)
+	}
+	return nil
 }
 
 func waitFirecrackerVirtioFS(
@@ -357,7 +360,9 @@ func cleanupFirecrackerVirtioFS(state *firecrackerVirtioFSState, binary string) 
 	if state == nil {
 		return nil
 	}
-	stopFirecrackerVirtioFS(state, binary)
+	if err := stopFirecrackerVirtioFS(state, binary); err != nil {
+		return err
+	}
 	unmountErr := unmountFirecrackerVirtioFSShared(state.SharedDir)
 	var removeErr error
 	if unmountErr == nil {
