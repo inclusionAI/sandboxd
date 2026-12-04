@@ -1179,15 +1179,22 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 // may contain checkpoint files, any one of which can fail to unlink after
 // RemoveAll has already unlinked state.json.
 func removeFirecrackerArtifacts(bundle string) error {
-	dir := filepath.Join(bundle, firecrackerArtifactsDir)
-	pending := filepath.Join(bundle, firecrackerDeletingState)
-	if err := os.Rename(filepath.Join(dir, firecrackerStateFilename), pending); err != nil && !errors.Is(err, os.ErrNotExist) {
+	root, err := os.OpenRoot(bundle)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	defer root.Close()
+	statePath := filepath.Join(firecrackerArtifactsDir, firecrackerStateFilename)
+	if err := root.Rename(statePath, firecrackerDeletingState); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Remove(pending); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.RemoveAll(firecrackerArtifactsDir); err != nil {
+		return err
+	}
+	if err := root.Remove(firecrackerDeletingState); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
