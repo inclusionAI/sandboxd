@@ -1302,8 +1302,61 @@ run_checkpoint_restore_check() {
         start_sandboxd
         assert_inspected_exit "${SANDBOX_ID}" SANDBOX_EXIT_REASON_RUNTIME_STOPPED 137
     fi
+    if [[ "$runtime" == firecracker && "$FIRECRACKER_CHECKPOINT_MODE" == incremental ]]; then
+        run_firecracker_unconfirmed_stop_check "$checkpoint_root" "$request_file"
+    fi
     sbox_cmd delete "${SANDBOX_ID}"
     SANDBOX_ID=""
+}
+
+# The incremental writer creates its memory file before pausing the guest.
+# Hold this VMM across that boundary so only the post-capture stop loses
+# identity, irrespective of scheduling or snapshot speed.
+run_firecracker_unconfirmed_stop_check() {
+    local root="$1" request="$2" source="$SANDBOX_ID" target=sbox-e2e-fc-unconfirmed-restore
+    local state="$SANDBOXD_ROOT/containers/$source/firecracker/state.json"
+    local pid identity output
+    pid="$(jq -er '.pid | select(. > 1)' "$state")"
+    identity="/proc/$pid/cmdline"
+    tr '\0' '\n' < "$identity" | grep -Fx -- "$source" >/dev/null || fail "unexpected Firecracker PID $pid"
+    mkdir -p "$root"
+    output="$root/checkpoint.log"
+    sbox_cmd exec "$source" /bin/sh -c 'echo retained-after-stop >/tmp/stop-proof'
+    checkpoint-restore --action checkpoint --socket "$SOCKET" --sandbox-id "$source" \
+        --checkpoint-dir "$root/base" --snapshot-type Full --leave-running=true
+    (
+        kill -STOP "$pid"
+        trap 'kill -CONT "$pid" 2>/dev/null || true' EXIT
+        checkpoint-restore --action checkpoint --socket "$SOCKET" --sandbox-id "$source" \
+            --checkpoint-dir "$root/retained" --snapshot-type SoftDirty --leave-running=false >"$output" 2>&1 &
+        local rpc=$!
+        for ((i=0; i<500; i++)); do
+            [[ ! -e "$root/retained/memory" ]] || break
+            kill -0 "$rpc" 2>/dev/null || break
+            sleep 0.02
+        done
+        [[ -e "$root/retained/memory" ]] || fail "checkpoint did not reach memory layout"
+        mount --bind /dev/null "$identity"
+        trap 'umount "$identity"; kill -CONT "$pid" 2>/dev/null || true' EXIT
+        kill -CONT "$pid"
+        trap 'umount "$identity"' EXIT
+        if wait "$rpc"; then fail "checkpoint acknowledged an unconfirmed source stop"; fi
+        grep -F 'Unavailable' "$output" >/dev/null && grep -F "sealed checkpoint retained at $root/retained" "$output" >/dev/null ||
+            { cat "$output" >&2; fail "unexpected sealed checkpoint error"; }
+        kill -0 "$pid"
+        jq -e '.exited != true' "$state" >/dev/null
+        local restored
+        restored="$(checkpoint-restore --action restore --socket "$SOCKET" --request-file "$request" \
+            --target-id "$target" --checkpoint-dir "$root/retained")"
+        assert_eq "$restored" "$target" "retained Firecracker checkpoint target"
+        wait_for_exec_output "$target" retained-after-stop /bin/cat /tmp/stop-proof
+        sbox_cmd exec "$target" /bin/sh -c 'test ! -e /var/checkpoint-restarted'
+    )
+    sbox_cmd delete "$source"
+    wait_for_process_exit "$pid" "source after Delete retry"
+    SANDBOX_ID="$target"
+    rm -r -- "$root"
+    log "restored sealed Firecracker checkpoint while source identity was unreadable"
 }
 
 run_firecracker_stopped_checkpoint_check() {

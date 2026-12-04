@@ -28,6 +28,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -194,9 +195,21 @@ func TestCheckpointRetainsSealedOutputWhenSourceStopPending(t *testing.T) {
 			require.ErrorContains(t, err, "sealed checkpoint retained at "+directory)
 			require.ErrorContains(t, err, "retry Delete for source "+id)
 			require.ErrorContains(t, err, "unreadable process identity")
+			details := status.Convert(err).Details()
+			require.Len(t, details, 1)
+			info, ok := details[0].(*errdetails.ErrorInfo)
+			require.True(t, ok)
+			require.Equal(t, "CHECKPOINT_SOURCE_STOP_UNCONFIRMED", info.Reason)
+			require.Equal(t, runtime.SandboxService_ServiceDesc.ServiceName, info.Domain)
+			syncState := "disabled"
+			if tc.sync {
+				syncState = "complete"
+			}
 			if tc.badSync || tc.cancel {
 				require.ErrorContains(t, err, "output synchronization incomplete")
+				syncState = "incomplete"
 			}
+			require.Equal(t, map[string]string{"sandbox_id": id, "checkpoint_dir": directory, "output_sync": syncState}, info.Metadata)
 			data, err := os.ReadFile(filepath.Join(directory, "manifest.json"))
 			require.NoError(t, err)
 			require.Equal(t, "sealed", string(data))
