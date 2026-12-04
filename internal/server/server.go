@@ -1845,14 +1845,17 @@ func (h *sandboxService) Wait(ctx context.Context, request *runtime.WaitRequest)
 	// sandbox monitor goroutine in sandbox.Manager.__startMonitor).
 	// This avoids a second runc/runsc Wait and gives a consistent
 	// happens-before edge for any state derived from the exit, e.g. the
-	// OOM-kill reason embedded in WaitResponse.Message below.
+	// OOM-kill reason reported to clients.
 	s, err := h.sandboxManager.WaitForExit(ctx, request.ID)
 	if err != nil {
 		return new(runtime.WaitResponse), errord.ToGRPC(err)
 	}
 	resp := &runtime.WaitResponse{ExitCode: s.ExitCode}
+	reason := "exited"
 	if s.OOMKilled {
+		reason = "oom_killed"
 		resp.Message = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"
 	}
+	_ = grpc.SetHeader(ctx, metadata.Pairs("sandboxd-exit-reason", reason))
 	return resp, nil
 }

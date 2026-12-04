@@ -124,6 +124,8 @@ Delete calls for one sandbox share cleanup independently of caller cancellation.
 
 Runc checks creation cancellation before allocating runtime state and again after OCI/rootfs preparation, so a late image result does not start a shim after the create deadline. A cancelled create cannot become ready merely because an init PID marker arrived. When runc confirms that a container does not exist, deletion also removes an empty directory left before `state.json` was written. It never recursively deletes nonempty state or follows a state-directory symlink; those conditions remain visible cleanup errors. Container-absence and stopped-state classification requires a normally exited, nonzero runc process with empty stdout and an exact known stderr diagnostic, either bare or in a single error/fatal logrus text or JSON record. Signal termination, extra diagnostics, phrases embedded in filesystem paths, executable launch failures and context expiry remain errors. Failed runtime deletion preserves the shim, rootfs, mounts, private storage and server metadata/resource ownership for a later deletion attempt. Filesystem teardown also retains private storage until preceding unmounts succeed. This applies to explicit deletion and orphan reconciliation.
 
+Successful gRPC `Wait` responses carry the `sandboxd-exit-reason` response header. Its values are `oom_killed` when the persisted sandbox record contains kernel OOM evidence and `exited` for other observed exits. Clients should preserve the exit code independently. Older servers can omit the header.
+
 ## Pooled TAP lifecycle
 
 Runsc, Kata, and Firecracker consume the same interface cache. Each cache entry

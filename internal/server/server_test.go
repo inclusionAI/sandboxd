@@ -45,7 +45,9 @@ import (
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -182,15 +184,35 @@ func TestWait_NotFound(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestWaitReportsPersistedOOM(t *testing.T) {
-	s := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
-	const id = "sbox-oom-wait-response"
-	storeSandboxForDelete(t, s, id)
-	assert.NoError(t, s.sandboxManager.SetExit(id, 137, time.Now().Format(time.RFC3339Nano), true))
-	resp, err := s.Wait(context.Background(), &runtime.WaitRequest{ID: id})
-	assert.NoError(t, err)
-	assert.Equal(t, int32(137), resp.ExitCode)
-	assert.Contains(t, resp.Message, "oom-killed")
+type waitHeaders struct {
+	grpc.ServerTransportStream
+	header metadata.MD
+}
+
+func (s *waitHeaders) SetHeader(md metadata.MD) error {
+	s.header = metadata.Join(s.header, md)
+	return nil
+}
+
+func TestWaitReportsPersistedExitReason(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		oom    bool
+	}{{"exited", false}, {"oom_killed", true}} {
+		t.Run(tc.reason, func(t *testing.T) {
+			s := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
+			const id = "sbox-wait-response"
+			storeSandboxForDelete(t, s, id)
+			require.NoError(t, s.sandboxManager.SetExit(id, 137, time.Now().Format(time.RFC3339Nano), tc.oom))
+			stream := &waitHeaders{}
+			ctx := grpc.NewContextWithServerTransportStream(context.Background(), stream)
+			resp, err := s.Wait(ctx, &runtime.WaitRequest{ID: id})
+			require.NoError(t, err)
+			assert.Equal(t, int32(137), resp.ExitCode)
+			assert.Equal(t, []string{tc.reason}, stream.header.Get("sandboxd-exit-reason"))
+			assert.Equal(t, tc.oom, strings.Contains(resp.Message, "oom-killed"))
+		})
+	}
 }
 
 func TestResetMetadataIfResourceStateIncompatible_RemovesLegacyResourceState(t *testing.T) {
