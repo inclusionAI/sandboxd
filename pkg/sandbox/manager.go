@@ -221,8 +221,25 @@ func (m *Manager) syncEvent(event Event) {
 	}
 }
 
-// StoreMetadata store all sandbox metadata to disk.
+// StoreMetadata persists and publishes a sandbox under the status lock.
 func (m *Manager) StoreMetadata(id string, data *runtime.SandboxMetadata) error {
+	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
+	defer unlock()
+	if err := m.persistMetadata(id, data); err != nil {
+		return err
+	}
+	return m.trackPersistedSandbox(id)
+}
+
+// PersistMetadata writes recovery metadata without publishing an in-flight Start.
+func (m *Manager) PersistMetadata(id string, data *runtime.SandboxMetadata) error {
+	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
+	defer unlock()
+	return m.persistMetadata(id, data)
+}
+
+// The caller holds the sandbox's status lock.
+func (m *Manager) persistMetadata(id string, data *runtime.SandboxMetadata) error {
 	if data == nil || data.ID != id {
 		return fmt.Errorf("sandbox metadata ID does not match %q", id)
 	}
@@ -230,10 +247,6 @@ func (m *Manager) StoreMetadata(id string, data *runtime.SandboxMetadata) error 
 	if err != nil {
 		return fmt.Errorf("resolve sandbox %q root: %w", id, err)
 	}
-	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
-	defer unlock()
-	start := time.Now()
-
 	if _, err := os.Stat(sandboxRoot); os.IsNotExist(err) {
 		if err := os.MkdirAll(sandboxRoot, 0755); err != nil {
 			return fmt.Errorf("create sandbox root %s: %w", sandboxRoot, err)
@@ -244,21 +257,35 @@ func (m *Manager) StoreMetadata(id string, data *runtime.SandboxMetadata) error 
 	if err != nil {
 		return fmt.Errorf("marshal sandbox metadata %s: %w", data.ID, err)
 	}
-
 	if err := util.AtomicWriteFile(dataFile, bytes, 0600); err != nil {
 		return fmt.Errorf("save sandbox metadata %s: %w", data.ID, err)
 	}
+	return nil
+}
+
+// TrackPersistedSandbox makes persisted recovery state available to Delete.
+func (m *Manager) TrackPersistedSandbox(id string) error {
+	unlock, _ := m.statusLocks.Acquire(context.Background(), id)
+	defer unlock()
+	return m.trackPersistedSandbox(id)
+}
+
+// The caller holds the sandbox's status lock.
+func (m *Manager) trackPersistedSandbox(id string) error {
+	sandboxRoot, err := util.JoinWithinRoot(m.root, id)
+	if err != nil {
+		return err
+	}
 	stored, err := m.loadSandbox(sandboxRoot)
 	if err != nil {
-		return fmt.Errorf("load stored sandbox metadata %s: %w", data.ID, err)
+		return fmt.Errorf("load stored sandbox metadata %s: %w", id, err)
 	}
 	if existing, ok := m.sandboxes.Get(id); ok {
 		stored.Status, stored.oomEvent = existing.Status, existing.oomEvent
 	} else {
 		m.bindOOM(stored)
 	}
-	m.sandboxes.Set(data.ID, stored)
-	logrus.Debugf("store sandbox %s metadata success, cost %v", data.ID, time.Since(start).String())
+	m.sandboxes.Set(id, stored)
 	return nil
 }
 

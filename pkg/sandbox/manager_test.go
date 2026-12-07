@@ -319,10 +319,28 @@ func TestStoreMetadata(t *testing.T) {
 		RuntimeHandler: "runsc",
 	}
 
-	assert.NoError(t, m.StoreMetadata(metadata.ID, metadata))
-
+	assert.NoError(t, m.PersistMetadata(metadata.ID, metadata))
+	assert.False(t, m.sandboxes.Has(metadata.ID), "in-flight metadata must not be published")
+	assert.NoError(t, m.TrackPersistedSandbox(metadata.ID))
+	sb, ok := m.sandboxes.Get(metadata.ID)
+	if !assert.True(t, ok) {
+		return
+	}
+	status := sb.Status
+	oom := make(chan struct{})
+	sb.oomEvent = oom
+	for _, publish := range []func() error{
+		func() error { return m.StoreMetadata(metadata.ID, metadata) },
+		func() error { return m.TrackPersistedSandbox(metadata.ID) },
+	} {
+		assert.NoError(t, publish())
+		current, ok := m.sandboxes.Get(metadata.ID)
+		if assert.True(t, ok) {
+			assert.Same(t, status, current.Status, "metadata updates must retain exit status identity")
+			assert.Equal(t, (<-chan struct{})(oom), current.oomEvent)
+		}
+	}
 	assert.Equal(t, 1, m.sandboxes.Count())
-	assert.True(t, m.sandboxes.Has(metadata.ID))
 }
 
 func TestStoreMetadataReturnsPersistenceFailure(t *testing.T) {
