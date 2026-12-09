@@ -96,6 +96,8 @@ background_restore = false
 # supporting FICLONE for the runtime's mount namespaces. See checkpoint-restore.md.
 # Experimental "incremental" uses local XFS and a shared JuiceFS generation directory.
 checkpoint_mode = "full"
+# Opt in to tenant-scoped CAS packs only with a shared cas_pool_dir.
+memory_cas_mode = "off"
 # Bypass the page cache for uncompressed checkpoint pages on storage supporting O_DIRECT.
 checkpoint_direct_io = false
 # Operator-owned create flags; omit to keep ["--net-raw=true"], or use [] for none.

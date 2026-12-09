@@ -16,8 +16,11 @@ package runsc
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -59,6 +62,87 @@ func TestMemoryDeltaRejectUnpublishedRestore(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0600))
 	}
 	c := NewClient("runsc", dir)
-	_, _, _, err := c.openRestoreFilesForTenant(filepath.Join(dir, checkpointImageName), "test")
+	_, err := c.openMemoryRestore(filepath.Join(dir, checkpointImageName), "test")
 	require.ErrorContains(t, err, "unpublished memory delta")
+}
+
+func TestTrackedRestoreGenerationWireContract(t *testing.T) {
+	root, out, pool := t.TempDir(), t.TempDir(), t.TempDir()
+	image := filepath.Join(out, checkpointImageName)
+	for _, file := range []string{image, filepath.Join(out, checkpointPagesMetadataName)} {
+		require.NoError(t, os.WriteFile(file, nil, 0600))
+	}
+	pages := filepath.Join(root, "captured")
+	data := make([]byte, casPageSize)
+	data[0] = 1
+	require.NoError(t, os.WriteFile(pages, data, 0600))
+	c := NewClientWithOptions("runsc", root, Options{CASPoolDir: pool, LazyDemandOnly: true})
+	refs, err := PublishMemoryPagesCAS(c.casCache, pool, "t", "s", pages, out, "none", 16)
+	require.NoError(t, err)
+	for _, generation := range []string{"", "generation-42"} {
+		refs.Memory.Generation = generation
+		_, err := mergeAndWriteCASRefs(out, refs.TenantHash, refs.Memory, nil)
+		require.NoError(t, err)
+		for _, tracked := range []bool{false, true} {
+			c.Options.MemoryDirtyTracking = tracked
+			opts, err := c.openMemoryRestore(image, "t")
+			require.NoError(t, err)
+			require.True(t, opts.Background)
+			require.True(t, opts.IndexedPages)
+			require.Equal(t, 1, opts.PagesPackCount)
+			files := opts.filePayload()
+			require.Len(t, files, 4)
+			require.Equal(t, filepath.Join(out, pagesIndexFileName), files[2].Name())
+			closeFiles(files)
+			wire, err := json.Marshal(opts)
+			require.NoError(t, err)
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(wire, &fields))
+			if tracked && generation != "" {
+				require.Equal(t, generation, fields["memory_generation"])
+			} else {
+				require.NotContains(t, fields, "memory_generation")
+			}
+		}
+	}
+}
+
+func TestTrackedCheckpointCLIContract(t *testing.T) {
+	root := t.TempDir()
+	binary, argv := filepath.Join(root, "runsc"), filepath.Join(root, "args")
+	t.Setenv("RUNSC_ARGS", argv)
+	const script = `#!/bin/sh
+printf '%s\n' "$@" > "$RUNSC_ARGS"
+case " $* " in *" checkpoint "*) exit 1 ;; esac
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0700))
+	c := NewClientWithOptions(binary, root, Options{
+		FilestoreDir: root, CASPoolDir: filepath.Join(root, "pool"), FilestoreFormat: "cas-indexed",
+		MemoryCASMode: "tenant_cas", MemoryDirtyTracking: true, LazyDemandOnly: true, IncrementalFilestores: true,
+	})
+	ctx := withCheckpointTenant(t.Context(), "t")
+	require.NoError(t, c.Create(ctx, StartArgs{ID: "src", BundleDir: root}))
+	data, err := os.ReadFile(argv)
+	require.NoError(t, err)
+	create := strings.Fields(string(data))
+	require.Contains(t, create[:slices.Index(create, "create")], "--restore-page-prefetch=none")
+
+	state, parent := c.generationState("src"), t.TempDir()
+	frozen := filepath.Join(state, "frozen-parent")
+	require.NoError(t, os.Mkdir(frozen, 0700))
+	tenant, err := TenantHash("t")
+	require.NoError(t, err)
+	_, err = mergeAndWriteCASRefs(parent, tenant, &CASMemoryRefs{Generation: "published-parent"}, nil)
+	require.NoError(t, err)
+	require.NoError(t, commitCASGeneration(state, frozen, parent))
+	require.ErrorContains(t, c.Checkpoint(ctx, "src", t.TempDir(), false, true), "freeze incremental capture")
+	data, err = os.ReadFile(argv)
+	require.NoError(t, err)
+	args := strings.Fields(string(data))
+	command := slices.Index(args, "checkpoint")
+	require.NotEqual(t, -1, command)
+	require.Contains(t, args[:command], "--memory-dirty-tracking=write-protect")
+	require.Contains(t, args[command+1:], "--memory-parent=published-parent")
+	require.Contains(t, args[command+1:], "--compression=none")
+	require.Regexp(t, `--memory-generation=[0-9a-f-]{36}(\s|$)`, string(data))
 }

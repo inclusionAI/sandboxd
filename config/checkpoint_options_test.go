@@ -19,6 +19,10 @@ func TestCheckpointOptionsDefaultOff(t *testing.T) {
 	mode, err := NormalizeRunscCheckpointMode(cfg.RuntimeConfig.Runsc.CheckpointMode)
 	require.NoError(t, err)
 	require.Equal(t, "full", mode)
+	memoryMode, err := NormalizeRunscMemoryCASMode(cfg.RuntimeConfig.Runsc.MemoryCASMode)
+	require.NoError(t, err)
+	require.Equal(t, "off", memoryMode)
+	require.False(t, cfg.RuntimeConfig.Runsc.MemoryDirtyTracking)
 }
 
 func TestCheckpointOptionsTOML(t *testing.T) {

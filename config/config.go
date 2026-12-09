@@ -225,7 +225,7 @@ type RunscConfig struct {
 	// returns. False preserves synchronous loading.
 	BackgroundRestore bool `toml:"background_restore" json:"backgroundRestore"`
 	// LazyDemandOnly disables eager background page prefetching during restore
-	// so cold memory pages are only faulted on demand (M4). Implies BackgroundRestore.
+	// so cold memory pages are only faulted on demand. Implies BackgroundRestore.
 	LazyDemandOnly bool `toml:"lazy_demand_only" json:"lazyDemandOnly"`
 	// ExcludeCommittedZeroPages passes --exclude-committed-zero-pages to runsc
 	// checkpoint to omit committed all-zero pages from pages.img.

@@ -190,6 +190,9 @@ func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 		"-network=sandbox",
 	)
 	cmdArgs = append(cmdArgs, c.Options.ExtraArgs...)
+	if c.Options.LazyDemandOnly {
+		cmdArgs = append(cmdArgs, "--restore-page-prefetch=none")
+	}
 	// Missing new metadata is only a legacy candidate. Strict validation must
 	// still reject its saved upper-tar annotation during Restore.
 	cmdArgs = append(cmdArgs, "--restore-spec-validation=enforce")
@@ -611,7 +614,6 @@ func (c *Client) Checkpoint(
 
 type restoreOpts struct {
 	MemoryGeneration string      `json:"memory_generation,omitempty"`
-	LazyDemandOnly   bool        `json:"lazy_demand_only,omitempty"`
 	payload          filePayload `json:"-"`
 
 	HavePagesFile         bool
@@ -675,47 +677,28 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	if err := callContextWithTimeout(ctx, conn, contMgrSetNetworkArgs, networkArgs, nil, 30*time.Second); err != nil {
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
-	files, havePagesFile, memoryRefs, err := c.openRestoreFilesForTenant(imagePath, args.TenantID)
+	opts, err := c.openMemoryRestore(imagePath, args.TenantID)
 	if err != nil {
 		return fmt.Errorf("open checkpoint files for %s: %w", args.ID, err)
 	}
-	defer closeFiles(files)
-
+	// Optional RWFS and platform files are appended in wire order below.
+	defer func() { closeFiles(opts.payload.Files) }()
 	checkpointDir := filepath.Dir(imagePath)
 	isFilestoreCAS, fsIdxFile, fsPackFiles, err := OpenFilestoreCASRestoreFiles(c.rwfsCache, c.Options.CASPoolDir, args.TenantID, checkpointDir)
 	if err != nil {
 		return fmt.Errorf("open RWFS CAS files for %s: %w", args.ID, err)
 	}
-	var rwfsCleanup []*os.File
 	if isFilestoreCAS {
-		rwfsCleanup = append(rwfsCleanup, fsIdxFile)
-		rwfsCleanup = append(rwfsCleanup, fsPackFiles...)
-		files = append(files, fsIdxFile)
-		files = append(files, fsPackFiles...)
-	}
-	defer closeFiles(rwfsCleanup)
-
-	opts := &restoreOpts{
-		payload:               filePayload{Files: files},
-		HavePagesFile:         havePagesFile,
-		Background:            c.Options.BackgroundRestore || c.Options.LazyDemandOnly,
-		LazyDemandOnly:        c.Options.LazyDemandOnly,
-		IndexedPages:          memoryRefs != nil,
-		FilestoreCAS:          isFilestoreCAS,
-		FilestoreCASPackCount: len(fsPackFiles),
-	}
-	if memoryRefs != nil {
-		opts.PagesPackCount = len(memoryRefs.Packs)
-		if c.Options.MemoryDirtyTracking {
-			opts.MemoryGeneration = memoryRefs.Generation
-		}
+		opts.FilestoreCAS = true
+		opts.FilestoreCASPackCount = len(fsPackFiles)
+		opts.payload.Files = append(opts.payload.Files, fsIdxFile)
+		opts.payload.Files = append(opts.payload.Files, fsPackFiles...)
 	}
 	device, err := c.openPlatformDevice()
 	if err != nil {
 		return fmt.Errorf("open platform device for %s: %w", args.ID, err)
 	}
 	if device != nil {
-		defer device.Close()
 		opts.HaveDeviceFile = true
 		opts.payload.Files = append(opts.payload.Files, device)
 	}
@@ -783,27 +766,32 @@ func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
 	return nil
 }
 
-func (c *Client) openRestoreFilesForTenant(imagePath, tenantID string) ([]*os.File, bool, *CASMemoryRefs, error) {
+func (c *Client) openMemoryRestore(imagePath, tenantID string) (*restoreOpts, error) {
 	directory := filepath.Dir(imagePath)
 	indexFile, packFiles, refs, isIndexed, err := OpenIndexedRestoreFiles(c.casCache, directory, c.Options.CASPoolDir, tenantID)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, err
 	}
+	opts := &restoreOpts{Background: c.Options.BackgroundRestore || c.Options.LazyDemandOnly}
 	if !isIndexed {
 		if pending, err := fileExists(filepath.Join(directory, memoryDeltaName)); err != nil {
-			return nil, false, nil, err
+			return nil, err
 		} else if pending {
-			return nil, false, nil, fmt.Errorf("unpublished memory delta cannot be restored")
+			return nil, fmt.Errorf("unpublished memory delta cannot be restored")
 		}
 		files, havePages, err := openRestoreFiles(imagePath)
-		return files, havePages, nil, err
+		if err != nil {
+			return nil, err
+		}
+		opts.payload.Files, opts.HavePagesFile = files, havePages
+		return opts, nil
 	}
 
 	image, err := os.Open(imagePath)
 	if err != nil {
 		_ = indexFile.Close()
 		closeFiles(packFiles)
-		return nil, false, nil, fmt.Errorf("open checkpoint image: %w", err)
+		return nil, fmt.Errorf("open checkpoint image: %w", err)
 	}
 	metadataPath := filepath.Join(directory, checkpointPagesMetadataName)
 	metadataFile, err := os.Open(metadataPath)
@@ -811,12 +799,21 @@ func (c *Client) openRestoreFilesForTenant(imagePath, tenantID string) ([]*os.Fi
 		_ = image.Close()
 		_ = indexFile.Close()
 		closeFiles(packFiles)
-		return nil, false, nil, fmt.Errorf("open checkpoint page metadata %s: %w", metadataPath, err)
+		return nil, fmt.Errorf("open checkpoint page metadata %s: %w", metadataPath, err)
 	}
 	files := make([]*os.File, 0, 3+len(packFiles))
 	files = append(files, image, metadataFile, indexFile)
 	files = append(files, packFiles...)
-	return files, true, refs.Memory, nil
+	opts.payload.Files = files
+	opts.HavePagesFile = true
+	opts.IndexedPages = true
+	opts.PagesPackCount = len(packFiles)
+	if c.Options.MemoryDirtyTracking {
+		// Same value as runsc restore --memory-generation. Keep the generation
+		// coupled to the validated manifest that supplied the donated FDs.
+		opts.MemoryGeneration = refs.Memory.Generation
+	}
+	return opts, nil
 }
 
 func openRestoreFiles(imagePath string) ([]*os.File, bool, error) {
