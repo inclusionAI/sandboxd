@@ -17,6 +17,7 @@ package runsc
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -24,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,11 +35,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	casPageSize          = 4096
+	casReadChunkPages    = 64
 	pagesIndexFileName   = "pages_index.bin"
 	casRefsFileName      = "cas_refs.json"
 	pagesIndexMagic      = "AKPGIDX1"
@@ -196,7 +201,8 @@ func packIdxRelPath(packID string) string {
 	return filepath.ToSlash(filepath.Join("packs", packID[:2], packID+".idx"))
 }
 
-func validatePackRelPath(rel string) error {
+func validateMemoryPackRef(ref CASPackRef) error {
+	rel := ref.RelPath
 	if rel == "" || filepath.IsAbs(rel) || strings.Contains(rel, "..") {
 		return fmt.Errorf("invalid pack relative path %q", rel)
 	}
@@ -211,8 +217,8 @@ func validatePackRelPath(rel string) error {
 	if _, err := uuid.Parse(id); err != nil {
 		return fmt.Errorf("invalid pack id %q", id)
 	}
-	if !strings.HasPrefix(id, parts[1]) {
-		return fmt.Errorf("pack shard mismatch for %q", rel)
+	if id != ref.ID || !strings.HasPrefix(id, parts[1]) {
+		return fmt.Errorf("pack identity mismatch for %q", rel)
 	}
 	return nil
 }
@@ -226,56 +232,107 @@ func (c *TenantCASCache) WarmFromRefs(casPoolDir string, refs *CASRefs) error {
 	st := c.tenant(refs.TenantHash)
 	tRoot := tenantCASRoot(casPoolDir, refs.TenantHash)
 	for _, pref := range refs.Memory.Packs {
-		if err := validatePackRelPath(pref.RelPath); err != nil {
+		if err := validateMemoryPackRef(pref); err != nil {
 			return err
 		}
-		st.mu.RLock()
-		already := st.loaded[pref.ID]
-		st.mu.RUnlock()
-		if already {
-			continue
+		if err := c.warmPackIndex(st, tRoot, pref); err != nil {
+			return err
 		}
-		idxPath := filepath.Join(tRoot, filepath.FromSlash(packIdxRelPath(pref.ID)))
-		data, err := os.ReadFile(idxPath)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return fmt.Errorf("read pack index %s: %w", idxPath, err)
-		}
-		if len(data) < packIndexHeaderSize || string(data[0:8]) != packIndexMagic {
-			continue
-		}
-		if binary.LittleEndian.Uint32(data[8:12]) != packIndexVersion {
-			continue
-		}
-		count := int(binary.LittleEndian.Uint32(data[12:16]))
-		if len(data) != packIndexHeaderSize+count*packIndexEntrySize {
-			continue
+	}
+	return nil
+}
+
+func (c *TenantCASCache) warmPackIndex(st *tenantIndexState, root string, ref CASPackRef) error {
+	st.mu.RLock()
+	loaded := st.loaded[ref.ID]
+	st.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+	path := filepath.Join(root, filepath.FromSlash(strings.TrimSuffix(ref.RelPath, ".pack")+".idx"))
+	f, err := openNoFollowReadOnly(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	var hdr [packIndexHeaderSize]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return err
+	}
+	count := int64(binary.LittleEndian.Uint32(hdr[12:]))
+	if string(hdr[:8]) != packIndexMagic || binary.LittleEndian.Uint32(hdr[8:]) != packIndexVersion ||
+		fi.Size() != packIndexHeaderSize+count*packIndexEntrySize {
+		return fmt.Errorf("invalid CAS pack index %s", path)
+	}
+	const entriesPerChunk = 1024
+	buf := make([]byte, min(count, entriesPerChunk)*packIndexEntrySize)
+	for count > 0 {
+		n := min(count, entriesPerChunk)
+		chunk := buf[:n*packIndexEntrySize]
+		if _, err := io.ReadFull(f, chunk); err != nil {
+			return fmt.Errorf("read CAS pack index %s: %w", path, err)
 		}
 		st.mu.Lock()
-		st.packs[pref.ID] = casPackMeta{ref: pref}
-		for i := 0; i < count; i++ {
-			off := packIndexHeaderSize + i*packIndexEntrySize
-			var h [32]byte
-			copy(h[:], data[off:off+32])
+		st.packs[ref.ID] = casPackMeta{ref: ref}
+		for off := 0; off < len(chunk); off += packIndexEntrySize {
+			entry := chunk[off:]
 			loc := casPageLoc{
-				packID:     pref.ID,
-				packOffset: binary.LittleEndian.Uint64(data[off+32 : off+40]),
-				storedLen:  binary.LittleEndian.Uint32(data[off+40 : off+44]),
-				flags:      binary.LittleEndian.Uint16(data[off+44 : off+46]),
+				packID: ref.ID, packOffset: binary.LittleEndian.Uint64(entry[32:]),
+				storedLen: binary.LittleEndian.Uint32(entry[40:]), flags: binary.LittleEndian.Uint16(entry[44:]),
 			}
-			st.putLocked(h, loc, c.maxEntries)
+			st.putLocked([32]byte(entry[:32]), loc, c.maxEntries)
 		}
-		st.loaded[pref.ID] = true
 		st.mu.Unlock()
+		count -= n
 	}
+	st.mu.Lock()
+	st.loaded[ref.ID] = true
+	st.mu.Unlock()
 	return nil
 }
 
 type scannedPage struct {
 	isZero bool
 	hash   [32]byte
+}
+
+// Read the immutable capture in bounded windows. Only hashes and descriptors
+// survive the scan so pack selection still considers the whole snapshot.
+func scanCASPages(src io.ReaderAt, scanned []scannedPage) error {
+	workers := min(runtime.GOMAXPROCS(0), 8, (len(scanned)+casReadChunkPages-1)/casReadChunkPages)
+	var group errgroup.Group
+	for worker := range workers {
+		start := len(scanned) * worker / workers
+		end := len(scanned) * (worker + 1) / workers
+		group.Go(func() error {
+			buf := make([]byte, min(end-start, casReadChunkPages)*casPageSize)
+			for i := start; i < end; {
+				chunk := buf[:min(end-i, casReadChunkPages)*casPageSize]
+				if _, err := src.ReadAt(chunk, int64(i)*casPageSize); err != nil {
+					return err
+				}
+				for len(chunk) != 0 {
+					page := chunk[:casPageSize]
+					if bytes.Equal(page, zeroCASPage[:]) {
+						scanned[i].isZero = true
+					} else {
+						scanned[i].hash = sha256.Sum256(page)
+					}
+					chunk = chunk[casPageSize:]
+					i++
+				}
+			}
+			return nil
+		})
+	}
+	return group.Wait()
 }
 
 // PublishMemoryPagesCAS deduplicates srcPagesPath into the tenant CAS pool and
@@ -300,47 +357,25 @@ func PublishMemoryPagesCAS(
 		return nil, err
 	}
 
-	rawPages, err := os.ReadFile(srcPagesPath)
+	pages, err := openNoFollowReadOnly(srcPagesPath)
 	if err != nil {
-		return nil, fmt.Errorf("read local pages.img %s: %w", srcPagesPath, err)
+		return nil, fmt.Errorf("open local pages.img: %w", err)
 	}
-	if len(rawPages)%casPageSize != 0 {
-		return nil, fmt.Errorf("pages.img size %d is not page-aligned", len(rawPages))
+	defer pages.Close()
+	info, err := pages.Stat()
+	if err != nil {
+		return nil, err
 	}
-	numPages := len(rawPages) / casPageSize
-
-	// Step 1: parallel 4 KiB zero-detection + SHA-256 hashing.
+	if !info.Mode().IsRegular() || info.Size()%casPageSize != 0 {
+		return nil, fmt.Errorf("pages.img must be a page-aligned regular file (size %d)", info.Size())
+	}
+	if info.Size()/casPageSize > (math.MaxInt-pagesIndexHeaderSize)/pagesIndexEntrySize {
+		return nil, fmt.Errorf("pages.img too large to index")
+	}
+	numPages := int(info.Size() / casPageSize)
 	scanned := make([]scannedPage, numPages)
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	if numPages > 0 {
-		var wg sync.WaitGroup
-		chunk := (numPages + workers - 1) / workers
-		for w := 0; w < workers; w++ {
-			lo := w * chunk
-			hi := min(lo+chunk, numPages)
-			if lo >= hi {
-				break
-			}
-			wg.Add(1)
-			go func(start, end int) {
-				defer wg.Done()
-				for i := start; i < end; i++ {
-					pg := rawPages[i*casPageSize : (i+1)*casPageSize]
-					if bytes.Equal(pg, zeroCASPage[:]) {
-						scanned[i].isZero = true
-						continue
-					}
-					scanned[i].hash = sha256.Sum256(pg)
-				}
-			}(lo, hi)
-		}
-		wg.Wait()
+	if err := scanCASPages(pages, scanned); err != nil {
+		return nil, fmt.Errorf("scan local pages.img: %w", err)
 	}
 
 	tRoot := tenantCASRoot(casPoolDir, tenantHash)
@@ -517,8 +552,29 @@ func PublishMemoryPagesCAS(
 			compScratch := make([]byte, casPageSize)
 			newPackEntries = make([]newPageEntry, 0, len(uniqueIndices))
 
-			for _, idx := range uniqueIndices {
-				pg := rawPages[idx*casPageSize : (idx+1)*casPageSize]
+			buf := make([]byte, min(len(uniqueIndices), casReadChunkPages)*casPageSize)
+			var chunk []byte
+			for pos, idx := range uniqueIndices {
+				if len(chunk) == 0 {
+					// Read consecutive selected pages together, skipping gaps of reused pages.
+					n := 1
+					for n < casReadChunkPages && pos+n < len(uniqueIndices) && uniqueIndices[pos+n] == idx+n {
+						n++
+					}
+					chunk = buf[:n*casPageSize]
+					if _, err := pages.ReadAt(chunk, int64(idx)*casPageSize); err != nil {
+						f.Close()
+						_ = os.Remove(tmpPack)
+						return nil, fmt.Errorf("read pages for CAS pack: %w", err)
+					}
+				}
+				pg := chunk[:casPageSize]
+				chunk = chunk[casPageSize:]
+				if sha256.Sum256(pg) != scanned[idx].hash {
+					f.Close()
+					_ = os.Remove(tmpPack)
+					return nil, fmt.Errorf("pages.img changed during publication at page %d", idx)
+				}
 				var payload []byte
 				var flags uint16
 				if useLZ4 {
@@ -713,13 +769,9 @@ func OpenIndexedRestoreFiles(
 		return nil, nil, nil, false, fmt.Errorf("indexed checkpoint requires configured absolute cas_pool_dir")
 	}
 
-	refsData, err := os.ReadFile(refsPath)
-	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("read %s: %w", refsPath, err)
-	}
 	var parsed CASRefs
-	if err := json.Unmarshal(refsData, &parsed); err != nil {
-		return nil, nil, nil, false, fmt.Errorf("parse %s: %w", refsPath, err)
+	if err := readCASJSON(refsPath, &parsed); err != nil {
+		return nil, nil, nil, false, fmt.Errorf("read %s: %w", refsPath, err)
 	}
 	if parsed.Version != 1 {
 		return nil, nil, nil, false, fmt.Errorf("unsupported %s version %d", casRefsFileName, parsed.Version)
@@ -746,24 +798,20 @@ func OpenIndexedRestoreFiles(
 	if !idxExists || parsed.Memory == nil {
 		return nil, nil, nil, false, fmt.Errorf("incomplete indexed checkpoint: memory index and refs must both exist")
 	}
-	defer func() {
-		if retErr != nil {
-			if indexFile != nil {
-				_ = indexFile.Close()
-			}
-			closeFiles(packFiles)
-		}
-	}()
-
-	indexFile, err = openNoFollowReadOnly(indexPath)
+	idx, err := openNoFollowReadOnly(indexPath)
 	if err != nil {
 		return nil, nil, nil, false, fmt.Errorf("open %s: %w", indexPath, err)
 	}
-
 	tRoot := tenantCASRoot(casPoolDir, wantTenantHash)
-	packFiles = make([]*os.File, 0, len(parsed.Memory.Packs))
+	packs := make([]*os.File, 0, len(parsed.Memory.Packs))
+	defer func() {
+		if retErr != nil {
+			_ = idx.Close()
+			closeFiles(packs)
+		}
+	}()
 	for _, pref := range parsed.Memory.Packs {
-		if err := validatePackRelPath(pref.RelPath); err != nil {
+		if err := validateMemoryPackRef(pref); err != nil {
 			return nil, nil, nil, false, err
 		}
 		packPath := filepath.Join(tRoot, filepath.FromSlash(pref.RelPath))
@@ -780,13 +828,13 @@ func OpenIndexedRestoreFiles(
 			_ = pf.Close()
 			return nil, nil, nil, false, fmt.Errorf("CAS pack %s size %d != manifest %d", pref.ID, fi.Size(), pref.SizeBytes)
 		}
-		packFiles = append(packFiles, pf)
+		packs = append(packs, pf)
 	}
 
 	if cache != nil {
 		_ = cache.WarmFromRefs(casPoolDir, &parsed)
 	}
-	return indexFile, packFiles, &parsed, true, nil
+	return idx, packs, &parsed, true, nil
 }
 
 func openNoFollowReadOnly(path string) (*os.File, error) {
@@ -797,13 +845,42 @@ func openNoFollowReadOnly(path string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
+func readCASJSON(path string, dest any) error {
+	f, err := openNoFollowReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	d := json.NewDecoder(f)
+	if err := d.Decode(dest); err != nil {
+		return err
+	}
+	if err := d.Decode(new(json.RawMessage)); err != io.EOF {
+		return fmt.Errorf("unexpected trailing data in %s", path)
+	}
+	return nil
+}
+
 func writeAtomicFile(path string, data []byte, perm os.FileMode) error {
+	return writeAtomicStream(path, bytes.NewReader(data), perm)
+}
+
+func copyCheckpointFile(src, dst string) error {
+	f, err := openNoFollowReadOnly(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return writeAtomicStream(dst, f, 0600)
+}
+
+func writeAtomicStream(path string, src io.Reader, perm os.FileMode) error {
 	tmp := path + ".tmp-" + uuid.NewString()
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
+	if _, err := io.Copy(f, src); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
@@ -837,6 +914,9 @@ func fsyncDir(path string) error {
 	return closeErr
 }
 
+// Both memory and filestore publishers add packs to the same daemon session lease.
+var tenantLeaseLocks keyedlock.Locks
+
 func updateTenantLease(tenantRoot, sessionID, newPackID string) error {
 	if sessionID == "" {
 		sessionID = "default"
@@ -846,9 +926,14 @@ func updateTenantLease(tenantRoot, sessionID, newPackID string) error {
 		return err
 	}
 	leasePath := filepath.Join(leasesDir, sessionID+".json")
+	release, err := tenantLeaseLocks.Acquire(context.Background(), leasePath)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var lease CASLease
-	if raw, err := os.ReadFile(leasePath); err == nil {
-		_ = json.Unmarshal(raw, &lease)
+	if err := readCASJSON(leasePath, &lease); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	lease.Version = 1
 	lease.SessionID = sessionID
@@ -875,15 +960,15 @@ func mergeAndWriteCASRefs(outputDir, tenantHash string, memRefs, rwfsRefs *CASMe
 		Version:    1,
 		TenantHash: tenantHash,
 	}
-	if raw, err := os.ReadFile(refsPath); err == nil {
-		var existing CASRefs
-		if uErr := json.Unmarshal(raw, &existing); uErr == nil && existing.Version == 1 {
-			if existing.TenantHash != "" && existing.TenantHash != tenantHash {
-				return nil, fmt.Errorf("cas_refs tenant_hash mismatch while merging")
-			}
-			refs.Memory = existing.Memory
-			refs.RWFS = existing.RWFS
+	var existing CASRefs
+	if err := readCASJSON(refsPath, &existing); err == nil {
+		if existing.Version != 1 || existing.TenantHash != tenantHash {
+			return nil, fmt.Errorf("incompatible CAS refs while merging %s", refsPath)
 		}
+		refs.Memory = existing.Memory
+		refs.RWFS = existing.RWFS
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	if memRefs != nil {
 		refs.Memory = memRefs

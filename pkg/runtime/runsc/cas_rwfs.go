@@ -98,43 +98,10 @@ func (c *TenantCASCache) WarmRWFSFromRefs(casPoolDir string, refs *CASRefs) {
 	st := c.tenant(refs.TenantHash)
 	tenantRoot := tenantCASRoot(casPoolDir, refs.TenantHash)
 	for _, pref := range refs.RWFS.Packs {
-		if pref.ID == "" {
-			continue
+		id, err := validateRWFSPackRelPath(pref.RelPath)
+		if err == nil && id == pref.ID {
+			_ = c.warmPackIndex(st, tenantRoot, pref)
 		}
-		st.mu.RLock()
-		already := st.loaded[pref.ID]
-		st.mu.RUnlock()
-		if already {
-			continue
-		}
-		idxPath := filepath.Join(tenantRoot, filepath.FromSlash(rwfsPackIdxRelPath(pref.ID)))
-		raw, err := os.ReadFile(idxPath)
-		if err != nil || len(raw) < packIndexHeaderSize {
-			continue
-		}
-		if string(raw[0:8]) != packIndexMagic || binary.LittleEndian.Uint32(raw[8:12]) != packIndexVersion {
-			continue
-		}
-		count := binary.LittleEndian.Uint32(raw[12:16])
-		if uint64(len(raw)) != uint64(packIndexHeaderSize)+uint64(count)*packIndexEntrySize {
-			continue
-		}
-		st.mu.Lock()
-		st.packs[pref.ID] = casPackMeta{ref: pref}
-		for i := uint32(0); i < count; i++ {
-			base := packIndexHeaderSize + int(i)*packIndexEntrySize
-			var h [sha256.Size]byte
-			copy(h[:], raw[base:base+32])
-			loc := casPageLoc{
-				packID:     pref.ID,
-				packOffset: binary.LittleEndian.Uint64(raw[base+32 : base+40]),
-				storedLen:  binary.LittleEndian.Uint32(raw[base+40 : base+44]),
-				flags:      binary.LittleEndian.Uint16(raw[base+44 : base+46]),
-			}
-			st.putLocked(h, loc, c.maxEntries)
-		}
-		st.loaded[pref.ID] = true
-		st.mu.Unlock()
 	}
 }
 

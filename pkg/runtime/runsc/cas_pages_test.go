@@ -17,10 +17,18 @@ package runsc
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 func reconstructFromIndexed(t *testing.T, indexFile *os.File, packFiles []*os.File) []byte {
@@ -182,5 +190,52 @@ func TestCASPagesMultiGenerationDedupCompactionAndTenantIsolation(t *testing.T) 
 	// Tenant isolation: tenant-beta MUST be rejected when attempting to restore tenant-alpha's snapshot.
 	if _, _, _, _, err := OpenIndexedRestoreFiles(cacheB, genDirs[0], casPool, "tenant-beta"); err == nil {
 		t.Fatalf("expected cross-tenant restore to be rejected")
+	}
+}
+
+type boundedPagesReader struct {
+	*bytes.Reader
+}
+
+func (r boundedPagesReader) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) > casReadChunkPages*casPageSize {
+		return 0, fmt.Errorf("oversized read: %d bytes", len(p))
+	}
+	return r.Reader.ReadAt(p, off)
+}
+
+func TestScanCASPagesChunkBoundaries(t *testing.T) {
+	const n = 10*casReadChunkPages + 1
+	data := make([]byte, n*casPageSize)
+	for i := 1; i < n; i += 2 {
+		binary.LittleEndian.PutUint32(data[i*casPageSize:], uint32(i))
+	}
+	scanned := make([]scannedPage, n)
+	if err := scanCASPages(boundedPagesReader{bytes.NewReader(data)}, scanned); err != nil {
+		t.Fatal(err)
+	}
+	for i, page := range scanned {
+		if page.isZero != (i%2 == 0) || (!page.isZero && page.hash != sha256.Sum256(data[i*casPageSize:(i+1)*casPageSize])) {
+			t.Fatalf("wrong descriptor at page %d", i)
+		}
+	}
+	if err := scanCASPages(bytes.NewReader(data[:len(data)-1]), scanned); !errors.Is(err, io.EOF) {
+		t.Fatalf("truncated capture: got %v, want EOF", err)
+	}
+}
+
+func TestCASLeaseRetainsConcurrentPublications(t *testing.T) {
+	root := t.TempDir()
+	var group errgroup.Group
+	const publishers = 16
+	for i := range publishers {
+		group.Go(func() error { return updateTenantLease(root, "session", strconv.Itoa(i)) })
+	}
+	require.NoError(t, group.Wait())
+	var lease CASLease
+	require.NoError(t, readCASJSON(filepath.Join(root, "leases", "session.json"), &lease))
+	require.Len(t, lease.PackIDs, publishers)
+	for i := range publishers {
+		require.Contains(t, lease.PackIDs, strconv.Itoa(i))
 	}
 }

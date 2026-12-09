@@ -570,12 +570,8 @@ func (c *Client) Checkpoint(
 		if localStageDir != "" {
 			for _, name := range []string{checkpointImageName, checkpointPagesMetadataName} {
 				src := filepath.Join(localStageDir, name)
-				if data, readErr := os.ReadFile(src); readErr == nil {
-					if err := writeAtomicFile(filepath.Join(imageDir, name), data, 0600); err != nil {
-						return fmt.Errorf("publish %s: %w", name, err)
-					}
-				} else if !os.IsNotExist(readErr) {
-					return readErr
+				if err := copyCheckpointFile(src, filepath.Join(imageDir, name)); err != nil {
+					return fmt.Errorf("publish %s: %w", name, err)
 				}
 			}
 		}

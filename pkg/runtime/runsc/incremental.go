@@ -315,11 +315,7 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 		}
 		for _, name := range imgNames {
 			src := filepath.Join(image, name)
-			data, readErr := os.ReadFile(src)
-			if readErr != nil {
-				return fmt.Errorf("read %s: %w", name, readErr)
-			}
-			if err := writeAtomicFile(filepath.Join(destination, name), data, 0600); err != nil {
+			if err := copyCheckpointFile(src, filepath.Join(destination, name)); err != nil {
 				return fmt.Errorf("publish %s: %w", name, err)
 			}
 		}
