@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -237,16 +238,32 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 		return err
 	}
 	var parent memoryParent
+	var completeParent completeMemoryReceipt
+	var parentPages *os.File
 	var generation string
+	useCASPages := c.Options.MemoryCASMode == "tenant_cas"
 	if c.Options.MemoryDirtyTracking && slices.Contains(args, "--compression=none") {
-		parent, err = c.resolveMemoryParent(state, checkpointTenantFromContext(ctx))
+		dir, err := memoryParentDir(state)
 		if err != nil {
 			return err
+		}
+		if dir != "" {
+			if useCASPages {
+				parent, err = c.resolveMemoryParent(dir, checkpointTenantFromContext(ctx))
+			} else {
+				completeParent, parentPages, err = openCompleteMemoryParent(dir)
+			}
+			if err != nil {
+				return err
+			}
 		}
 		generation = uuid.NewString()
 		args = append(args, "--memory-generation="+generation)
 		if parent.refs != nil {
 			args = append(args, "--memory-parent="+parent.refs.Generation)
+		} else if parentPages != nil {
+			defer parentPages.Close()
+			args = append(args, "--memory-parent="+completeParent.Generation)
 		}
 	}
 	args = append(args, "--skip-filestore-pages", "--filestore-snapshot-dir="+frozen, "--image-path", image, id)
@@ -255,7 +272,6 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 	if out, err := freeze.CombinedOutput(); err != nil {
 		return fmt.Errorf("freeze incremental capture: %w: %s", err, out)
 	}
-	useCASPages := c.Options.MemoryCASMode == "tenant_cas"
 	useCASRWFS := c.Options.FilestoreFormat == "cas-indexed"
 	tenantID := checkpointTenantFromContext(ctx)
 
@@ -334,11 +350,19 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 		}
 	} else {
 		pubArgs := []string{"-I", "-c", filestorePublisher, state, frozen, image, destination}
+		files := []*os.File{lock}
 		if useCASPages {
 			pubArgs = append(pubArgs, "--skip-pages-img")
+		} else if generation != "" {
+			pubArgs = append(pubArgs, "--memory-generation", generation)
+			if parentPages != nil {
+				// ExtraFiles start at FD 3; the generation lock occupies FD 3.
+				files = append(files, parentPages)
+				pubArgs = append(pubArgs, "--memory-parent", completeParent.Generation, strconv.FormatInt(completeParent.Memory.MainBytes, 10), "4")
+			}
 		}
 		cmd := exec.CommandContext(ctx, "/usr/bin/python3", pubArgs...)
-		cmd.ExtraFiles = []*os.File{lock}
+		cmd.ExtraFiles = files
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("publish incremental capture: %w: %s", err, out)

@@ -35,7 +35,7 @@ import (
 
 // Run in an isolated network namespace with a private TAP and a reflink-capable
 // XFS scratch directory. The production client uses its normal create,
-// checkpoint, and indexed restore paths; each role has a separate daemon cache.
+// checkpoint, and restore paths; each role has a separate daemon cache.
 func TestMemoryDeltaLiveSystrap(t *testing.T) {
 	bin, xfs, tap := os.Getenv("DIRTY_TEST_RUNSC"), os.Getenv("DIRTY_TEST_XFS"), os.Getenv("DIRTY_TEST_TAP")
 	if bin == "" {
@@ -79,7 +79,17 @@ func TestMemoryDeltaLiveSystrap(t *testing.T) {
 	if format == "" {
 		format = "cas-indexed"
 	}
-	t.Logf("rwfs publication format=%s", format)
+	memoryMode := os.Getenv("DIRTY_TEST_MEMORY_MODE")
+	if memoryMode == "" {
+		memoryMode = "tenant_cas"
+	}
+	shared := root
+	if mount := os.Getenv("DIRTY_TEST_OUTPUT"); mount != "" {
+		shared, err = os.MkdirTemp(mount, "dmt-")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, os.RemoveAll(shared)) })
+	}
+	t.Logf("rwfs publication format=%s memory mode=%s", format, memoryMode)
 	makeClient := func(role, origin string) *Client {
 		name := tap + role
 		o, err := exec.Command("ip", "tuntap", "add", "mode", "tap", name).CombinedOutput()
@@ -98,7 +108,7 @@ func TestMemoryDeltaLiveSystrap(t *testing.T) {
 			DebugLogPath:          filepath.Join(root, role+".debug"),
 			ExtraArgs:             []string{"--debug=true"},
 			CASPoolDir:            filepath.Join(root, "pool"),
-			MemoryCASMode:         "tenant_cas",
+			MemoryCASMode:         memoryMode,
 			MemoryDirtyTracking:   role != "off",
 			FilestoreFormat:       format,
 			Platform:              "systrap",
@@ -159,25 +169,45 @@ func TestMemoryDeltaLiveSystrap(t *testing.T) {
 		t.Fatalf("probe %s from %s: %s %v; guest: %s", cmd, c.RootDir, data, err, stderr)
 		return ""
 	}
+	outputDir := shared
 	snapshot := func(c *Client, g string, incremental bool) string {
-		dest := filepath.Join(root, g)
+		dest := filepath.Join(outputDir, g)
 		require.NoError(t, os.Mkdir(dest, 0755))
 		start := time.Now()
 		require.NoError(t, c.Checkpoint(ctx, id, dest, false, true))
-		refs, err := readMemoryRefs(dest, "memory-delta-test")
-		require.NoError(t, err)
-		t.Logf("%s logical=%d captured=%d inherited=%d stored=%d rpc=%s", g, refs.LogicalBytes, refs.CapturedBytes, refs.InheritedBytes, refs.StoredNewBytes, time.Since(start))
+		var logical, captured, inherited uint64
+		if memoryMode == "off" {
+			st, err := os.Stat(filepath.Join(dest, checkpointPagesName))
+			require.NoError(t, err)
+			logical = uint64(st.Size())
+			captured = logical
+			require.NoFileExists(t, filepath.Join(dest, casRefsFileName))
+			if c.Options.MemoryDirtyTracking {
+				r, pages, err := openCompleteMemoryParent(dest)
+				require.NoError(t, err)
+				require.NotNil(t, pages)
+				pages.Close()
+				captured, inherited = uint64(r.Memory.CapturedBytes), uint64(r.Memory.InheritedBytes)
+			}
+		} else {
+			refs, err := readMemoryRefs(dest, "memory-delta-test")
+			require.NoError(t, err)
+			logical, captured, inherited = refs.LogicalBytes, refs.CapturedBytes, refs.InheritedBytes
+		}
+		t.Logf("%s logical=%d captured=%d inherited=%d rpc=%s", g, logical, captured, inherited, time.Since(start))
 		log, err := os.ReadFile(c.Options.DebugLogPath)
 		require.NoError(t, err)
 		intervals := regexp.MustCompile(`Tasks resumed after save\. pause=([^ ]+)`).FindAllSubmatch(log, -1)
 		require.NotEmpty(t, intervals)
 		t.Logf("%s Sentry pause through unpause: %s", g, intervals[len(intervals)-1][1])
 		if c.Options.MemoryDirtyTracking {
-			require.Equal(t, refs.LogicalBytes, refs.CapturedBytes+refs.InheritedBytes)
+			require.Equal(t, logical, captured+inherited)
 		}
 		if incremental {
-			require.Greater(t, refs.InheritedBytes, uint64(1<<29))
-			require.Less(t, refs.CapturedBytes, uint64(8<<20))
+			require.Greater(t, inherited, uint64(1<<29))
+			require.Less(t, captured, uint64(8<<20))
+		} else {
+			require.Zero(t, inherited)
 		}
 		return dest
 	}
@@ -203,8 +233,12 @@ func TestMemoryDeltaLiveSystrap(t *testing.T) {
 	}
 	// Interrupt publication after runsc has advanced its local tracking epoch.
 	// The previous committed head must survive; the next capture must rebase.
-	broken := filepath.Join(root, "failed")
-	require.NoError(t, os.MkdirAll(filepath.Join(broken, pagesIndexFileName), 0755))
+	broken := filepath.Join(shared, "failed")
+	blockedName := pagesIndexFileName
+	if memoryMode == "off" {
+		blockedName = checkpointPagesName
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(broken, blockedName), 0755))
 	headFile := filepath.Join(bClient.generationState(id), "latest.json")
 	oldHead, err := os.ReadFile(headFile)
 	require.NoError(t, err)
@@ -213,12 +247,21 @@ func TestMemoryDeltaLiveSystrap(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, oldHead, head)
 	g3 := snapshot(bClient, "G3-retry", false)
-	refs, err := readMemoryRefs(g3, "memory-delta-test")
-	require.NoError(t, err)
-	require.Zero(t, refs.InheritedBytes)
 	require.Equal(t, v2, probe(makeClient("retry", g3), "?"))
 	off := makeClient("off", g2)
 	require.Equal(t, v2, probe(off, "?"))
 	t.Logf("tracking disabled, first-write sample (last column is P99 ns): %s", probe(off, "w"))
 	snapshot(off, "off-full", false)
+	if memoryMode == "off" {
+		require.NoError(t, os.RemoveAll(g1))
+		require.NoError(t, os.RemoveAll(g0))
+		if peer := os.Getenv("DIRTY_TEST_PEER_OUTPUT"); peer != "" {
+			// Use this client's view for both the parent and child of range copies.
+			outputDir = filepath.Join(peer, filepath.Base(shared))
+		}
+		survivor := makeClient("del", filepath.Join(outputDir, filepath.Base(g2)))
+		require.Equal(t, v2, probe(survivor, "?"))
+		snapshot(survivor, "after-delete", true)
+		require.Equal(t, v2, probe(makeClient("back", filepath.Join(shared, "after-delete")), "?"))
+	}
 }

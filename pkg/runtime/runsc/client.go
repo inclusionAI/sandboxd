@@ -779,9 +779,25 @@ func (c *Client) openMemoryRestore(imagePath, tenantID string) (*restoreOpts, er
 		} else if pending {
 			return nil, fmt.Errorf("unpublished memory delta cannot be restored")
 		}
-		files, havePages, err := openRestoreFiles(imagePath)
+		root, err := os.OpenRoot(directory)
 		if err != nil {
 			return nil, err
+		}
+		defer root.Close()
+		files, havePages, err := openRestoreFiles(root, filepath.Base(imagePath))
+		if err != nil {
+			return nil, err
+		}
+		if havePages && c.Options.MemoryDirtyTracking {
+			r, err := readCompleteMemoryReceipt(root)
+			if err == nil && r.Memory != nil {
+				err = r.validatePages(files[2])
+				opts.MemoryGeneration = r.Generation
+			}
+			if err != nil {
+				closeFiles(files)
+				return nil, err
+			}
 		}
 		opts.payload.Files, opts.HavePagesFile = files, havePages
 		return opts, nil
@@ -816,49 +832,40 @@ func (c *Client) openMemoryRestore(imagePath, tenantID string) (*restoreOpts, er
 	return opts, nil
 }
 
-func openRestoreFiles(imagePath string) ([]*os.File, bool, error) {
-	image, err := os.Open(imagePath)
+func openRestoreFiles(root *os.Root, imagePath string) ([]*os.File, bool, error) {
+	image, err := root.Open(imagePath)
 	if err != nil {
 		return nil, false, fmt.Errorf("open checkpoint image: %w", err)
 	}
 	files := []*os.File{image}
 
-	directory := filepath.Dir(imagePath)
-	metadataPath := filepath.Join(directory, checkpointPagesMetadataName)
-	pagesPath := filepath.Join(directory, checkpointPagesName)
-	metadataExists, err := fileExists(metadataPath)
-	if err != nil {
+	metadata, metaErr := root.Open(checkpointPagesMetadataName)
+	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
+		closeFiles(files)
+		return nil, false, metaErr
+	}
+	if metadata != nil {
+		files = append(files, metadata)
+	}
+	pages, err := root.Open(checkpointPagesName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		closeFiles(files)
 		return nil, false, err
 	}
-	pagesExist, err := fileExists(pagesPath)
-	if err != nil {
-		closeFiles(files)
-		return nil, false, err
+	if pages != nil {
+		files = append(files, pages)
 	}
-	if metadataExists != pagesExist {
+	if (metadata == nil) != (pages == nil) {
 		closeFiles(files)
 		return nil, false, fmt.Errorf(
 			"incomplete checkpoint page files: %s exists=%t, %s exists=%t",
 			checkpointPagesMetadataName,
-			metadataExists,
+			metadata != nil,
 			checkpointPagesName,
-			pagesExist,
+			pages != nil,
 		)
 	}
-	if !metadataExists {
-		return files, false, nil
-	}
-
-	for _, path := range []string{metadataPath, pagesPath} {
-		file, err := os.Open(path)
-		if err != nil {
-			closeFiles(files)
-			return nil, false, fmt.Errorf("open checkpoint page file %s: %w", path, err)
-		}
-		files = append(files, file)
-	}
-	return files, true, nil
+	return files, pages != nil, nil
 }
 
 func fileExists(path string) (bool, error) {

@@ -64,30 +64,102 @@ func readMemoryRefs(dir, tenant string) (*CASMemoryRefs, error) {
 	return refs.Memory, nil
 }
 
-func (c *Client) resolveMemoryParent(state, tenant string) (memoryParent, error) {
+func memoryParentDir(state string) (string, error) {
 	var dir string
 	b, err := os.ReadFile(filepath.Join(state, "latest.json"))
 	if err == nil {
 		var head struct{ Remote string }
 		if err = json.Unmarshal(b, &head); err != nil {
-			return memoryParent{}, err
+			return "", err
 		}
 		dir = head.Remote
 	} else if errors.Is(err, os.ErrNotExist) {
 		b, err = os.ReadFile(filepath.Join(state, "origin"))
 		if errors.Is(err, os.ErrNotExist) {
-			return memoryParent{}, nil
+			return "", nil
 		}
 		if err != nil {
-			return memoryParent{}, err
+			return "", err
 		}
 		dir = filepath.Dir(string(b))
 	} else {
-		return memoryParent{}, err
+		return "", err
 	}
 	if !filepath.IsAbs(dir) {
-		return memoryParent{}, fmt.Errorf("invalid memory origin")
+		return "", fmt.Errorf("invalid memory origin")
 	}
+	return dir, nil
+}
+
+// The optional memory receipt distinguishes a composed pages.img from legacy
+// (also complete) images for which runsc has no reusable tracking epoch.
+type completeMemoryReceipt struct {
+	Generation string `json:"generation"`
+	Memory     *struct {
+		MainBytes      int64 `json:"mainBytes"`
+		CapturedBytes  int64 `json:"capturedBytes"`
+		InheritedBytes int64 `json:"inheritedBytes"`
+	} `json:"memory"`
+}
+
+func readCompleteMemoryReceipt(root *os.Root) (completeMemoryReceipt, error) {
+	var r completeMemoryReceipt
+	b, err := root.ReadFile("incremental.json")
+	if errors.Is(err, os.ErrNotExist) {
+		return r, nil
+	}
+	if err != nil {
+		return r, err
+	}
+	err = json.Unmarshal(b, &r)
+	return r, err
+}
+
+func (r completeMemoryReceipt) validatePages(f *os.File) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	m := r.Memory
+	if !st.Mode().IsRegular() || r.Generation == "" ||
+		m.MainBytes < 0 || m.MainBytes > st.Size() ||
+		m.InheritedBytes < 0 || m.InheritedBytes > m.MainBytes ||
+		m.CapturedBytes != st.Size()-m.InheritedBytes {
+		return fmt.Errorf("invalid complete memory receipt for %s", f.Name())
+	}
+	return nil
+}
+
+func openCompleteMemoryParent(dir string) (completeMemoryReceipt, *os.File, error) {
+	var r completeMemoryReceipt
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return r, nil, nil
+	}
+	if err != nil {
+		return r, nil, err
+	}
+	defer root.Close()
+	r, err = readCompleteMemoryReceipt(root)
+	if err != nil || r.Memory == nil {
+		return r, nil, err
+	}
+	f, err := root.Open(checkpointPagesName)
+	if errors.Is(err, os.ErrNotExist) {
+		// Deletion raced parent selection. Ask runsc for a full capture.
+		return completeMemoryReceipt{}, nil, nil
+	}
+	if err != nil {
+		return r, nil, err
+	}
+	if err := r.validatePages(f); err != nil {
+		f.Close()
+		return r, nil, err
+	}
+	return r, f, nil
+}
+
+func (c *Client) resolveMemoryParent(dir, tenant string) (memoryParent, error) {
 	refs, err := readMemoryRefs(dir, tenant)
 	if errors.Is(err, os.ErrNotExist) {
 		return memoryParent{}, nil

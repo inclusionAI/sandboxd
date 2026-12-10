@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from filestore_publish import fingerprint, punch, publish
+from filestore_publish import MemoryParent, compose_pages, fingerprint, punch, publish
 
 PAGE = 4096
 
@@ -110,6 +110,30 @@ class Generations(unittest.TestCase):
         result = publish(self.cache, local, self.images, target)
         self.assertEqual((target / "filestores/filestore-0").read_bytes(), self.want)
         self.assertEqual(result["rwfsUploadBytes"], PAGE)
+
+    def test_complete_memory_remap_and_private_tail(self):
+        source = self.root / "parent.img"
+        source.write_bytes(b"A" * PAGE + b"B" * PAGE)
+        (self.images / "pages.img").write_bytes(b"X" * PAGE + b"T" * PAGE)
+        ranges = [
+            dict(out_logical_off=0, parent_pages_off=PAGE, length=PAGE),
+            dict(out_logical_off=2 * PAGE, parent_pages_off=0, length=PAGE),
+        ]
+        delta = dict(generation="child", parent="parent", main_logical_bytes=3 * PAGE, inherited=ranges)
+        manifest = self.images / "memory-delta.json"
+        manifest.write_text(json.dumps(delta))
+        output = self.root / "child.img"
+        with source.open("rb") as f:
+            source.unlink()  # The FD pinned before capture must suffice.
+            parent = MemoryParent("parent", 2 * PAGE, f.fileno())
+            receipt = compose_pages(self.images, output, "child", parent)
+            self.assertEqual(output.read_bytes(), b"B" * PAGE + b"X" * PAGE + b"A" * PAGE + b"T" * PAGE)
+            self.assertEqual(receipt["inheritedBytes"], 2 * PAGE)
+            for field, value in (("parent", "other"), ("inherited", ranges[::-1]), ("main_logical_bytes", 5 * PAGE)):
+                with self.subTest(field=field):
+                    manifest.write_text(json.dumps({**delta, field: value}))
+                    with self.assertRaises(ValueError):
+                        compose_pages(self.images, self.root / field, "child", parent)
 
 
 if __name__ == "__main__":

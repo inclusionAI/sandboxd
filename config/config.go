@@ -233,7 +233,7 @@ type RunscConfig struct {
 	// CASPoolDir is the absolute shared directory storing tenant-scoped immutable
 	// CAS page packs (under tenants/<tenant_hash>/packs/).
 	CASPoolDir string `toml:"cas_pool_dir" json:"casPoolDir"`
-	// MemoryDirtyTracking captures changed application pages for incremental CAS checkpoints.
+	// MemoryDirtyTracking captures changed application pages for incremental checkpoints.
 	MemoryDirtyTracking bool `toml:"memory_dirty_tracking" json:"memoryDirtyTracking"`
 	// MemoryCASMode selects off (default) or tenant_cas for 4 KiB page-level
 	// deduplication into CASPoolDir.

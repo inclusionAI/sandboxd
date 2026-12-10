@@ -96,8 +96,8 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if (memoryCASMode == "tenant_cas" || filestoreFormat == "cas-indexed") && !filepath.IsAbs(cfg.RuntimeConfig.Runsc.CASPoolDir) {
 		return nil, fmt.Errorf("configure runsc: tenant_cas / cas-indexed requires absolute cas_pool_dir")
 	}
-	if cfg.RuntimeConfig.Runsc.MemoryDirtyTracking && (platform != config.RunscPlatformSystrap || memoryCASMode != "tenant_cas" || checkpointMode != "incremental") {
-		return nil, fmt.Errorf("memory_dirty_tracking requires systrap, incremental checkpoints and tenant_cas memory")
+	if cfg.RuntimeConfig.Runsc.MemoryDirtyTracking && (platform != config.RunscPlatformSystrap || checkpointMode != "incremental" || (memoryCASMode == "off" && filestoreFormat != "complete")) {
+		return nil, fmt.Errorf("memory_dirty_tracking requires systrap and incremental checkpoints; non-CAS tracked memory requires complete filestores")
 	}
 	maxPacks := cfg.RuntimeConfig.Runsc.MaxPacksPerSnapshot
 	if maxPacks < 0 || maxPacks > 128 {

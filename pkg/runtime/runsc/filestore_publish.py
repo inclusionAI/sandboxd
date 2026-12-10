@@ -2,6 +2,7 @@
 # tools/filestore-poc, licensed under the Apache License, Version 2.0.
 """Compose a complete runsc checkpoint in an ADX-owned private capture directory."""
 
+import argparse
 import bisect
 import contextlib
 import ctypes
@@ -14,7 +15,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
-import sys
+from typing import NamedTuple
 import uuid
 
 PAGE = 4096
@@ -263,19 +264,19 @@ def plan(origin_size, previous, current):
     return changes, shared
 
 
-def valid_image_names(names, indexed_memory):
+def valid_image_names(names, delta_allowed):
     split = {"checkpoint.img", "pages_meta.img", "pages.img"}
     return names in ({"checkpoint.img"}, split) or (
-        indexed_memory and names == split | {"memory-delta.json"}
+        delta_allowed and names == split | {"memory-delta.json"}
     )
 
 
-def capture_digests(snapshot, snapshot_id, indexed_memory):
+def capture_digests(snapshot, snapshot_id, delta_allowed):
     capture = json.loads((snapshot / "capture.json").read_text())
     if capture["snapshot_id"] != snapshot_id:
         raise ValueError("wrong process image capture ID")
     images = capture["images"]
-    if not valid_image_names(set(images), indexed_memory):
+    if not valid_image_names(set(images), delta_allowed):
         raise ValueError("unknown capture image set")
     return images
 
@@ -302,18 +303,67 @@ class FullSnapshot(LocalSnapshot):
         self.identity = {"device": st.st_dev, "inode": st.st_ino}
 
 
-def copy_extent(src, dst, offset, length):
+def copy_extent(src, dst, offset, length, dest_offset=None):
     src.seek(offset)
-    dst.seek(offset)
+    dst.seek(offset if dest_offset is None else dest_offset)
     while length:
         data = src.read(min(4 << 20, length))
         if not data:
-            raise OSError("short frozen filestore")
+            raise OSError("short frozen capture")
         dst.write(data)
         length -= len(data)
 
 
-def publish(cache, frozen, image, output, skip_pages_img=False):
+class MemoryParent(NamedTuple):
+    generation: str
+    main_bytes: int
+    fd: int
+
+
+def compose_pages(image, target, generation, parent):
+    """Interleave local captured bytes and server-side copies into a plain pages.img."""
+    delta = json.loads((image / "memory-delta.json").read_text())
+    if delta["generation"] != generation or (
+        delta.get("parent") and (not parent or delta["parent"] != parent.generation)
+    ):
+        raise ValueError("wrong memory delta generation")
+    main = delta["main_logical_bytes"]
+    if main < 0 or main % PAGE:
+        raise ValueError("invalid main memory size")
+    with (image / "pages.img").open("rb") as src, target.open("xb") as dst:
+        size = os.fstat(src.fileno()).st_size
+        if size % PAGE:
+            raise ValueError("unaligned capture")
+        # Cursor in the compact capture and cursor in the composed stream.
+        captured = logical = 0
+        for r in delta.get("inherited", []):
+            out, old, length = r["out_logical_off"], r["parent_pages_off"], r["length"]
+            if (
+                not delta.get("parent")
+                or out < logical
+                or old < 0
+                or length <= 0
+                or out % PAGE or old % PAGE or length % PAGE
+                or out + length > main
+                or old + length > parent.main_bytes
+            ):
+                raise ValueError("invalid inherited memory range")
+            gap = out - logical
+            copy_extent(src, dst, captured, gap, logical)
+            dst.flush()
+            range_copy(parent.fd, dst.fileno(), length, old, out)
+            captured += gap
+            logical = out + length
+        if size - captured < main - logical:
+            raise ValueError("truncated memory capture")
+        # Includes the trailing pages of private MemoryFiles after the main stream.
+        copy_extent(src, dst, captured, size - captured, logical)
+        dst.flush()
+        os.fsync(dst.fileno())
+    return dict(mainBytes=main, capturedBytes=size, inheritedBytes=logical - captured)
+
+
+def publish(cache, frozen, image, output, skip_pages_img=False, memory_generation=None, memory_parent=None):
     """The runtime serializes checkpoint and delete per sandbox; ADX owns output GC."""
     origin_marker = cache / "origin"
     origin = (
@@ -384,11 +434,12 @@ def publish(cache, frozen, image, output, skip_pages_img=False):
             raise ValueError("composed filestore differs from frozen capture")
         entry = {k: v for k, v in current.entry.items() if k != "delta"}
         (directory / "filestores.json").write_text(json.dumps({"filestores": [entry]}))
+        external_pages = bool(skip_pages_img or memory_generation)
         if origin:
-            hashes = capture_digests(frozen, current.identity["id"], skip_pages_img)
+            hashes = capture_digests(frozen, current.identity["id"], external_pages)
         else:
             names = {p.name for p in image.iterdir()}
-            if not valid_image_names(names, skip_pages_img):
+            if not valid_image_names(names, external_pages):
                 raise ValueError("unexpected process image set")
             hashes = {}
             for name in names:
@@ -397,15 +448,19 @@ def publish(cache, frozen, image, output, skip_pages_img=False):
                     for block in iter(lambda: f.read(1 << 20), b""):
                         digest.update(block)
                     hashes[name] = digest.hexdigest()
-        skip_copy = ("pages.img", "memory-delta.json") if skip_pages_img else ()
+        skip_copy = ("pages.img", "memory-delta.json") if external_pages else ()
         image_dest = output / ".process-images"
         verify_images(image, hashes, image_dest, skip_copy=skip_copy)
+        memory = None
+        if memory_generation:
+            memory = compose_pages(image, image_dest / "pages.img", memory_generation, memory_parent)
+            (image_dest / "pages.img").rename(output / "pages.img")
         for name in hashes:
             if name in skip_copy:
                 continue
             (image_dest / name).rename(output / name)
         image_dest.rmdir()
-        generation = str(uuid.uuid4())
+        generation = memory_generation or str(uuid.uuid4())
         receipt = {
             "generation": generation,
             "local": current.identity,
@@ -416,6 +471,8 @@ def publish(cache, frozen, image, output, skip_pages_img=False):
             "images": hashes,
         }
         receipt["zeroBytes"] = sum(r["length"] for r in changes if r["kind"] == "zero")
+        if memory is not None:
+            receipt["memory"] = memory
         (output / "incremental.json").write_text(json.dumps(receipt))
         for path in [
             directory / "filestores.json",
@@ -439,10 +496,14 @@ def publish(cache, frozen, image, output, skip_pages_img=False):
 
 
 if __name__ == "__main__":
-    raw_args = sys.argv[1:]
-    skip_pages = False
-    if "--skip-pages-img" in raw_args:
-        raw_args.remove("--skip-pages-img")
-        skip_pages = True
-    cache, frozen, image, output = map(Path, raw_args)
-    publish(cache, frozen, image, output, skip_pages_img=skip_pages)
+    parser = argparse.ArgumentParser()
+    for name in ("cache", "frozen", "image", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--skip-pages-img", action="store_true")
+    parser.add_argument("--memory-generation")
+    parser.add_argument("--memory-parent", nargs=3, metavar=("GENERATION", "MAIN_BYTES", "FD"))
+    args = parser.parse_args()
+    parent = args.memory_parent
+    if parent:
+        parent = MemoryParent(parent[0], int(parent[1]), int(parent[2]))
+    publish(args.cache, args.frozen, args.image, args.output, args.skip_pages_img, args.memory_generation, parent)
