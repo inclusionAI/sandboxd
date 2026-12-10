@@ -81,6 +81,28 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
 	}
+	memoryCASMode, err := config.NormalizeRunscMemoryCASMode(cfg.RuntimeConfig.Runsc.MemoryCASMode)
+	if err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	memoryCASCompression, err := config.NormalizeRunscMemoryCASCompression(cfg.RuntimeConfig.Runsc.MemoryCASCompression)
+	if err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	filestoreFormat, err := config.NormalizeRunscFilestoreFormat(cfg.RuntimeConfig.Runsc.FilestoreFormat)
+	if err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	if (memoryCASMode == "tenant_cas" || filestoreFormat == "cas-indexed") && !filepath.IsAbs(cfg.RuntimeConfig.Runsc.CASPoolDir) {
+		return nil, fmt.Errorf("configure runsc: tenant_cas / cas-indexed requires absolute cas_pool_dir")
+	}
+	if cfg.RuntimeConfig.Runsc.MemoryDirtyTracking && (platform != config.RunscPlatformSystrap || checkpointMode != "incremental" || (memoryCASMode == "off" && filestoreFormat != "complete")) {
+		return nil, fmt.Errorf("memory_dirty_tracking requires systrap and incremental checkpoints; non-CAS tracked memory requires complete filestores")
+	}
+	maxPacks := cfg.RuntimeConfig.Runsc.MaxPacksPerSnapshot
+	if maxPacks < 0 || maxPacks > 128 {
+		return nil, fmt.Errorf("configure runsc: max_packs_per_snapshot must be in 0..128, got %d", maxPacks)
+	}
 	root := cfg.RootDir
 	if err := validateExtraArgs(cfg.RuntimeConfig.Runsc.ExtraArgs); err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
@@ -99,17 +121,30 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		return nil, fmt.Errorf("initialize EROFS loop manager: %w", err)
 	}
 
+	if err := recoverGenerationCaches(cfg.RuntimeConfig.FilestoreDir); err != nil {
+		logrus.WithError(err).Warn("could not scan runsc incremental caches at startup")
+	}
+
 	return &Handler{
 		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:           platform,
-			FilestoreDir:       cfg.RuntimeConfig.FilestoreDir,
-			OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:       runscLogPath,
-			IgnoreCgroups:      cfg.DisableCgroup,
-			CheckpointDirectIO: cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:  cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			ReflinkFilestores:  checkpointMode == "reflink",
+			ExtraArgs:                 cfg.RuntimeConfig.Runsc.ExtraArgs,
+			Platform:                  platform,
+			FilestoreDir:              cfg.RuntimeConfig.FilestoreDir,
+			OverlayTmpfsSize:          cfg.RuntimeConfig.OverlayTmpfsSize,
+			DebugLogPath:              runscLogPath,
+			IgnoreCgroups:             cfg.DisableCgroup,
+			CheckpointDirectIO:        cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+			BackgroundRestore:         cfg.RuntimeConfig.Runsc.BackgroundRestore,
+			ReflinkFilestores:         checkpointMode == "reflink",
+			IncrementalFilestores:     checkpointMode == "incremental",
+			CASPoolDir:                cfg.RuntimeConfig.Runsc.CASPoolDir,
+			LazyDemandOnly:            cfg.RuntimeConfig.Runsc.LazyDemandOnly,
+			ExcludeCommittedZeroPages: cfg.RuntimeConfig.Runsc.ExcludeCommittedZeroPages,
+			MemoryDirtyTracking:       cfg.RuntimeConfig.Runsc.MemoryDirtyTracking,
+			MemoryCASMode:             memoryCASMode,
+			MemoryCASCompression:      memoryCASCompression,
+			MaxPacksPerSnapshot:       maxPacks,
+			FilestoreFormat:           filestoreFormat,
 		}),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
@@ -236,7 +271,7 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 		return fmt.Errorf("prepare hosts checkpoint materials: %w", err)
 	}
 	if err := r.runsc.Checkpoint(
-		ctx,
+		withCheckpointTenant(ctx, config.TenantID),
 		config.ID,
 		config.Directory,
 		config.Compress,
@@ -282,9 +317,18 @@ func (r *Handler) Restore(
 	if err != nil {
 		return err
 	}
-	adoptDir, err := filestoreRestoreDirectory(config.CheckpointDir)
+	isCASFilestore, err := isFilestoreCASCheckpoint(config.CheckpointDir)
 	if err != nil {
-		return fmt.Errorf("validate runsc checkpoint filestores: %w", err)
+		return fmt.Errorf("inspect runsc CAS filestore: %w", err)
+	}
+	var adoptDir, filestoreCASOrigin string
+	if isCASFilestore {
+		filestoreCASOrigin = filepath.Join(config.CheckpointDir, filestoreDirectoryName)
+	} else {
+		adoptDir, err = filestoreRestoreDirectory(config.CheckpointDir)
+		if err != nil {
+			return fmt.Errorf("validate runsc checkpoint filestores: %w", err)
+		}
 	}
 	if managedFilestores && adoptDir == "" {
 		return fmt.Errorf("managed file-backed tmpfs restore requires filestore artifacts")
@@ -367,6 +411,8 @@ func (r *Handler) Restore(
 		RootOverlay:        rootOverlay,
 		SeededRootfs:       privateManagedHosts(managedHosts),
 		FilestoreAdoptDir:  adoptDir,
+		FilestoreCASOrigin: filestoreCASOrigin,
+		TenantID:           config.TenantID,
 		Network: NetworkConfig{
 			Interface:   config.Network.Interface,
 			LinkAddress: config.Network.GuestHardwareAddr(),

@@ -32,6 +32,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type checkpointDirectory struct {
@@ -39,7 +40,61 @@ type checkpointDirectory struct {
 	created bool
 }
 
+func sandboxTenantID(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	if t := strings.TrimSpace(labels["adx.tenant_id"]); t != "" {
+		return t
+	}
+	return strings.TrimSpace(labels["tenantid"])
+}
+
 func (h *sandboxService) Checkpoint(
+	ctx context.Context,
+	request *runtime.CheckpointRequest,
+) (*runtime.CheckpointResponse, error) {
+	if request != nil && request.ID != "" && request.TimeoutSeconds > 0 && h.sandboxManager != nil {
+		if sandbox, err := h.sandboxManager.Get(request.ID); err == nil && sandbox.Metadata != nil && config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
+			return waitForFirecrackerCapture(ctx, request, h.checkpoint)
+		}
+	}
+	return h.checkpoint(ctx, request)
+}
+
+// A caller deadline ends the RPC wait, not ownership of a native snapshot that
+// cannot be interrupted. checkpoint retains the per-source reservation,
+// maintenance gate, managed readers, output and execution permit until its
+// runtime call and cleanup really finish.
+func waitForFirecrackerCapture(
+	ctx context.Context,
+	request *runtime.CheckpointRequest,
+	capture func(context.Context, *runtime.CheckpointRequest) (*runtime.CheckpointResponse, error),
+) (*runtime.CheckpointResponse, error) {
+	operationCtx, cancel := context.WithTimeout(ctx, time.Duration(request.TimeoutSeconds)*time.Second)
+	defer cancel()
+	ownedRequest := proto.Clone(request).(*runtime.CheckpointRequest)
+	type result struct {
+		response *runtime.CheckpointResponse
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := capture(operationCtx, ownedRequest)
+		done <- result{response: response, err: err}
+	}()
+	select {
+	case result := <-done:
+		if err := operationCtx.Err(); err != nil {
+			return nil, errord.ToGRPC(err)
+		}
+		return result.response, result.err
+	case <-operationCtx.Done():
+		return nil, errord.ToGRPC(operationCtx.Err())
+	}
+}
+
+func (h *sandboxService) checkpoint(
 	ctx context.Context,
 	request *runtime.CheckpointRequest,
 ) (*runtime.CheckpointResponse, error) {
@@ -158,6 +213,7 @@ func (h *sandboxService) Checkpoint(
 				Compress:     request.Compress,
 				LeaveRunning: request.LeaveRunning,
 				SnapshotType: request.SnapshotType,
+				TenantID:     sandboxTenantID(sandbox.Metadata.Labels),
 			})
 		},
 	)

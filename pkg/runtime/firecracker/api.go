@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -127,6 +128,9 @@ func (api *firecrackerAPI) createSnapshot(
 	fsStatePath,
 	snapshotType string,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	body := map[string]any{
 		"snapshot_type": snapshotType,
 		"snapshot_path": statePath,
@@ -139,7 +143,13 @@ func (api *firecrackerAPI) createSnapshot(
 	// Checkpoint artifacts deliberately remain in the host page cache. The
 	// caller accepts that success does not imply immediate power-loss
 	// durability; avoiding a forced writeback keeps the pause path short.
-	return api.put(ctx, "/snapshot/create", body)
+	// Closing the HTTP request cannot interrupt the VMM's memory-file write.
+	// Keep the native request and its caller-owned cgroup/operation leases until
+	// the VMM replies. The RPC waiter may already have returned cancellation;
+	// the capture worker still owns cleanup and must not move the writer back
+	// into the sandbox's normal memory limit while that write is in progress.
+	err := api.put(context.WithoutCancel(ctx), "/snapshot/create", body)
+	return errors.Join(err, ctx.Err())
 }
 
 func (api *firecrackerAPI) loadSnapshot(
@@ -152,6 +162,9 @@ func (api *firecrackerAPI) loadSnapshot(
 	virtioFSSocketPath,
 	virtioFSStatePath string,
 ) error {
+	return api.loadSnapshotRunning(ctx, statePath, memoryPath, liveMemoryPath, tapName, vsockPath, virtioFSSocketPath, virtioFSStatePath, true)
+}
+func (api *firecrackerAPI) loadSnapshotRunning(ctx context.Context, statePath, memoryPath, liveMemoryPath, tapName, vsockPath, virtioFSSocketPath, virtioFSStatePath string, resume bool) error {
 	backend := map[string]string{
 		"backend_type": "File",
 		"backend_path": memoryPath,
@@ -167,7 +180,7 @@ func (api *firecrackerAPI) loadSnapshot(
 		"snapshot_path":     statePath,
 		"mem_backend":       backend,
 		"track_dirty_pages": true,
-		"resume_vm":         true,
+		"resume_vm":         resume,
 		"network_overrides": []map[string]string{{
 			"iface_id":      "eth0",
 			"host_dev_name": tapName,

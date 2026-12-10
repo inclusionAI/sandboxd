@@ -60,8 +60,10 @@ runtime again when they execute.
 | `snapshot_type` | Checkpoint flavor: empty (automatic), `Full`, `Incremental`, or `SoftDirty` |
 
 `timeout_seconds` must be greater than zero and is enforced by sandboxd.
-Caller cancellation may end the operation earlier. Only one checkpoint may be
+Caller cancellation may end the RPC wait earlier. Only one checkpoint may be
 in progress for a source sandbox at a time.
+
+For Firecracker, a timeout or cancellation ends the RPC wait but does not prove that an already-dispatched native snapshot has stopped. Firecracker cannot interrupt its memory-file write by observing an HTTP disconnect. The capture worker retains the per-source checkpoint reservation, maintenance admission, managed readers, output ownership and execution permit until the native call and cleanup actually finish; the VMM remains in its snapshot memory-charge group while that call is pending. A retry for the same source is rejected while the original capture is still owned. Cancellation before native dispatch skips the call. Cancellation after dispatch waits for the native reply in the worker, then invalidates the incremental lineage, discards unsealed output and resumes a surviving source; the next checkpoint establishes a Full base. No canceled RPC acknowledges a durable checkpoint. An uninterruptible native or filesystem operation can outlive the RPC deadline, so callers must reconcile source state and must not treat cancellation as permission to reuse the source or output directory.
 
 `checkpoint_dir` must be absolute, must not be `/`, and must not contain
 symbolic links. Its parent must already exist. The leaf may be absent, in which
@@ -113,6 +115,32 @@ The server synchronizes every regular file and directory, including the capture 
 `plugin.runtime.runsc.restore_concurrency` optionally limits concurrent runsc restore `Start` RPCs per sandboxd process. Omitted or zero disables this concurrency limit; only an explicitly configured positive value enables it, and valid positive values are between 1 and 1024. When enabled, the permit covers filesystem/image preparation and the runtime restore call, and is acquired before sandbox ID or resource reservation. Requests queue within their existing deadline; cancellation while queued does not create a sandbox. Cold starts, cleanup, and other runtimes do not use this limit. Background page loading can continue after `Start` returns, so this bounds active restore RPCs rather than promising that all background I/O has finished.
 
 If a runsc inventory poll temporarily closes backend admission, a restore waits for a successful poll within the same caller deadline instead of immediately failing the accepted request. This health wait applies even when the concurrency limit is disabled. Runtime advertisement stays withdrawn while the poll is unavailable; the wait never substitutes an empty inventory or reopens health itself. Each admission wait from a caller without a deadline is bounded to one minute. Runtime inventory timeouts, actual backend validation, ownership checks, and cleanup remain enforced.
+
+#### Incremental root filestore (experimental)
+
+Set `plugin.runtime.runsc.checkpoint_mode = "incremental"` on a dedicated worker with a compatible runsc bundle and Python 3.8 or newer at `/usr/bin/python3`. The default is `full`. The local filestore directory must be on reflink-capable XFS. Use a single shared JuiceFS mount with server-side `copy_file_range` for the immutable origin and generation outputs. This mode supports one root filestore. Additional file-backed tmpfs mounts must use the existing reflink mode.
+
+Restore opens the complete parent filestore as a read-only lazy baseline. First writes go to local XFS. Each checkpoint freezes the process images and an XFS reflink in the same runsc call. With `leave_running=true`, execution resumes before publication. The RPC returns success after the publisher has assembled a complete filestore, checked the capture's process images and synchronized the generation. With the default `memory_cas_mode="off"`, each generation includes its full process memory image.
+
+Keep the original restore input available throughout the sandbox lifetime. For consecutive checkpoints the live sandbox keeps its original baseline, while the publisher copies its last published parent and replays changes between adjacent frozen XFS files, including explicit holes. Keep local frozen extents stable during planning. Uncertain FIEMAP results replay conservatively. A missing previous generation triggers reconstruction against the original baseline (or a complete local snapshot for a fresh sandbox). Use a fresh output directory for each attempt. The embedded worker runs within the checkpoint RPC lifetime. The caller owns failed shared output cleanup and visibility, and sandboxd owns the per-sandbox local generation cache until deletion.
+
+On runsc handler startup and before another incremental capture, sandboxd reconciles each local cache against its atomic `latest.json` head. It retains the referenced frozen parent and removes abandoned capture directories and the temporary head. A missing head leaves no committed local parent. An unreadable or malformed head preserves the cache for inspection. The publisher holds the same exclusive cache lock as the daemon and receives a parent-death signal. Recovery skips busy caches at startup and retries on capture. Drain in-flight captures when upgrading from versions that did not take this lock. After a daemon crash, a committed local parent may be used by the next generation even if the interrupted RPC never returned success; shared-output visibility and cleanup remain caller-owned.
+
+With the experimental `cas-indexed` root filestore, the first generation after a lazy restore can import an immutable complete `filestore-0`. It reads inherited data from the validated origin and applies the frozen local ranges, including explicitly cleared pages. A later generation can reuse its committed parent's index. An RWFS-only CAS manifest retains the ordinary split or compressed process-image restore path. The node advances the local generation head only after the process images and RWFS artifacts have both been published. A failed baseline read must stop the affected IO or fault rather than expose the local sparse backing as restored data.
+
+On CPU Systrap nodes, `plugin.runtime.runsc.memory_dirty_tracking=true` enables write tracking for the main application MemoryFile. This requires `checkpoint_mode="incremental"`, the matching runsc, and split uncompressed process images. It defaults to false. Each successful tracked freeze captures changed anonymous pages locally. Untracked memory kinds and exported writable ranges are captured conservatively.
+
+With `filestore_format="complete"` and `memory_cas_mode="off"` (both defaults), the publisher copies unchanged ranges from a pinned parent `pages.img` to their new logical offsets with `copy_file_range` on the shared mount. It fills the gaps and private MemoryFile tail from the captured stream. The result is an ordinary complete `pages.img`; restore needs neither ancestors, packs, a CAS pool, nor a page index. The `generation` in `incremental.json` identifies the tracked epoch when its `memory` section is present; `mainBytes`, `capturedBytes`, and `inheritedBytes` are logical byte counts, not object-store traffic. The receipt's `images` hashes describe the local capture, before composition. The restore RPC donates the ordinary pages FD and sends the epoch when tracking is enabled. Missing parents or legacy complete images without this epoch start a fresh full-memory baseline. This is independent of transparent compression on the shared filesystem. A `compress=true` checkpoint uses the existing untracked compressed-image path.
+
+For `memory_cas_mode="tenant_cas"` or `filestore_format="cas-indexed"`, the two nodes must resolve the same absolute `cas_pool_dir` and tenant identity (`adx.tenant_id` label, falling back to `tenantid`). The tenant pools retain immutable packs after checkpoint directories are deleted. Sandboxd does not garbage-collect these packs.
+
+For uncompressed tracked captures, sandboxd invokes `runsc --memory-dirty-tracking=write-protect ... checkpoint --compression=none --memory-generation=<new-id> [--memory-parent=<committed-id>] --skip-filestore-pages --filestore-snapshot-dir=<frozen-dir> --image-path <staging-dir> <id>`. The optional parent comes from the committed manifest. A restored filestore origin also selects `--filestore-extent-snapshot`. When configured, `lazy_demand_only=true` sets `--restore-page-prefetch=none` before the `create` subcommand and enables background page loading on restore.
+
+Sandboxd creates the target and calls the `containerManager.Restore` control RPC. For tracked indexed memory, it sends the published `cas_refs.json` value `memory.generation` as the JSON field `memory_generation` together with `indexed_pages=true` and the pack count. The FDs are ordered as checkpoint image, pages metadata, pages index, memory packs in index order, optional filestore index and its packs, then the optional platform device. Legacy snapshots and targets with tracking disabled omit `memory_generation`.
+
+The unified runsc CLI equivalent is `runsc --memory-dirty-tracking=write-protect restore --image-path=<generation-dir> --memory-generation=<published-id> --pages-index=<pages_index.bin> [--pages-pack=<pack>]... <id>`. For CAS-indexed RWFS, include `--filestore-index=<filestore_index.bin>` and one `--filestore-pack=<pack>` per manifest entry, in order. Demand-only CLI restore also takes global `--restore-page-prefetch=none` and restore option `--background`.
+
+The parent generation ID is checked at capture and publication. A missing or mismatched baseline, a legacy image, or the pack-count limit triggers a full capture to establish a new baseline. A failed publication keeps the previous local head. A local `memory-delta.json` identifies an unpublished compact page stream and requires the publisher before restore. The snapshot's memory refs report `captured_bytes` (local, before compression), `inherited_bytes` (page bytes skipped at capture), and `stored_new_bytes` (new pack payload). Process state, index metadata, and rwfs have separate costs. Full overwrites still incur first-write protection faults after rearming. Device DMA is outside this mode's supported scope.
 
 `plugin.runtime.runsc.background_restore` defaults to `false`. Setting it to `true` forwards runsc's background page-loading option through the Restore RPC. Restore can then return before the entire memory image has been loaded. Callers must retain immutable checkpoint inputs while the runtime can still access them and measure full memory availability separately from RPC completion. This setting does not change checkpoint publication or output synchronization. It is independent of `checkpoint_mode`: full and reflink checkpoints both support this option. Private restored filestore copies do not release the memory-image and split-page inputs needed by background loading.
 
@@ -193,6 +221,12 @@ checkpoint writers and remains available across operations; its page cache is
 reclaimable under normal host memory pressure. If the move back fails, sandboxd
 leaves the guest paused and terminates the VMM rather than running workload
 threads outside the sandbox cgroup.
+
+Set `[plugin.resource] firecracker_checkpoint_memory_max_bytes = 2147483648` to limit newly charged native snapshot memory with a 2 GiB cgroup v2 budget. The value is an integer byte count, must be positive and aligned to the host page size, and requires enabled cgroup management. Zero leaves a new installation's historical behavior unchanged. The bounded group is a stable sibling derived from the normalized `cgroup_root_name`; different sandbox roots do not change one another's limits. Hardware and PVM handlers using the same root share the budget. No guest memory size, per-sandbox limit, snapshot format or synchronization guarantee changes.
+
+The budget uses `memory.max` across all writers, rather than reserving the logical size of each snapshot as permanently resident memory. Kernel reclaim and writeback can therefore throttle concurrent buffered output and extend the capture pause; the cap is not a promise of improved latency. Previously charged pages, overlay clones, userspace control allocations and old shared-group cache do not move retroactively into this budget. Keep a finite common ancestor and include this component's allowance in the deployment's total reserve; the option neither reserves extra host RAM nor subtracts live usage from scheduler capacity.
+
+Startup preserves a stricter finite limit. Setting or lowering a limit requires an unpopulated group whose remaining `memory.current` does not exceed the requested value; failed writes or mismatched readback reject the handler. A later omission of the option continues using an existing instance group and its limit, so a configuration edit cannot silently route writes around that limit. Increasing an existing hard cap or disabling it requires a separately controlled operator change after draining; restarting alone does not raise it. A capture refuses a missing or loosened budget before moving the VMM instead of recreating an unlimited group. Maintenance emptiness checks include both the historical group and the current instance group. Sandboxd does not delete either group or evict old checkpoints to install the policy.
 
 Restore does not use that paused-snapshot window and still reserves transient
 node memory, raises the target VMM cgroup limit, and retains the raised limit
@@ -467,6 +501,8 @@ Already in-flight `Start` requests are not drained by this shutdown path. A requ
 
 ## Restore through Start
 
+Concurrent network lease persistence barriers may share one committed active-set snapshot when their mutations precede that snapshot. A lease is still handed to a runtime only after a successful durable commit covering its barrier; an earlier or failed commit cannot acknowledge a later mutation. The stored lease format, recovery ownership, rollback and quarantine behavior remain unchanged.
+
 To restore, the caller sends a normal `StartRequest` for the target sandbox and
 sets:
 
@@ -609,3 +645,43 @@ Managed profile Registry transport is operator-owned and keyed by the complete R
 ## Initial process identity
 
 Runtime snapshots preserve process credentials during checkpoint and restore. `StartRequest.process_user` configures the target OCI bundle user: fresh starts use it to launch a process, while restore resumes credentials from the runtime snapshot. Callers supply compatible target OCI configuration; runsc validates its User against the checkpoint spec. Omitting the field retains the configured base user. `SandboxStatus.process_user` reports that bundle configuration rather than observing credentials inside the resumed snapshot. Callers own business-identity and shared-storage configuration. See [initial process UID/GID](process-user.md) for fresh-start defaults and filesystem preparation.
+
+### Firecracker sealed writable disks (experimental)
+
+The matching [Firecracker sealed virtio-blk runtime](https://github.com/akernel-dev/firecracker/pull/11) can restore a conventional v2 snapshot lazily, direct disk writes into local XFS, and publish complete generations to JuiceFS after resume. A starts normally and creates a v2 G0 with its overlay drive configured as Async. A restored B or C enables the new backend. Legacy archives and virtio-fs restores keep their existing paths.
+
+```toml
+[plugin.runtime.firecracker]
+checkpoint_mode = "incremental"
+writable_io_engine = "Async"
+writable_cache_type = "Writeback"
+sealed_checkpoint_helper = "/opt/firecracker/tools/sealed-block/checkpoint.py"
+sealed_checkpoint_scratch = "/juicefs/private/sandboxd-publisher"
+```
+
+Install the matched VMM, its trusted coordinator, Python 3.10+ and libatomic on the host. The scratch directory must already exist, be mode 0700, and be reserved for sandboxd. Use the same writable JuiceFS mount for scratch, source and output directories; keep public checkpoint directories outside scratch. Keep live filestore storage on reflink-enabled local XFS. For an existing deployment, stage and qualify the matching release bundle first. The runtime checks the control-file mapping while the restored VM is paused so an older VMM cannot silently boot with an empty local disk.
+
+To isolate RAM reads from the writable publisher, run two JuiceFS clients for the same volume in the daemon and VMM mount namespace. For example, mount the publisher at `/juicefs`, then mount the independent reader and configure the two views of the existing private directory:
+
+```sh
+juicefs mount --read-only -d "$JFS_META_URL" /juicefs-ro
+```
+
+```toml
+[plugin.runtime.firecracker]
+# In addition to the sealed settings above:
+sealed_checkpoint_scratch = "/juicefs/private/sandboxd-publisher"
+sealed_checkpoint_readonly_scratch = "/juicefs-ro/private/sandboxd-publisher"
+```
+
+The clients must expose the same remote inode numbers on different filesystem devices. A read-only bind of the publisher is rejected because its client can still compact data on reads. Some JuiceFS versions report a writable kernel mount with `--read-only`. In this case sandboxd checks that the client rejects a write-only open of the existing private RAM pin with `EROFS`; the check does not create, truncate, or write the file. Keep both mounts stable while restored sandboxes are live. Only sealed v2 RAM restoration uses the reader. The VMM loads vmstate from its private writable pin, so removing the public name after pinning leaves the restore input available. Publication, later checkpoints, the disk lower and cleanup use the writable mount. Omitting the option preserves single-mount behavior.
+
+For a frequently restored generation, operators can compact its published memory file on a separate writable maintenance client with `juicefs compact --threads 1 /juicefs-maint/public/G1/memory`. Set any `--upload-limit` and `--download-limit` on that maintenance client and schedule compaction outside latency-sensitive captures and restores.
+
+Use the ordinary Restore and Checkpoint RPCs. Leave the snapshot type empty to select KVM Diff on a sealed drive. With leave-running set, the handler drains the device and saves RAM diff and vmstate locally while paused, cuts to a prepared upper, resumes and releases the guest checkpoint handoff, then runs the reference worker to merge local ranges and publish in parallel. The RPC waits until the complete disk, RAM and vmstate are exported and the v2 manifest has been written. A stopping capture keeps the guest paused until commit and then stops it. Each exported directory can be restored independently with a sandboxd reader that accepts the Diff manifest type.
+
+Sandboxd pins the baseline in a per-attempt private shared directory, keeps the previous generation available for replay, and creates separate exported inodes with same-mount copy_file_range. Removing a public output does not detach B's publishing parent. The VMM has read-only access to the lower file. Local XFS holds the active uppers, cumulative merge slots and captured RAM diff. Deleting the sandbox reclaims the private workspace and shared scratch; public checkpoint directories are caller-owned. Keep the configured scratch root stable while sandboxes exist.
+
+Checkpoint operations are serialized per sandbox. If publication fails after the disk cut, a subsequent RPC first finishes the previous pending merge/publication against the private parent, then captures current state to its own destination. A failure with uncertain RAM capture before the cut fences subsequent captures on that VM; restore a committed generation in a fresh sandbox. Host-loss recovery of uncommitted local generations and garbage collection of abandoned node-owned scratch after host loss require orchestration. Managed image collection leases retain their separate same-filesystem requirements.
+
+For a sandboxd RPC smoke test, run `test/e2e/firecracker-sealed.sh` with `SOCKET`, `EROFS_ROOTFS`, and `CHECKPOINT_ROOT` pointing to the isolated daemon, its EROFS fixture and a writable test directory on the publisher mount. It deletes public G0 while B is live, publishes four generations across upper-slot reuse, and restores three of them in reverse order. For failure injection, select `test/e2e/firecracker-sealed-fault.py` as the test daemon's helper, set `SEALED_REAL_HELPER` to the matching runtime helper, and pass the same `SEALED_FAIL_MERGE_MARKER` path to the daemon and the test. The marker injects one post-resume merge ENOSPC.

@@ -33,6 +33,7 @@ import (
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 // Checkpoint writes a v2 checkpoint directory owned by the caller and keeps
@@ -83,6 +84,9 @@ func (handler *Handler) Checkpoint(
 	hasVirtioFS := state.VirtioFS != nil
 
 	api := newFirecrackerAPI(state.APIPath)
+	if state.Sealed {
+		return handler.checkpointSealed(ctx, config, instance, state, api)
+	}
 	requestedType, err := resolveRequestedSnapshotType(
 		handler.checkpointMode, config.SnapshotType,
 	)
@@ -145,51 +149,8 @@ func (handler *Handler) Checkpoint(
 	}
 	tPrepared := time.Now()
 
-	// Best-effort guest flush (U4): sync the writable layer while the guest is
-	// still running, so the overlay cloned below captures quiesced data. A
-	// miss (old guest agent, slow sync, dead vsock) never fails the checkpoint
-	// — the overlay clone is crash-consistent either way.
+	handler.prepareGuestCheckpoint(ctx, state)
 	tFlushed := time.Now()
-	flushCtx, flushCancel := context.WithTimeout(ctx, firecrackerFlushTimeout)
-	flushErr := requestFirecrackerAgentWaiting(
-		flushCtx,
-		state.VsockPath,
-		firecrackerproto.MessageFlush,
-		nil,
-		firecrackerFlushTimeout,
-	)
-	flushCancel()
-	tFlushed = time.Now()
-	if flushErr != nil {
-		logrus.Debugf(
-			"firecracker: guest flush before checkpointing %s skipped: %v",
-			sandboxID, flushErr,
-		)
-	}
-
-	// Best-effort guest shrink (E2B absorption), config-gated because it is
-	// net-negative for read-hot workloads: dropping the caches makes the next
-	// re-read re-materialize pages through block DMA, which re-dirties the
-	// next window (measured: snapshot phase 23-72ms without vs 130-143ms with
-	// on a continuous 512MiB re-read loop). It helps long parks of
-	// cold-cache sandboxes, which is why it stays available.
-	if handler.shrinkBeforeCheckpoint {
-		shrinkCtx, shrinkCancel := context.WithTimeout(ctx, firecrackerFlushTimeout)
-		shrinkErr := requestFirecrackerAgentWaiting(
-			shrinkCtx,
-			state.VsockPath,
-			firecrackerproto.MessageShrink,
-			nil,
-			firecrackerFlushTimeout,
-		)
-		shrinkCancel()
-		if shrinkErr != nil {
-			logrus.Debugf(
-				"firecracker: guest shrink before checkpointing %s skipped: %v",
-				sandboxID, shrinkErr,
-			)
-		}
-	}
 
 	if err := api.pause(ctx); err != nil {
 		discardUnsealedFirecrackerCheckpoint(files)
@@ -386,6 +347,52 @@ func (handler *Handler) Checkpoint(
 		sandboxID, snapshotType, memoryInfo.Size()>>20, config.Directory,
 	)
 	return nil
+}
+
+func (handler *Handler) prepareGuestCheckpoint(ctx context.Context, state firecrackerPersistedState) {
+	// Best-effort guest flush (U4): sync the writable layer while the guest is
+	// still running, so the overlay cloned below captures quiesced data. A
+	// miss (old guest agent, slow sync, dead vsock) never fails the checkpoint
+	// — the overlay clone is crash-consistent either way.
+	flushCtx, flushCancel := context.WithTimeout(ctx, firecrackerFlushTimeout)
+	flushErr := requestFirecrackerAgentWaiting(
+		flushCtx,
+		state.VsockPath,
+		firecrackerproto.MessageFlush,
+		nil,
+		firecrackerFlushTimeout,
+	)
+	flushCancel()
+	if flushErr != nil {
+		logrus.Debugf(
+			"firecracker: guest flush before checkpointing %s skipped: %v",
+			state.ID, flushErr,
+		)
+	}
+
+	// Best-effort guest shrink (E2B absorption), config-gated because it is
+	// net-negative for read-hot workloads: dropping the caches makes the next
+	// re-read re-materialize pages through block DMA, which re-dirties the
+	// next window (measured: snapshot phase 23-72ms without vs 130-143ms with
+	// on a continuous 512MiB re-read loop). It helps long parks of
+	// cold-cache sandboxes, which is why it stays available.
+	if handler.shrinkBeforeCheckpoint {
+		shrinkCtx, shrinkCancel := context.WithTimeout(ctx, firecrackerFlushTimeout)
+		shrinkErr := requestFirecrackerAgentWaiting(
+			shrinkCtx,
+			state.VsockPath,
+			firecrackerproto.MessageShrink,
+			nil,
+			firecrackerFlushTimeout,
+		)
+		shrinkCancel()
+		if shrinkErr != nil {
+			logrus.Debugf(
+				"firecracker: guest shrink before checkpointing %s skipped: %v",
+				state.ID, shrinkErr,
+			)
+		}
+	}
 }
 
 func (handler *Handler) finishCheckpointedSandbox(ctx context.Context, instance *firecrackerInstance) error {
@@ -1030,14 +1037,66 @@ func (handler *Handler) Restore(
 	// memory into sandbox-owned shared live storage, while other restores map
 	// it privately. The writable layer is always sandbox-owned.
 	tPrepared := time.Now()
-	checkpointFiles, memorySize, err := instantiateFirecrackerCheckpoint(
-		ctx,
-		artifact,
-		&handler.digestCache,
-		startConfig.CheckpointDir,
-		stateDir,
-		filepath.Join(storageDir, "overlay.ext4"),
-	)
+	sealed := handler.sealedHelper != "" && artifact.Layout == firecrackerCheckpointLayoutV2Directory && !checkpointHasVirtioFS
+	var checkpointFiles firecrackerCheckpointFiles
+	var readonlyMemory *os.File
+	var memorySize int64
+	if sealed {
+		defer func() {
+			if !keepStorage {
+				if err := handler.cleanSealedScratch(storageDir); err != nil {
+					// Retain the ownership receipt so cleanup can be retried.
+					keepStorage = true
+					retErr = errors.Join(retErr, err)
+				}
+			}
+		}()
+		diskLimit := startConfig.WritableLayerLimitBytes
+		if diskLimit == 0 {
+			diskLimit = handler.defaultDisk
+		}
+		var source *os.File
+		if handler.sealedReadonlyScratch != "" {
+			source, err = openSealedSource(artifact.Files.Memory)
+			if err != nil {
+				return err
+			}
+			defer source.Close()
+		}
+		checkpointFiles, memorySize, err = handler.instantiateSealed(ctx, artifact, storageDir, stateDir, diskLimit)
+		if err == nil && source != nil {
+			private, err := handler.sealedPrivateDir(storageDir)
+			if err != nil {
+				return err
+			}
+			root, err := openReadonlyScratch(handler.sealedReadonlyScratch, handler.sealedScratch)
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			readonlyMemory, err = openSealedMemoryView(source, private, root, memorySize)
+			if err != nil {
+				return err
+			}
+			defer readonlyMemory.Close()
+			if err := verifySealedReadOnlyAccess(root, readonlyMemory); err != nil {
+				return err
+			}
+			// The caller may retire the public name after the bridge has pinned it.
+			checkpointFiles.State = filepath.Join(private, "base", firecrackerCheckpointStateName)
+			// Incremental publication and persisted lineage use the writable pin.
+			checkpointFiles.Memory = filepath.Join(private, "base", firecrackerCheckpointMemoryName)
+		}
+	} else {
+		checkpointFiles, memorySize, err = instantiateFirecrackerCheckpoint(
+			ctx,
+			artifact,
+			&handler.digestCache,
+			startConfig.CheckpointDir,
+			stateDir,
+			filepath.Join(storageDir, "overlay.ext4"),
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -1083,6 +1142,7 @@ func (handler *Handler) Restore(
 		"--api-sock", apiPath,
 		"--id", startConfig.ID,
 	)
+	command.Env = sealedVMMEnv(sealed)
 	command.Dir = stateDir
 	command.Stdout = stdout
 	command.Stderr = stderr
@@ -1104,6 +1164,7 @@ func (handler *Handler) Restore(
 			APIPath:     apiPath,
 			VsockPath:   vsockPath,
 			OverlayPath: checkpointFiles.Overlay,
+			Sealed:      sealed,
 			VirtioFS:    virtioFSState,
 			MemoryMiB:   uint32(memorySize >> 20),
 			Vcpus:       restoredVcpus,
@@ -1149,17 +1210,39 @@ func (handler *Handler) Restore(
 	}
 	readyCancel()
 	tReady := time.Now()
-	if err := api.loadSnapshot(
+	vmmMemory := checkpointFiles.Memory
+	if readonlyMemory != nil {
+		vmmMemory = readonlyMemory.Name()
+	}
+	if err := api.loadSnapshotRunning(
 		startupCtx,
 		checkpointFiles.State,
-		checkpointFiles.Memory,
+		vmmMemory,
 		filepath.Join(storageDir, firecrackerVirtioFSMemory),
 		startConfig.Network.Interface.Name,
 		vsockPath,
 		virtioFSSocketPathIfConfigured(virtioFSState),
 		checkpointFiles.VirtioFSState,
+		!sealed,
 	); err != nil {
 		return fmt.Errorf("load Firecracker checkpoint for %s: %w", startConfig.ID, err)
+	}
+	if sealed {
+		if err := verifySealedMapping(command.Process.Pid, filepath.Join(storageDir, "sealed", "epochs")); err != nil {
+			return err
+		}
+		if readonlyMemory != nil {
+			var expected unix.Stat_t
+			if err := unix.Fstat(int(readonlyMemory.Fd()), &expected); err != nil {
+				return err
+			}
+			if err := verifySealedFileMapping(command.Process.Pid, &expected, "rw-p", "read-only RAM pin"); err != nil {
+				return err
+			}
+		}
+		if err := api.resume(startupCtx); err != nil {
+			return err
+		}
 	}
 	tLoaded := time.Now()
 	agentCtx, agentCancel := context.WithTimeout(startupCtx, firecrackerAgentTimeout)

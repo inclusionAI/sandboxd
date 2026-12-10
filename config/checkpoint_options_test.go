@@ -19,10 +19,14 @@ func TestCheckpointOptionsDefaultOff(t *testing.T) {
 	mode, err := NormalizeRunscCheckpointMode(cfg.RuntimeConfig.Runsc.CheckpointMode)
 	require.NoError(t, err)
 	require.Equal(t, "full", mode)
+	memoryMode, err := NormalizeRunscMemoryCASMode(cfg.RuntimeConfig.Runsc.MemoryCASMode)
+	require.NoError(t, err)
+	require.Equal(t, "off", memoryMode)
+	require.False(t, cfg.RuntimeConfig.Runsc.MemoryDirtyTracking)
 }
 
 func TestCheckpointOptionsTOML(t *testing.T) {
-	for _, mode := range []string{"full", "reflink"} {
+	for _, mode := range []string{"full", "reflink", "incremental"} {
 		for _, background := range []bool{false, true} {
 			for _, syncOutput := range []bool{false, true} {
 				t.Run(fmt.Sprintf("mode=%s/background=%t/sync=%t", mode, background, syncOutput), func(t *testing.T) {

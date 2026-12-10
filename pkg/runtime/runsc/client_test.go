@@ -218,7 +218,7 @@ func TestExtraArgs(t *testing.T) {
 			t.Fatalf("extra args = %v, want %v", client.Options.ExtraArgs, want)
 		}
 	}
-	for _, arg := range []string{"", "--", "--log", "--log-format", "--net-raw", "--allow-packet-socket-write", "create", "true", "--root=/other", "--network=host", "--platform=kvm", "--overlay2=none", "--ignore-cgroups=true", "--debug-log=/other", "--bundle=/other"} {
+	for _, arg := range []string{"", "--", "--log", "--log-format", "--net-raw", "--allow-packet-socket-write", "create", "true", "--root=/other", "--network=host", "--platform=kvm", "--overlay2=none", "--ignore-cgroups=true", "--debug-log=/other", "--bundle=/other", "--filestore-lazy-restore=lazy"} {
 		if err := validateExtraArgs([]string{arg}); err == nil {
 			t.Errorf("accepted invalid extra arg %q", arg)
 		}
@@ -450,7 +450,8 @@ func TestOpenRestoreFilesSingleFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, havePagesFile, err := openRestoreFiles(imagePath)
+	root := openTestRoot(t, tempDir)
+	files, havePagesFile, err := openRestoreFiles(root, filepath.Base(imagePath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +477,8 @@ func TestOpenRestoreFilesSplitPages(t *testing.T) {
 		}
 	}
 
-	files, havePagesFile, err := openRestoreFiles(paths[0])
+	root := openTestRoot(t, tempDir)
+	files, havePagesFile, err := openRestoreFiles(root, filepath.Base(paths[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +506,8 @@ func TestOpenRestoreFilesRejectsIncompletePages(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			files, havePagesFile, err := openRestoreFiles(imagePath)
+			root := openTestRoot(t, tempDir)
+			files, havePagesFile, err := openRestoreFiles(root, filepath.Base(imagePath))
 			if err == nil || !strings.Contains(err.Error(), "incomplete checkpoint page files") {
 				closeFiles(files)
 				t.Fatalf("openRestoreFiles() error = %v, want incomplete page files", err)
@@ -514,6 +517,16 @@ func TestOpenRestoreFilesRejectsIncompletePages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return root
 }
 
 func fileNames(files []*os.File) []string {
