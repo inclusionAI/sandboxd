@@ -357,6 +357,36 @@ func TestExtractLayerTar_PreservesModeRegardlessOfUmask(t *testing.T) {
 	}
 }
 
+func TestOCILowerDirPreservesStickyBit(t *testing.T) {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	header := &tar.Header{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 01777}
+	if err := writer.WriteHeader(header); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	extracted := t.TempDir()
+	if _, err := extractLayerTar(bytes.NewReader(archive.Bytes()), extracted); err != nil {
+		t.Fatalf("extract layer: %v", err)
+	}
+	chain := t.TempDir()
+	if err := copyLayerTree(extracted, chain); err != nil {
+		t.Fatalf("materialize chain lowerdir: %v", err)
+	}
+	for _, dir := range []string{extracted, chain} {
+		info, err := os.Stat(filepath.Join(dir, "tmp"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode() & (os.ModePerm | os.ModeSticky); mode != os.FileMode(0777)|os.ModeSticky {
+			t.Errorf("%s/tmp permissions = %v, want %v", dir, mode, os.FileMode(0777)|os.ModeSticky)
+		}
+	}
+}
+
 func TestReconcileState_FixesMountAndLayerRefs(t *testing.T) {
 	mgr := newTestManager(t)
 	defer mgr.store.close()
@@ -923,7 +953,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("new hash: %v", err)
 	}
 
-	layerDir, err := mgr.store.getOrCreateLayerDir(hash.String())
+	layerDir, err := mgr.store.getOrCreateLayerDir(materializedCacheKey(hash.String()))
 	if err != nil {
 		t.Fatalf("getOrCreateLayerDir: %v", err)
 	}
@@ -950,7 +980,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("expected recovered layer size > 0, got %d", rec.SizeBytes)
 	}
 
-	stored, err := mgr.store.getLayer(hash.String())
+	stored, err := mgr.store.getLayer(materializedCacheKey(hash.String()))
 	if err != nil {
 		t.Fatalf("get recovered layer: %v", err)
 	}
@@ -965,7 +995,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 	}
 }
 
-func TestEnsureLayerExtracted_KeepLegacyLayerPathNoMigration(t *testing.T) {
+func TestEnsureLayerExtracted_KeepRecordedLayerPath(t *testing.T) {
 	mgr := newTestManager(t)
 	defer mgr.store.close()
 
@@ -982,14 +1012,15 @@ func TestEnsureLayerExtracted_KeepLegacyLayerPathNoMigration(t *testing.T) {
 		t.Fatalf("write legacy file: %v", err)
 	}
 
-	layerDir, err := mgr.store.getOrCreateLayerDir(hash.String())
+	key := materializedCacheKey(hash.String())
+	layerDir, err := mgr.store.getOrCreateLayerDir(key)
 	if err != nil {
 		t.Fatalf("getOrCreateLayerDir: %v", err)
 	}
 	mappedPath := filepath.Join(mgr.layersDir, layerDir, "fs")
 
 	if err := mgr.store.putLayer(&LayerRecord{
-		Digest:        hash.String(),
+		Digest:        key,
 		Path:          legacyPath,
 		RefCount:      0,
 		RefZeroAtUnix: 0,
@@ -1041,7 +1072,7 @@ func TestExtractLayersWithWorkers_RollsBackReservedRefsOnError(t *testing.T) {
 		t.Fatalf("extractLayersWithWorkers() error = nil, want non-nil")
 	}
 
-	layer, err := mgr.store.getLayer(goodHash.String())
+	layer, err := mgr.store.getLayer(materializedCacheKey(goodHash.String()))
 	if err != nil {
 		t.Fatalf("get good layer: %v", err)
 	}
@@ -1086,7 +1117,7 @@ func TestExtractLayersWithWorkers_ConcurrentAndOrdered(t *testing.T) {
 			started: started[i],
 			unblock: gate,
 		})
-		wantDigests = append(wantDigests, hash.String())
+		wantDigests = append(wantDigests, materializedCacheKey(hash.String()))
 	}
 
 	type extractionResult struct {
@@ -1272,8 +1303,8 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat chain config: %v", err)
 	}
-	if !os.SameFile(sourceInfo, targetInfo) {
-		t.Fatalf("expected chain lowerdir file to be hardlinked from source layer")
+	if os.SameFile(sourceInfo, targetInfo) {
+		t.Fatal("chain file shares its inode with the extracted layer")
 	}
 }
 
@@ -1319,6 +1350,50 @@ func TestEnsureChainLowerDirs_RollsBackReservedRefsOnError(t *testing.T) {
 	}
 	if firstChain.RefZeroAtUnix == 0 {
 		t.Fatalf("expected first chain ref-zero timestamp to be set after rollback")
+	}
+}
+
+func TestMaterializeChainLowerDirPreservesLogicalLinkCounts(t *testing.T) {
+	mgr := newTestManager(t)
+	defer mgr.store.close()
+	source, target := filepath.Join(t.TempDir(), "layer"), filepath.Join(t.TempDir(), "chain")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"model", "config"} {
+		if err := os.WriteFile(filepath.Join(source, name), []byte(name), 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(filepath.Join(source, "config"), filepath.Join(source, "config-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.materializeChainLowerDir(source, target); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct {
+		name, content string
+		links         uint64
+	}{
+		{"model", "model", 1},
+		{"config", "config", 2},
+		{"config-alias", "config", 2},
+	} {
+		path := filepath.Join(target, entry.name)
+		content, err := os.ReadFile(path)
+		if err != nil || string(content) != entry.content {
+			t.Fatalf("read %s: got %q, err = %v, want %q", path, content, err, entry.content)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := uint64(info.Sys().(*syscall.Stat_t).Nlink); got != entry.links {
+			t.Errorf("%s link count = %d, want %d", path, got, entry.links)
+		}
+		if mode := info.Mode().Perm(); mode != 0640 {
+			t.Errorf("%s mode = %v, want 0640", path, mode)
+		}
 	}
 }
 

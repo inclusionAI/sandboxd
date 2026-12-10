@@ -36,7 +36,8 @@ var (
 	ErrChainNotFound = errors.New("chain not found")
 )
 
-// LayerRecord stores local extracted layer metadata.
+// LayerRecord stores local extracted layer metadata. Digest is the cache key
+// and can include the version of the materialized filesystem.
 type LayerRecord struct {
 	Digest        string `json:"digest"`
 	Path          string `json:"path"`
@@ -46,7 +47,8 @@ type LayerRecord struct {
 	LastUsedUnix  int64  `json:"last_used_unix"`
 }
 
-// ChainRecord stores local lowdir metadata keyed by Docker-style chainID.
+// ChainRecord stores local lowerdir metadata keyed by a materialization version
+// and Docker-style chain ID. Legacy records have an unversioned chain ID.
 type ChainRecord struct {
 	ChainID       string `json:"chain_id"`
 	Path          string `json:"path"`

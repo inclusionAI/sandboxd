@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -62,7 +63,11 @@ func validImmutableRecord(record *immutableImageRecord, imageURL string) bool {
 	if record == nil || record.ImageURL != imageURL || record.ImageProcess == nil || len(record.LayerDigests) == 0 || len(record.ChainIDs) != len(record.LayerDigests) {
 		return false
 	}
-	for _, digest := range append(append([]string(nil), record.LayerDigests...), record.ChainIDs...) {
+	for _, key := range append(append([]string(nil), record.LayerDigests...), record.ChainIDs...) {
+		digest, current := strings.CutPrefix(key, materializedCachePrefix)
+		if !current {
+			return false
+		}
 		if hash, err := v1.NewHash(digest); err != nil || hash.Algorithm != "sha256" || len(hash.Hex) != 64 {
 			return false
 		}
@@ -140,6 +145,9 @@ func (m *Manager) resolveImageLayers(ctx context.Context, imageURL string, stage
 	chains, err := buildChainIDs(diffIDs)
 	if err != nil {
 		return nil, err
+	}
+	for i, chain := range chains {
+		chains[i] = materializedCacheKey(chain)
 	}
 	stage("build_chain_ids", time.Since(started))
 	started = time.Now()

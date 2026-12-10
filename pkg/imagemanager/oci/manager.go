@@ -45,6 +45,10 @@ import (
 
 const (
 	containerNamePrefix = "akernel-oci-"
+	// Materialized layers and lowerdirs from the original cache lacked sticky
+	// permissions and shared file inodes across chains. Keep their records for
+	// mounted sandboxes and let normal GC retire them once unreferenced.
+	materializedCachePrefix = "v2:"
 
 	// PruneInterval is the interval between background disk-pressure GC checks.
 	PruneInterval = 2 * time.Minute
@@ -871,6 +875,10 @@ func (m *Manager) ensureLayerExtracted(layer v1.Layer) (*LayerRecord, error) {
 	return m.ensureLayerExtractedWithContext(context.Background(), layer)
 }
 
+func materializedCacheKey(id string) string {
+	return materializedCachePrefix + id
+}
+
 func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.Layer) (*LayerRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -880,7 +888,7 @@ func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.
 	if err != nil {
 		return nil, fmt.Errorf("failed to get layer digest: %w", err)
 	}
-	digestStr := digest.String()
+	digestStr := materializedCacheKey(digest.String())
 	unlockLayer, err := m.acquireLayerLockWithContext(ctx, digestStr)
 	if err != nil {
 		return nil, err
@@ -1127,10 +1135,10 @@ func (m *Manager) materializeChainLowerDir(sourcePath string, targetPath string)
 	if err := os.RemoveAll(tmpDir); err != nil {
 		return fmt.Errorf("failed to cleanup chain lowerdir temp dir %s: %w", tmpDir, err)
 	}
-	if err := buildHardlinkTree(sourcePath, tmpDir); err != nil {
+	defer os.RemoveAll(tmpDir)
+	if err := copyLayerTree(sourcePath, tmpDir); err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpDir)
 
 	if err := os.RemoveAll(targetPath); err != nil {
 		return fmt.Errorf("failed to cleanup chain lowerdir target %s: %w", targetPath, err)
@@ -1141,7 +1149,16 @@ func (m *Manager) materializeChainLowerDir(sourcePath string, targetPath string)
 	return nil
 }
 
-func buildHardlinkTree(sourceRoot string, targetRoot string) error {
+type layerFileID struct {
+	device uint64
+	inode  uint64
+}
+
+func copyLayerTree(sourceRoot string, targetRoot string) error {
+	return copyLayerDirectory(sourceRoot, targetRoot, make(map[layerFileID]string))
+}
+
+func copyLayerDirectory(sourceRoot string, targetRoot string, links map[layerFileID]string) error {
 	info, err := os.Lstat(sourceRoot)
 	if err != nil {
 		return fmt.Errorf("failed to stat source lowerdir %s: %w", sourceRoot, err)
@@ -1168,10 +1185,7 @@ func buildHardlinkTree(sourceRoot string, targetRoot string) error {
 
 		switch {
 		case entryInfo.IsDir():
-			if err := buildHardlinkTree(sourcePath, targetPath); err != nil {
-				return err
-			}
-			if err := copyDirectoryMetadata(sourcePath, targetPath, entryInfo); err != nil {
+			if err := copyLayerDirectory(sourcePath, targetPath, links); err != nil {
 				return err
 			}
 		case entryInfo.Mode()&os.ModeSymlink != 0:
@@ -1182,6 +1196,10 @@ func buildHardlinkTree(sourceRoot string, targetRoot string) error {
 			if err := os.Symlink(linkTarget, targetPath); err != nil {
 				return fmt.Errorf("failed to create symlink %s -> %s: %w", targetPath, linkTarget, err)
 			}
+		case entryInfo.Mode().IsRegular():
+			if err := copyLayerRegularFile(sourcePath, targetPath, entryInfo, links); err != nil {
+				return err
+			}
 		default:
 			if err := os.Link(sourcePath, targetPath); err != nil {
 				return fmt.Errorf("failed to hardlink %s -> %s: %w", sourcePath, targetPath, err)
@@ -1189,23 +1207,64 @@ func buildHardlinkTree(sourceRoot string, targetRoot string) error {
 		}
 	}
 
-	return copyDirectoryMetadata(sourceRoot, targetRoot, info)
+	return copyLayerMetadata(sourceRoot, targetRoot, info)
 }
 
-func copyDirectoryMetadata(sourcePath string, targetPath string, info os.FileInfo) error {
-	if err := os.Chmod(targetPath, info.Mode().Perm()); err != nil {
-		return fmt.Errorf("failed to copy mode for %s: %w", targetPath, err)
+func copyLayerRegularFile(sourcePath, targetPath string, info os.FileInfo, links map[layerFileID]string) error {
+	var key layerFileID
+	stat, known := info.Sys().(*syscall.Stat_t)
+	hasLinks := known && stat.Nlink > 1
+	if hasLinks {
+		key = layerFileID{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
+		if first, ok := links[key]; ok {
+			if err := os.Link(first, targetPath); err != nil {
+				return fmt.Errorf("link layer file %s to %s: %w", targetPath, first, err)
+			}
+			return nil
+		}
 	}
+
+	// Each chain owns its file inodes. Only links within the layer share an inode.
+	if err := copyLayerFile(sourcePath, targetPath); err != nil {
+		return err
+	}
+	if err := copyLayerMetadata(sourcePath, targetPath, info); err != nil {
+		return err
+	}
+	if hasLinks {
+		links[key] = targetPath
+	}
+	return nil
+}
+
+func copyLayerFile(sourcePath, targetPath string) error {
+	source, err := os.Open(sourcePath)
+	if err != nil {
+		return fmt.Errorf("open layer file %s: %w", sourcePath, err)
+	}
+	defer source.Close()
+	target, err := os.OpenFile(targetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("create chain file %s: %w", targetPath, err)
+	}
+	copyErr := copyLayerFileContents(target, source)
+	if err := errors.Join(copyErr, target.Close()); err != nil {
+		return fmt.Errorf("copy layer file %s to %s: %w", sourcePath, targetPath, err)
+	}
+	return nil
+}
+
+func copyLayerMetadata(sourcePath string, targetPath string, info os.FileInfo) error {
 	if err := copyOwnership(targetPath, info); err != nil {
 		return err
+	}
+	if err := os.Chmod(targetPath, info.Mode()&(os.ModePerm|os.ModeSticky)); err != nil {
+		return fmt.Errorf("failed to copy mode for %s: %w", targetPath, err)
 	}
 	if err := copyTimes(targetPath, info); err != nil {
 		return err
 	}
-	if err := copyXattrs(sourcePath, targetPath); err != nil {
-		return err
-	}
-	return nil
+	return copyXattrs(sourcePath, targetPath)
 }
 
 func copyOwnership(targetPath string, info os.FileInfo) error {
@@ -1442,7 +1501,8 @@ func createSpecialNode(target string, hdr *tar.Header) error {
 
 func applyMetadata(target string, hdr *tar.Header) error {
 	if hdr.Typeflag != tar.TypeSymlink {
-		if err := os.Chmod(target, os.FileMode(hdr.Mode)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		mode := hdr.FileInfo().Mode() & (os.ModePerm | os.ModeSticky)
+		if err := os.Chmod(target, mode); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("failed to set mode for %s: %w", target, err)
 		}
 		if err := os.Chtimes(target, hdr.AccessTime, hdr.ModTime); err != nil && !errors.Is(err, os.ErrNotExist) {

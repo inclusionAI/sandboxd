@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 )
 
@@ -17,7 +19,7 @@ func seedImmutable(t *testing.T, manager *Manager, image string, count int) *imm
 	t.Helper()
 	record := &immutableImageRecord{ImageURL: image, Env: []string{"CASE=original"}, ImageProcess: &imageconfig.Process{Cmd: []string{"serve"}, Cwd: "/app"}}
 	for i := range count {
-		digest := "sha256:" + strings.Repeat(string(rune('a'+i)), 64)
+		digest := materializedCacheKey("sha256:" + strings.Repeat(string(rune('a'+i)), 64))
 		path := filepath.Join(manager.layersDir, string(rune('a'+i)), "fs")
 		if err := os.MkdirAll(path, 0755); err != nil {
 			t.Fatal(err)
@@ -29,7 +31,7 @@ func seedImmutable(t *testing.T, manager *Manager, image string, count int) *imm
 			t.Fatal(err)
 		}
 		record.LayerDigests = append(record.LayerDigests, digest)
-		record.ChainIDs = append(record.ChainIDs, "sha256:"+strings.Repeat(string(rune('c'+i)), 64))
+		record.ChainIDs = append(record.ChainIDs, materializedCacheKey("sha256:"+strings.Repeat(string(rune('c'+i)), 64)))
 	}
 	if err := manager.store.putImmutableImage(record); err != nil {
 		t.Fatal(err)
@@ -98,5 +100,52 @@ func TestMutableTagsNeverUseImmutableMetadata(t *testing.T) {
 	got, err := m.reserveCachedImage(context.Background(), image)
 	if got != nil || err != nil {
 		t.Fatalf("mutable tag was cached: %+v %v", got, err)
+	}
+}
+
+func TestLegacyImageCacheKeepsMountsWithoutReusingOldLayers(t *testing.T) {
+	mgr := newTestManager(t)
+	defer mgr.store.close()
+	image := "registry.example/base@sha256:" + strings.Repeat("1", 64)
+	digest := "sha256:" + strings.Repeat("2", 64)
+	chainID := "sha256:" + strings.Repeat("3", 64)
+	layerDir, err := mgr.store.getOrCreateLayerDir(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layerPath := filepath.Join(mgr.layersDir, layerDir, "fs")
+	if err := os.MkdirAll(layerPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.store.putLayer(&LayerRecord{Digest: digest, Path: layerPath, RefCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	record := &immutableImageRecord{
+		ImageURL: image, LayerDigests: []string{digest}, ChainIDs: []string{chainID},
+		ImageProcess: &imageconfig.Process{Cmd: []string{"serve"}},
+	}
+	if err := mgr.store.putImmutableImage(record); err != nil {
+		t.Fatal(err)
+	}
+	if cached, err := mgr.reserveCachedImage(context.Background(), image); err != nil || cached != nil {
+		t.Fatalf("legacy image cache should miss: %+v %v", cached, err)
+	}
+
+	hash, err := v1.NewHash(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := mgr.ensureLayerExtracted(sleepLayer{digest: hash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Path == layerPath {
+		t.Fatal("new extraction reused a legacy layer directory")
+	}
+	if legacy, err := mgr.store.getLayer(digest); err != nil || legacy == nil || legacy.RefCount != 1 {
+		t.Fatalf("legacy layer reference changed: %+v %v", legacy, err)
+	}
+	if _, err := os.Stat(layerPath); err != nil {
+		t.Fatal(err)
 	}
 }
