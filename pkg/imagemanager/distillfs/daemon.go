@@ -938,6 +938,15 @@ func (d *Daemon) unmountForGC() bool {
 	return true
 }
 
+func (d *Daemon) unmountTimeout() time.Duration {
+	// A Nydus daemon can wait for shared ChunkDB writes after FUSE stops.
+	// Leave time for forced exit and mount cleanup within a 30s delete RPC.
+	if d.meta.SourceType == "nydus" {
+		return min(daemonUnmountTimeout, 10*time.Second)
+	}
+	return daemonUnmountTimeout
+}
+
 // unmountLocked performs the actual unmount. Caller must hold d.mu.
 func (d *Daemon) unmountLocked() error {
 	// Start timing operation
@@ -945,7 +954,7 @@ func (d *Daemon) unmountLocked() error {
 	defer timing.End()
 	logrus.WithFields(d.daemonLogFields()).Info("daemon unmount path started")
 
-	timeout := time.NewTimer(daemonUnmountTimeout)
+	timeout := time.NewTimer(d.unmountTimeout())
 	defer timeout.Stop()
 	defer func() {
 		stageStart := time.Now()

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -868,6 +869,76 @@ func TestDaemon_Mount_StateTransitions(t *testing.T) {
 	// State should not be Running after failed mount
 	if mock.getState() == DaemonStateRunning {
 		t.Error("State should not be Running after failed mount")
+	}
+}
+
+func TestDaemonUnmountTimeoutBySource(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	for _, source := range []string{"", "oss", "nydus"} {
+		d.meta.SourceType = source
+		want := daemonUnmountTimeout
+		if source == "nydus" {
+			want = min(want, 10*time.Second)
+		}
+		if got := d.unmountTimeout(); got != want {
+			t.Errorf("source %q: timeout %v, want %v", source, got, want)
+		}
+	}
+}
+
+func TestNydusUnmountForcesStalledDaemonExit(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.isAliveFunc = nil
+	if err := os.Mkdir(d.meta.MountPoint, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for the child to ignore TERM before starting the real watcher.
+	cmd := exec.Command("sh", "-c", "trap '' TERM; echo ready; read line")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	var ready string
+	if _, err := fmt.Fscanln(out, &ready); err != nil || ready != "ready" {
+		t.Fatalf("daemon failed to start: %v", err)
+	}
+	pid := strconv.Itoa(cmd.Process.Pid)
+	d.binPath, err = os.Readlink("/proc/" + pid + "/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d.meta.PidFilePath, []byte(pid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.setState(DaemonStateRunning)
+	start := time.Now()
+	if err := d.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < d.unmountTimeout() || elapsed >= 20*time.Second {
+		t.Fatalf("unexpected unmount duration %v", elapsed)
+	}
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("expected SIGKILL, got %v", err)
+	}
+	if _, err := os.Stat(d.meta.PidFilePath); !os.IsNotExist(err) || d.getState() != DaemonStateStopped {
+		t.Fatal("daemon state or pid file survived unmount")
 	}
 }
 
