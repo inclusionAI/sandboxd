@@ -29,6 +29,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	remoteTransport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
@@ -50,7 +51,11 @@ type RegistryClient struct {
 	bootstrapCache     *bootstrapCache
 	bootstrapCacheLock sync.Mutex
 
+	stageMu        sync.Mutex
+	reservedBlocks uint64 // In-flight blob downloads sharing this manager's filesystem.
+
 	// The following hooks are for unit tests only.
+	stageStatfsFn      func(string, *unix.Statfs_t) error
 	fetchImageFn       func(context.Context, string, string, bool) (v1.Image, error)
 	isNydusImageFn     func(v1.Image) (bool, error)
 	extractBootstrapFn func(context.Context, v1.Image, string) (string, error)

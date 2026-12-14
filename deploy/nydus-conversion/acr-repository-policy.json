@@ -1,0 +1,15 @@
+{
+  "Version": "1",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "cr:PullRepository",
+        "cr:PushRepository"
+      ],
+      "Resource": [
+        "acs:cr:<REGION>:<ACCOUNT_ID>:repository/<INSTANCE_ID>/<NAMESPACE>/<REPOSITORY>"
+      ]
+    }
+  ]
+}

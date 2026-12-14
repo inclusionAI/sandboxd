@@ -48,6 +48,7 @@ type Config struct {
 	OSSTemplate       string
 	NydusTemplate     string
 	NydusSuffix       string
+	StageNydusBlobs   bool
 	OSSAuthsPath      string
 	RegistryAuthsPath string
 	CgroupMemoryLimit string // human-readable: "512MiB" / "2GiB" / raw bytes; "0" / "" = no limit
@@ -126,6 +127,7 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 
 	mgr, err := distillfs.NewManager(&distillfs.ManagerConfig{
 		ChunkDBSize:       cfg.ChunkDBSize,
+		StageNydusBlobs:   cfg.StageNydusBlobs,
 		Context:           context.Background(),
 		Root:              cfg.Root,
 		OSSCfgPath:        cfg.OSSTemplate,

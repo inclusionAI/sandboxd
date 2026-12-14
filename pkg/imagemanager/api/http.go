@@ -298,8 +298,14 @@ func (w *HttpWorker) mountNydusContext(ctx context.Context, req *NydusMountReque
 
 	// Stage 2: Check if daemon already exists
 	stageStart = time.Now()
+	derived := ctx.Value(derivedNydusKey{}) == true
 	d := w.mgr.GetDaemon(id)
 	if d != nil {
+		if derived && !d.SupportsDerivedNydus() {
+			err := fmt.Errorf("existing lazy mount cannot satisfy staged Nydus policy")
+			timing.Fail(err)
+			return nil, err
+		}
 		logrus.Infof("daemon %s for image %s already exists, reusing it", id, req.ImageURL)
 
 		info := &MountInfo{
@@ -328,11 +334,12 @@ func (w *HttpWorker) mountNydusContext(ctx context.Context, req *NydusMountReque
 	// Stage 3: Create daemon options
 	stageStart = time.Now()
 	opts := &distillfs.DaemonCreateOpt{
-		ID:         id,
-		Name:       strings.ReplaceAll(req.ImageURL, "/", "_"),
-		MountPoint: req.MountPoint,
-		SourceType: "nydus",
-		ImageURL:   req.ImageURL,
+		ID:           id,
+		Name:         strings.ReplaceAll(req.ImageURL, "/", "_"),
+		MountPoint:   req.MountPoint,
+		SourceType:   "nydus",
+		DerivedNydus: derived,
+		ImageURL:     req.ImageURL,
 	}
 	logrus.WithFields(logrus.Fields{
 		"daemon_id":   opts.ID,

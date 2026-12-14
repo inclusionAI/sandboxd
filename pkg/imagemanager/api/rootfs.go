@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 )
 
 // RootfsPlan is resolved before sharing a rootfs. Only a derived Nydus
@@ -34,8 +37,11 @@ func (s *SharedOCIService) ResolveRootfs(ctx context.Context, image string) (Roo
 	return RootfsPlan{ImageURL: image}, nil
 }
 
+type derivedNydusKey struct{}
+
 // OptionalNydusContext leaves time for an OCI retry within the same start.
 func OptionalNydusContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, derivedNydusKey{}, true)
 	if deadline, ok := ctx.Deadline(); ok {
 		return context.WithTimeout(ctx, time.Until(deadline)/2)
 	}
@@ -118,19 +124,56 @@ func (w *HttpWorker) resolveTag(ctx context.Context, tag name.Tag) (RootfsPlan, 
 	}
 	if err != nil {
 		if w.conversion != nil && missingManifest(err, tag.TagStr()+w.nydusSuffix) {
-			w.conversion.Enqueue(ref, tag.Name())
+			w.enqueueConversion(ref, tag)
 		}
 		return RootfsPlan{ImageURL: ref}, nil
 	}
 	// Older, independently published siblings follow the existing naming
 	// convention. Never run a marked derivative after its source tag moved.
 	origin := converted.Config.Labels[conversion.SourceLabel]
+	if staleSibling(converted, source) {
+		w.enqueueConversion(ref, tag)
+	}
 	if !converted.Nydus || (origin != "" && origin != source.Digest.String()) {
 		return RootfsPlan{ImageURL: ref}, nil
 	}
 	nydusRef := tag.Context().Digest(converted.Digest.String()).Name()
+	// A shared root may bypass the mount callback entirely.
+	if !distillfs.SupportsDerivedNydus(w.mgr, generateNydusID(nydusRef)) {
+		return RootfsPlan{ImageURL: ref}, nil
+	}
 	w.nydusCache.Set(nydusRef, true)
 	return RootfsPlan{ImageURL: nydusRef, FallbackOCI: ref}, nil
+}
+
+// Only replace a Nydus sibling with a well-formed ownership marker.
+// An unrelated image or a malformed marker is never a free destination.
+func staleSibling(converted, source nydus.ManifestInfo) bool {
+	origin, err := v1.NewHash(converted.Config.Labels[conversion.SourceLabel])
+	return converted.Nydus && err == nil && origin.Algorithm == "sha256" && origin != source.Digest
+}
+
+func (w *HttpWorker) enqueueConversion(ref string, tag name.Tag) {
+	// A queued job can outlive the request and its registry observations.
+	// Recheck at the origin, bypassing any proxy's cached tag resolution.
+	client := w.nydusClient
+	w.conversion.Enqueue(ref, tag.Name(), func(ctx context.Context) (bool, error) {
+		source, err := client.InspectImage(ctx, tag.Name(), "")
+		if err != nil {
+			return false, err
+		}
+		if source.Nydus || len(source.Config.OnBuild) > 0 || tag.Context().Digest(source.Digest.String()).Name() != ref {
+			return false, nil
+		}
+		sibling, err := client.InspectImage(ctx, tag.Name()+conversion.NydusSuffix, "")
+		if err != nil {
+			if missingManifest(err, tag.TagStr()+conversion.NydusSuffix) {
+				return true, nil
+			}
+			return false, err
+		}
+		return staleSibling(sibling, source), nil
+	})
 }
 
 func missingManifest(err error, tag string) bool {

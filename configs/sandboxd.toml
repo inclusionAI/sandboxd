@@ -154,6 +154,9 @@ distill_fs_bin = "/usr/local/bin/distill_fs"
 oss_template = "/etc/sandboxd/oss.json"
 nydus_template = "/etc/sandboxd/registry.json"
 nydus_suffix = "_nydus_v3"
+# Opt in to verified local Nydus blobs before mounting a derived image.
+# This consumes local storage and increases cold start latency.
+stage_nydus_blobs = false
 oss_auths_path = "/etc/sandboxd/oss_auths.json"
 registry_auths_path = "/etc/sandboxd/registry_auths.json"
 cgroup_memory_limit = "0"
@@ -165,6 +168,8 @@ cgroup_memory_limit = "0"
 enabled = false
 # buildkit_endpoint = "https://buildctl.example.com"
 # buildkit_token_file = "/etc/sandboxd/buildkit/token"
+# Set this on all workers after applying the namespace-scoped Lease RBAC.
+# lease_namespace = "sandboxd-conversions"
 
 # The optional node-resource integration is intended for an AKernel node.
 # Kubernetes is the backward-compatible default. Standalone deployments can

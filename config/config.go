@@ -122,6 +122,7 @@ type ImageManagerConfig struct {
 	OSSTemplate       string `toml:"oss_template" json:"ossTemplate"`
 	NydusTemplate     string `toml:"nydus_template" json:"nydusTemplate"`
 	NydusSuffix       string `toml:"nydus_suffix" json:"nydusSuffix"`
+	StageNydusBlobs   bool   `toml:"stage_nydus_blobs" json:"stageNydusBlobs"`
 	OSSAuthsPath      string `toml:"oss_auths_path" json:"ossAuthsPath"`
 	RegistryAuthsPath string `toml:"registry_auths_path" json:"registryAuthsPath"`
 	CgroupMemoryLimit string `toml:"cgroup_memory_limit" json:"cgroupMemoryLimit"`

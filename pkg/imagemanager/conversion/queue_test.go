@@ -5,6 +5,7 @@ package conversion
 
 import (
 	"archive/zip"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,11 +27,13 @@ const testRepo = "registry.example:5000/team/runtime"
 
 var testJob = job{source: testRepo + "@sha256:" + strings.Repeat("a", 64), target: testRepo + ":v1"}
 
+func needed(context.Context) (bool, error) { return true, nil }
+
 func TestQueueConfig(t *testing.T) {
 	q, err := New(Config{})
 	require.NoError(t, err)
 	require.Nil(t, q)
-	q.Enqueue(testJob.source, testJob.target)
+	q.Enqueue(testJob.source, testJob.target, needed)
 	q.Close()
 
 	for _, endpoint := range []string{"", "tcp://localhost:9094", "https://user:pass@host", "http://host?key=value"} {
@@ -42,6 +45,16 @@ func TestQueueConfig(t *testing.T) {
 }
 
 func newTestQueue(t *testing.T, handler http.HandlerFunc) *Queue {
+	t.Helper()
+	return newTestQueueWithList(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/builds" {
+			io.WriteString(w, "[]")
+			return
+		}
+		handler(w, r)
+	})
+}
+func newTestQueueWithList(t *testing.T, handler http.HandlerFunc) *Queue {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
@@ -95,17 +108,22 @@ func TestQueueSubmitsPinnedDockerfileAndReloadsToken(t *testing.T) {
 		defer dockerfile.Close()
 		data, err := io.ReadAll(dockerfile)
 		assert.NoError(t, err)
-		assert.Equal(t, "FROM "+testJob.source+"\nLABEL "+SourceLabel+"=sha256:"+strings.Repeat("a", 64)+"\n", string(data))
+		stage := jobStage(job{source: testJob.source, target: r.FormValue("image")})
+		assert.Equal(t, stage, r.FormValue("target"))
+		assert.Equal(t, "default_mode", r.FormValue("mode"))
+		assert.Equal(t, "0", r.FormValue("retry"))
+		assert.Equal(t, "1800", r.FormValue("timeout_seconds"))
+		assert.Equal(t, "FROM "+testJob.source+" AS "+stage+"\nLABEL "+SourceLabel+"=sha256:"+strings.Repeat("a", 64)+"\n", string(data))
 		w.WriteHeader(http.StatusAccepted)
 		io.WriteString(w, `{"id":"task-1"}`)
 	})
 	for n := 1; n <= 2; n++ {
 		j := job{source: testJob.source, target: fmt.Sprintf("%s:v%d", testRepo, n)}
 		require.NoError(t, os.WriteFile(q.tokenFile, []byte(fmt.Sprintf("token-%d\n", n)), 0600))
-		q.Enqueue(j.source, j.target)
+		q.Enqueue(j.source, j.target, needed)
 		until := waitForSubmission(t, q, j)
 		require.Greater(t, time.Until(until), time.Minute)
-		q.Enqueue(j.source, j.target)
+		q.Enqueue(j.source, j.target, needed)
 	}
 	q.Close()
 	require.EqualValues(t, 2, calls.Load())
@@ -123,7 +141,7 @@ func TestQueueDeduplicatesAndClosesWhileBusy(t *testing.T) {
 		}
 	})
 	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
-	q.Enqueue(testJob.source, testJob.target)
+	q.Enqueue(testJob.source, testJob.target, needed)
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -131,12 +149,12 @@ func TestQueueDeduplicatesAndClosesWhileBusy(t *testing.T) {
 	}
 	var callers sync.WaitGroup
 	for range 50 {
-		callers.Go(func() { q.Enqueue(testJob.source, testJob.target) })
+		callers.Go(func() { q.Enqueue(testJob.source, testJob.target, needed) })
 	}
 	callers.Wait()
 	require.Empty(t, q.jobs)
 	for i := range cap(q.jobs) + 1 {
-		q.Enqueue(testJob.source, fmt.Sprintf("%s:test-%d", testRepo, i))
+		q.Enqueue(testJob.source, fmt.Sprintf("%s:test-%d", testRepo, i), needed)
 	}
 	require.Len(t, q.jobs, cap(q.jobs))
 	q.Close()
@@ -153,22 +171,22 @@ func TestQueueRejectsRedirectAndBacksOff(t *testing.T) {
 	require.Error(t, err)
 	require.Zero(t, calls.Load())
 	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
-	q.Enqueue(testJob.source, testJob.target)
+	q.Enqueue(testJob.source, testJob.target, needed)
 	until := waitForSubmission(t, q, testJob)
 	require.Positive(t, time.Until(until))
 	require.Less(t, time.Until(until), time.Minute)
-	q.Enqueue(testJob.source, testJob.target)
+	q.Enqueue(testJob.source, testJob.target, needed)
 	q.Close()
 	require.EqualValues(t, 1, calls.Load())
 }
 
 func TestQueueSkipsUnsafeReferences(t *testing.T) {
 	q := newTestQueue(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected submission") })
-	q.Enqueue(testJob.target, testJob.target)
-	q.Enqueue(testJob.source+"\nRUN false", testJob.target)
-	q.Enqueue(testJob.source, "registry.example:5000/another/runtime:v1")
-	q.Enqueue(testJob.source, testJob.target+NydusSuffix)
-	q.Enqueue(testJob.source, testRepo+":"+strings.Repeat("b", 128))
+	q.Enqueue(testJob.target, testJob.target, needed)
+	q.Enqueue(testJob.source+"\nRUN false", testJob.target, needed)
+	q.Enqueue(testJob.source, "registry.example:5000/another/runtime:v1", needed)
+	q.Enqueue(testJob.source, testJob.target+NydusSuffix, needed)
+	q.Enqueue(testJob.source, testRepo+":"+strings.Repeat("b", 128), needed)
 	q.Close()
 	require.Empty(t, q.pending)
 	require.Zero(t, q.recent.Len())
@@ -203,21 +221,22 @@ func TestQueueRechecksAcceptedBuildOnLaterMiss(t *testing.T) {
 		}
 	})
 	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
-	q.Enqueue(testJob.source, testJob.target)
+	q.Enqueue(testJob.source, testJob.target, needed)
 	waitForSubmission(t, q, testJob)
 	require.NoError(t, os.WriteFile(q.tokenFile, []byte("new-token"), 0600))
-	q.Enqueue(testJob.source, testJob.target)
+	q.Enqueue(testJob.source, testJob.target, needed)
 	require.Zero(t, gets.Load())
-	for step, wantPosts := range []int32{1, 1, 1, 1, 2, 3, 4, 4, 5} {
+	for step, wantPosts := range []int32{1, 1, 1, 1, 1, 2, 2, 3, 4, 4, 5} {
 		q.mu.Lock()
 		old, _ := q.recent.Peek(testJob)
 		old.until = time.Time{}
+		old.check = nil // Exercise a later miss independently of the automatic scheduler.
 		q.recent.Add(testJob, old)
 		q.mu.Unlock()
-		q.Enqueue(testJob.source, testJob.target)
+		q.Enqueue(testJob.source, testJob.target, needed)
 		waitForSubmission(t, q, testJob)
 		require.Equal(t, wantPosts, posts.Load(), "step %d", step)
-		require.EqualValues(t, min(step+1, 8), gets.Load(), "step %d", step)
+		require.EqualValues(t, []int{1, 2, 3, 4, 5, 5, 6, 6, 7, 8, 8}[step], gets.Load(), "step %d", step)
 	}
 }
 

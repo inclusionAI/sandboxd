@@ -123,11 +123,16 @@ type RegistryConfig struct {
 	Proxy              *ProxyConfig `json:"proxy,omitempty"`
 }
 
+type LocalFSConfig struct {
+	Dir string `json:"dir"`
+}
+
 // BackendConfig maps to nydus_api::BackendConfigV2
 type BackendConfig struct {
 	BackendType string          `json:"type"` // "oss", "registry", "localfs", etc.
 	Oss         *OssConfig      `json:"oss,omitempty"`
 	Registry    *RegistryConfig `json:"registry,omitempty"`
+	LocalFS     *LocalFSConfig  `json:"localfs,omitempty"`
 }
 
 // OSSAuthEntry represents authentication credentials for an OSS endpoint
@@ -148,6 +153,10 @@ type RegistryAuthsConfig = registryauth.Config
 // DeepCopy returns a deep copy of BackendConfig, duplicating all pointer fields
 func (cfg *BackendConfig) DeepCopy() BackendConfig {
 	out := *cfg
+	if cfg.LocalFS != nil {
+		local := *cfg.LocalFS
+		out.LocalFS = &local
+	}
 	if cfg.Oss != nil {
 		ossCopy := *cfg.Oss
 		if cfg.Oss.Proxy != nil {
@@ -224,6 +233,9 @@ type Daemon struct {
 	proxyURL    string                // For Nydus: proxy URL for bootstrap download
 	cgroupCtrl  *imgcgroup.Controller // Memory cgroup controller (nil = disabled)
 
+	// Current policy for new requests, independent of saved mount type.
+	requireStaged bool
+
 	// watcherActive indicates if watcher goroutine is active
 	watcherActive atomic.Bool
 
@@ -280,6 +292,30 @@ func (d *Daemon) loadBackendConfig() error {
 
 func (d *Daemon) MountPoint() string {
 	return d.meta.MountPoint
+}
+
+// SupportsDerivedNydus prevents silently reusing an existing lazy mount when
+// the operator enabled staging. Never replace a live rootfs under a sandbox.
+func (d *Daemon) SupportsDerivedNydus() bool {
+	return !d.requireStaged || d.stagedNydus()
+}
+
+func (d *Daemon) stagedNydus() bool {
+	return d.meta.SourceType == "nydus" && d.config != nil && d.config.BackendType == "localfs"
+}
+
+func (d *Daemon) stageBlobs(ctx context.Context) error {
+	if d.config.LocalFS == nil || d.config.LocalFS.Dir != filepath.Join(d.meta.DaemonDir, "blobs") ||
+		d.meta.BootstrapPath != filepath.Join(d.meta.DaemonDir, "bootstrap") {
+		return fmt.Errorf("invalid staged Nydus paths")
+	}
+	client, ok := d.nydusClient.(interface {
+		StageNydusBlobs(context.Context, string, string, string) error
+	})
+	if !ok {
+		return fmt.Errorf("Nydus staging client unavailable")
+	}
+	return client.StageNydusBlobs(ctx, d.meta.ImageURL, d.meta.DaemonDir, d.proxyURL)
 }
 
 func (d *Daemon) Env() []string {
@@ -523,8 +559,12 @@ func (d *Daemon) buildMountArgs() []string {
 
 	switch sourceType {
 	case "nydus":
+		// Local blobs are complete, read-only files. The separate sparse cache
+		// would duplicate every byte read from them.
+		if !d.stagedNydus() {
+			args = append(args, "--cache-dir", d.meta.CacheDir)
+		}
 		args = append(args,
-			"--cache-dir", d.meta.CacheDir,
 			"--src", "nydus",
 			"--bootstrap", d.meta.BootstrapPath,
 		)
@@ -772,6 +812,13 @@ func (d *Daemon) initializeDaemon(ctx context.Context, timing *TimedOperation) e
 		timing.Stage("fetch_bootstrap", time.Since(stageStart))
 
 		// Save metadata with bootstrap path
+		if d.stagedNydus() {
+			// Keep interrupted staging recoverable and visible to daemon GC.
+			if err := d.applyConfig(); err != nil {
+				timing.Fail(err)
+				return err
+			}
+		}
 		if err = d.saveMeta(); err != nil {
 			logrus.WithFields(d.daemonLogFields()).WithError(err).Error("failed to save daemon meta after bootstrap download")
 			timing.Fail(err)
@@ -795,6 +842,16 @@ func (d *Daemon) initializeDaemon(ctx context.Context, timing *TimedOperation) e
 			}
 			timing.Stage("fetch_env_for_existing_daemon", time.Since(stageStart))
 		}
+	}
+
+	if d.stagedNydus() {
+		started := time.Now()
+		if err := d.stageBlobs(ctx); err != nil {
+			logrus.WithFields(d.daemonLogFields()).WithError(err).Warn("failed to stage Nydus blobs")
+			timing.Fail(err)
+			return err
+		}
+		timing.Stage("stage_nydus_blobs", time.Since(started))
 	}
 
 	// Stage 1: Clean mount point

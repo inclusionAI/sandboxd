@@ -34,6 +34,7 @@ const NydusSuffix = "_nydus_v3"
 const SourceLabel = "io.akernel.nydus.source-digest"
 
 type Config struct {
+	LeaseNamespace    string `toml:"lease_namespace" json:"leaseNamespace"`
 	Enabled           bool   `toml:"enabled" json:"enabled"`
 	BuildkitEndpoint  string `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
 	BuildkitTokenFile string `toml:"buildkit_token_file" json:"buildkitTokenFile"`
@@ -46,17 +47,27 @@ type job struct {
 
 type queuedJob struct {
 	job
-	taskID string
+	recentTask
 }
 
 type recentTask struct {
-	id    string
-	until time.Time
+	id       string
+	until    time.Time
+	expires  time.Time
+	failures int
+	check    func(context.Context) (bool, error)
 }
 
 type buildTask struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
+	ID           string    `json:"id"`
+	Status       string    `json:"status"`
+	Image        string    `json:"image"`
+	ImageType    string    `json:"image_type"`
+	Target       string    `json:"target"`
+	RoutedTarget string    `json:"routed_target"`
+	Error        string    `json:"error"`
+	CreatedAt    time.Time `json:"created_at"`
+	FinishedAt   time.Time `json:"finished_at"`
 }
 
 var validTaskID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -64,13 +75,16 @@ var validTaskID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 // Queue owns a single background submitter. Its lifetime is independent of
 // individual mount contexts. Registry probes remain the source of readiness.
 type Queue struct {
-	endpoint  string
-	tokenFile string
-	client    *http.Client
-	jobs      chan queuedJob
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	gate           *leaseGate
+	leaseNamespace string
+	paused         *simplelru.LRU[string, time.Time]
+	endpoint       string
+	tokenFile      string
+	client         *http.Client
+	jobs           chan queuedJob
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 
 	mu      sync.Mutex
 	pending map[job]bool
@@ -93,10 +107,16 @@ func New(cfg Config) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
+	paused, err := simplelru.NewLRU[string, time.Time](256, nil)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	q := &Queue{
-		endpoint:  u.JoinPath("v1/builds").String(),
-		tokenFile: cfg.BuildkitTokenFile,
+		leaseNamespace: cfg.LeaseNamespace,
+		paused:         paused,
+		endpoint:       u.JoinPath("v1/builds").String(),
+		tokenFile:      cfg.BuildkitTokenFile,
 		client: &http.Client{
 			Timeout:       10 * time.Second,
 			Transport:     &http.Transport{IdleConnTimeout: 30 * time.Second},
@@ -112,10 +132,10 @@ func New(cfg Config) (*Queue, error) {
 	return q, nil
 }
 
-// Enqueue never waits for BuildKit or queue capacity. Later misses can retry
-// work skipped under load. Only the source repository may receive the result.
-func (q *Queue) Enqueue(sourceDigestRef, targetTagRef string) {
-	if q == nil || q.ctx.Err() != nil {
+// Enqueue never waits for the API, a Lease or queue capacity. The check
+// runs in the worker on every submission, including delayed retries.
+func (q *Queue) Enqueue(sourceDigestRef, targetTagRef string, check func(context.Context) (bool, error)) {
+	if q == nil || q.ctx.Err() != nil || check == nil {
 		return
 	}
 	source, err := name.NewDigest(sourceDigestRef)
@@ -127,81 +147,215 @@ func (q *Queue) Enqueue(sourceDigestRef, targetTagRef string) {
 		strings.HasSuffix(target.TagStr(), NydusSuffix) || len(target.TagStr())+len(NydusSuffix) > 128 {
 		return
 	}
-	j := job{source: source.Name(), target: targetTagRef}
+	j := job{source: source.Name(), target: target.Name()}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	previous, _ := q.recent.Get(j)
-	if q.pending[j] || time.Now().Before(previous.until) {
+	now := time.Now()
+	if q.pending[j] || now.Before(previous.until) {
 		return
 	}
+	if previous.check == nil || now.After(previous.expires) {
+		previous = recentTask{id: previous.id, expires: now.Add(time.Hour)}
+	}
+	previous.check = check
+	q.offer(j, previous)
+}
+
+// Caller holds mu. A saturated queue must never block a sandbox start.
+func (q *Queue) offer(j job, state recentTask) {
 	select {
-	case q.jobs <- queuedJob{job: j, taskID: previous.id}:
+	case q.jobs <- queuedJob{j, state}:
 		q.pending[j] = true
 	default:
-		// A saturated conversion queue must not delay an OCI mount.
 	}
 }
 
+// Keep timers and closures bounded by the task LRU. Never retain a caller's
+// request context or spawn a goroutine per image during a service outage.
+func (q *Queue) retryDue(now time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, j := range q.recent.Keys() {
+		if len(q.jobs) == cap(q.jobs) {
+			return
+		}
+		state, _ := q.recent.Peek(j)
+		if q.pending[j] || state.check == nil || now.Before(state.until) {
+			continue
+		}
+		if now.After(state.expires) {
+			state.check = nil
+			q.recent.Add(j, state)
+			continue
+		}
+		q.offer(j, state)
+	}
+}
+
+const pushCooldown = 30 * time.Minute
+
+var errPushDenied = errors.New("registry push denied, suspending conversion for repository")
+
 func (q *Queue) run() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-q.ctx.Done():
 			return
+		case now := <-ticker.C:
+			q.retryDue(now)
 		case j := <-q.jobs:
 			if q.ctx.Err() != nil {
 				return
 			}
-			id, err := q.process(j)
-			cooldown := 10 * time.Minute
-			if err != nil || id == "" {
-				cooldown = 30 * time.Second
-			}
-			if err != nil && q.ctx.Err() == nil {
-				logrus.WithError(err).Warnf("Nydus conversion request failed for %s", j.target)
-			}
-			q.mu.Lock()
-			delete(q.pending, j.job)
-			q.recent.Add(j.job, recentTask{id: id, until: time.Now().Add(cooldown)})
-			q.mu.Unlock()
+			q.handle(j)
 		}
 	}
 }
 
-// Reconcile a previous acceptance only on a fresh registry miss. Do not
-// publish a second job when the first is running or its status is unknown.
-func (q *Queue) process(j queuedJob) (string, error) {
-	if j.taskID != "" {
-		req, err := http.NewRequestWithContext(q.ctx, http.MethodGet, q.endpoint+"/"+j.taskID, nil)
+func (q *Queue) handle(j queuedJob) {
+	repo, _, _ := strings.Cut(j.source, "@")
+	paused, _ := q.paused.Get(repo)
+	if time.Now().Before(paused) {
+		j.until = paused
+		j.check = nil
+	} else if err := q.process(&j); err != nil {
+		if q.ctx.Err() == nil {
+			logrus.WithError(err).Warnf("Nydus conversion failed for %s", j.target)
+		}
+		if errors.Is(err, errPushDenied) {
+			j.until = time.Now().Add(pushCooldown)
+			q.paused.Add(repo, j.until)
+			j.id = ""
+			j.check = nil
+		} else {
+			j.until = time.Now().Add((30 * time.Second) << min(j.failures, 4))
+			j.failures++
+			if j.failures > 5 {
+				j.check = nil
+			}
+		}
+	}
+	q.mu.Lock()
+	delete(q.pending, j.job)
+	q.recent.Add(j.job, j.recentTask)
+	q.mu.Unlock()
+}
+
+func (j *queuedJob) wait(id string) {
+	j.id = id
+	j.until = time.Now().Add(90 * time.Second)
+}
+
+func (j *queuedJob) done() {
+	j.id = ""
+	j.until = time.Now().Add(30 * time.Second)
+	j.check = nil
+}
+
+// Never treat an unknown task state as an invitation to publish another
+// image. Check a known task first, then reconcile the whole destination
+// under its Lease. This also covers a lost POST response or a node restart.
+func (q *Queue) process(j *queuedJob) error {
+	if j.id != "" {
+		req, err := http.NewRequestWithContext(q.ctx, http.MethodGet, q.endpoint+"/"+j.id, nil)
 		if err != nil {
-			return j.taskID, err
+			return err
 		}
 		task, err := q.do(req, http.StatusOK)
 		if err != nil {
-			return j.taskID, err
+			return err
 		}
 		if task.ID != "" {
-			if task.ID != j.taskID {
-				return j.taskID, errors.New("BuildKit task ID mismatch")
+			if task.ID != j.id {
+				return errors.New("BuildKit task ID mismatch")
 			}
 			switch task.Status {
 			case "queued", "running":
-				return j.taskID, nil
+				j.wait(task.ID)
+				return nil
 			case "succeeded":
-				// Let registry publication propagate before a new miss can retry.
-				return "", nil
+				j.done()
+				return nil
 			case "failed", "canceled":
-				// Retry below, as for a task expired from the server.
+				if pushDenied(task.Error) {
+					return errPushDenied
+				}
+				j.id = ""
+				return errors.New("BuildKit task failed or canceled")
 			default:
-				return j.taskID, errors.New("unknown BuildKit task state")
+				return errors.New("unknown BuildKit task state")
 			}
 		}
+		j.id = ""
 	}
-	task, err := q.submit(j.job)
+	// A temporarily unavailable API server or token must only affect the
+	// background conversion worker, never initialization of the OCI path.
+	if q.gate == nil && q.leaseNamespace != "" {
+		gate, err := newLeaseGate(q.leaseNamespace)
+		if err != nil {
+			return err
+		}
+		q.gate = gate
+	}
+	// Reserve enough of the 60-second Lease for the bounded POST even if
+	// registry or API work returns late after cancellation.
+	started := time.Now()
+	acquired, err := q.gate.Acquire(q.ctx, j.target)
 	if err != nil {
-		return "", err
+		return err
+	}
+	if !acquired {
+		j.wait("")
+		return nil
+	}
+	task, err := q.lookup(j.job)
+	if err != nil {
+		return err
+	}
+	switch task.Status {
+	case "queued", "running":
+		// A writer for a different digest blocks the tag, but its success
+		// must not complete this conversion.
+		if task.Target == jobStage(j.job) {
+			j.wait(task.ID)
+		} else {
+			j.wait("")
+		}
+		return nil
+	case "succeeded":
+		if time.Since(task.FinishedAt) < time.Minute {
+			j.wait("")
+			return nil
+		}
+	case "failed", "canceled":
+		if pushDenied(task.Error) && (task.FinishedAt.IsZero() || time.Since(task.FinishedAt) < pushCooldown) {
+			return errPushDenied
+		}
+	}
+	ctx, cancel := context.WithTimeout(q.ctx, 10*time.Second)
+	ok, err := j.check(ctx)
+	timedOut := ctx.Err() != nil
+	cancel()
+	if err != nil || timedOut {
+		return errors.New("cannot verify registry state before conversion")
+	}
+	if !ok {
+		j.done()
+		return nil
+	}
+	if q.gate != nil && time.Since(started)+q.client.Timeout >= time.Duration(leaseSeconds)*time.Second {
+		return errors.New("insufficient time remaining on conversion lease")
+	}
+	task, err = q.submit(j.job)
+	if err != nil {
+		return err
 	}
 	logrus.Infof("Nydus conversion accepted for %s (task %s)", j.target, task.ID)
-	return task.ID, nil
+	j.wait(task.ID)
+	return nil
 }
 
 // Close also interrupts in-flight submission without waiting for the build.
@@ -216,14 +370,13 @@ func (q *Queue) Close() {
 func (q *Queue) submit(j job) (buildTask, error) {
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
-	if err := form.WriteField("image", j.target); err != nil {
-		return buildTask{}, err
-	}
-	if err := form.WriteField("image_type", "nydus"); err != nil {
-		return buildTask{}, err
-	}
-	if err := form.WriteField("sync", "false"); err != nil {
-		return buildTask{}, err
+	for key, value := range map[string]string{
+		"image": j.target, "image_type": "nydus", "sync": "false", "mode": "default_mode",
+		"target": jobStage(j), "retry": "0", "timeout_seconds": "1800",
+	} {
+		if err := form.WriteField(key, value); err != nil {
+			return buildTask{}, err
+		}
 	}
 	part, err := form.CreateFormFile("file", "source.zip")
 	if err != nil {
@@ -235,7 +388,7 @@ func (q *Queue) submit(j job) (buildTask, error) {
 		return buildTask{}, err
 	}
 	_, digest, _ := strings.Cut(j.source, "@")
-	if _, err := fmt.Fprintf(dockerfile, "FROM %s\nLABEL %s=%s\n", j.source, SourceLabel, digest); err != nil {
+	if _, err := fmt.Fprintf(dockerfile, "FROM %s AS %s\nLABEL %s=%s\n", j.source, jobStage(j), SourceLabel, digest); err != nil {
 		return buildTask{}, err
 	}
 	if err := archive.Close(); err != nil {

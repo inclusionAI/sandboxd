@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandboxd-conversions
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandboxd-nydus-conversion
+  namespace: sandboxd-conversions
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandboxd-nydus-conversion
+  namespace: sandboxd-conversions
+subjects:
+  # Replace both values with the worker DaemonSet service account and namespace.
+  - kind: ServiceAccount
+    name: sandboxd-worker
+    namespace: example-workers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sandboxd-nydus-conversion

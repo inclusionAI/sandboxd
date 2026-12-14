@@ -27,17 +27,50 @@ When sandboxd initializes the Registry client from a credentials file or a manag
 
 ## Lazy Nydus conversion
 
-Set `[plugin.image].nydus_suffix = "_nydus_v3"` and configure the HTTP root of a BuildKit Service running in its default, same-repository routing mode. Mount a file containing just the bearer token where only sandboxd can read it. The daemon reads this file on every submission. BuildKit Service needs registry pull and push permissions for the intended repositories.
+For new sandbox roots using a mutable tag, sandboxd probes the source and its `_nydus_v3` sibling before sharing a mount. A missing sibling selects the digest-pinned OCI source immediately after the probe. Only the background worker contacts BuildKit. A later request can select the published Nydus digest while existing sandboxes keep their original mounts. Explicit digests, additional mounts and checkpoint restores bypass conversion submission.
 
 ```toml
+[plugin.image]
+nydus_suffix = "_nydus_v3"
+stage_nydus_blobs = false
+
 [plugin.image.conversion]
 enabled = true
 buildkit_endpoint = "https://buildctl.example.com"
 buildkit_token_file = "/etc/sandboxd/buildkit/token"
+lease_namespace = "sandboxd-conversions"
 ```
 
-Automatic submission defaults to disabled. Prebuilt Nydus images and fallback from a failed suffix mount work independently of submission. With the standard `_nydus_v3` suffix, new tagged sandbox roots resolve the source and sibling before sharing a mount, including when submission is disabled. Concurrent requests on a node share in-flight probes and can cancel independently. Source lookup requires Registry access and has a 30-second limit. The optional sibling probe uses up to five seconds or half the remaining start deadline, whichever is shorter. A confirmed missing sibling queues a digest-pinned BuildKit job while the sandbox starts on OCI. Permission errors, timeouts, ambiguous 404 responses, occupied tags and images with ONBUILD triggers skip conversion. Explicit digests, additional mounts and checkpoint restores bypass submission.
+Submission and full blob staging are independently opt-in. Set the same Lease namespace and BuildKit endpoint on all participating workers. See the [permissions, token mount and Registry configuration](../deploy/nydus-conversion/README.md) before enabling the example. Use a BuildKit Service with task list and detail APIs and routing disabled for `default_mode`. Sandboxd reopens the bearer token file on every HTTP request. BuildKit publishes only the suffixed tag in the original repository.
 
-The node submits one job at a time and buffers up to 64. Concurrent requests for the same source digest and tag share a submission on that node. On a new miss after ten minutes, the node checks the accepted BuildKit task ID before resubmitting. A queued or running task keeps its ID. A failed, canceled or expired task permits a retry. A query failure keeps the ID and backs off for 30 seconds. Duplicate builds are possible across nodes, after a node restart or cache eviction, or when the submission response is lost. The registry determines readiness. A new sandbox can acquire the Nydus digest while an earlier sandbox keeps its OCI mount. Restart recovery uses the selected digest and the persisted mount type. A failed final root release must finish cleanup before its mount can be reused.
+### Selection and refresh
 
-Generated images carry the `io.akernel.nydus.source-digest` label. A mismatch selects the source OCI image and leaves the existing tag in place. Use immutable tags for externally generated siblings without this label. If an optional Nydus mount fails during preparation, sandboxd retries the original OCI root once within the caller's deadline. Explicit Nydus sources have no inferred fallback.
+Source resolution has a 30-second limit. The sibling probe takes at most five seconds or half of the remaining start deadline. Only a Registry `MANIFEST_UNKNOWN` for the exact tag or an outdated, marked Nydus sibling permits a conversion. A plain 404, authentication failure, timeout, malformed source label, occupied OCI destination or source with ONBUILD triggers does not authorize a write.
+
+Sandboxd pins the Dockerfile FROM manifest and sets `io.akernel.nydus.source-digest`. When the source moves, the old marked image is skipped and the worker queues a refresh. Before each POST the worker rechecks the source and destination at the origin. A tag can still move during the build. Readers compare the label again on each selection. Use immutable source tags for externally published siblings with no label. Such images remain readable for compatibility and are never automatically replaced.
+
+### Submission and recovery
+
+Each worker has one submitter, 64 queue slots and up to 1,024 recent jobs. A saturated queue leaves submission for a later miss. With `lease_namespace` set, a 60-second Kubernetes Lease coordinates submissions for the destination tag across nodes. Workers hash tags into 4,096 slots, so a collision can delay an unrelated submission. A busy Lease defers work. An unreachable API server or denied Lease blocks submission while OCI remains available. Leaving the namespace empty disables cross-node locking.
+
+Before posting, the worker lists retained builds and checks the physical destination. A running build for another digest delays publication to the same tag. An exact match uses a deterministic Dockerfile stage derived from the pinned source, destination and conversion profile. This lets the worker find a task even if its POST response was lost. Unknown list or task state defers writes. Use one shared task history. Expired history, service restarts or independent daemon replicas can still allow duplicate work.
+
+Accepted tasks are checked every 90 seconds. The build timeout is 30 minutes. The worker schedules up to five automatic retries after errors with delays of 30, 60, 120, 240 and 480 seconds. Polling expires after one hour. A later miss can resume the work. A recognized push authorization failure pauses new submissions to that repository on the worker for 30 minutes. Correct the BuildKit Registry credentials before retrying. Sandboxd only logs a sanitized reason.
+
+### Protecting reads after startup
+
+The default uses lazy remote reads. For long-running workloads set `stage_nydus_blobs = true` under `[plugin.image]`. Before mounting a derived root, sandboxd checks the RAFS v5 bootstrap against the pinned manifest, reserves disk space with a 10% free-space margin, and verifies every referenced blob by size and SHA-256. Only a complete directory becomes the localfs backend. Staging increases cold start time and disk use. Unsupported images, insufficient space, failed downloads or a failed optional mount trigger one OCI attempt within the original start deadline. Explicit Nydus roots have no inferred fallback.
+
+Drain previously mounted lazy roots when rolling out the policy. Live sandboxes keep their current filesystem and open handles. The policy protects new staged mounts against remote outages. It cannot recover a failed local disk or switch a live process to a different root. Restart recovery uses the selected digest and saved mount type. A failed final root release must finish cleanup before reuse.
+
+To exercise the real RAFS v5 and OCI paths on Linux, use a private mount and network namespace with FUSE, overlayfs, loopback and sufficient free space. Set `DISTILL_FS_BINARY` and `NYDUS_IMAGE_BINARY` to absolute binary paths. The test uses a loopback Registry, disables it before the first file read and separately denies the blob download to verify OCI fallback.
+
+```sh
+testdir=$(mktemp -d)
+trap 'rm -rf "$testdir"' EXIT
+go test -c -o "$testdir/staging.test" ./internal/server
+sudo unshare --mount --net --propagation private env \
+  SANDBOXD_RUN_STAGED_NYDUS_INTEGRATION=1 \
+  DISTILL_FS_BINARY="$DISTILL_FS_BINARY" NYDUS_IMAGE_BINARY="$NYDUS_IMAGE_BINARY" \
+  sh -ec 'ip link set lo up && "$1" -test.run "^TestStagedNydusIntegration$" -test.v' sh "$testdir/staging.test"
+```

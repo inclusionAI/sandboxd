@@ -981,6 +981,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		OSSTemplate:       cfg.OSSTemplate,
 		NydusTemplate:     cfg.NydusTemplate,
 		NydusSuffix:       cfg.NydusSuffix,
+		StageNydusBlobs:   cfg.StageNydusBlobs,
 		OSSAuthsPath:      cfg.OSSAuthsPath,
 		RegistryAuthsPath: cfg.RegistryAuthsPath,
 		CgroupMemoryLimit: cfg.CgroupMemoryLimit,

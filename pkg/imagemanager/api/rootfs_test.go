@@ -54,7 +54,11 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 	moved := manifest("", `{"config":{"Env":["VERSION=2"]}}`)
 	onBuild := manifest("", `{"config":{"OnBuild":["RUN echo prebuild"]}}`)
 	converted := manifest(nydusAnnotation, fmt.Sprintf(`{"config":{"Labels":{%q:%q}}}`, conversion.SourceLabel, reference(ordinary)))
+	refreshed := manifest(nydusAnnotation, fmt.Sprintf(`{"config":{"Labels":{%q:%q}}}`, conversion.SourceLabel, reference(moved)))
+	invalid := manifest(nydusAnnotation, fmt.Sprintf(`{"config":{"Labels":{%q:"sha256:invalid"}}}`, conversion.SourceLabel))
 	legacy := manifest(nydusAnnotation, `{}`)
+	var movedReady atomic.Bool
+	var racingReads atomic.Int32
 	var ready atomic.Bool
 	var burstReads atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -79,7 +83,24 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 				}
 			}
 			io.WriteString(w, ordinary)
-		case "direct", "ready_nydus_v3", "moved_nydus_v3", "burst_nydus_v3":
+		case "moved_nydus_v3":
+			if movedReady.Load() {
+				io.WriteString(w, refreshed)
+			} else {
+				io.WriteString(w, converted)
+			}
+		case "invalid_nydus_v3":
+			io.WriteString(w, invalid)
+		case "racing":
+			if racingReads.Add(1) == 1 {
+				io.WriteString(w, ordinary)
+			} else {
+				io.WriteString(w, moved)
+			}
+		case "racing_nydus_v3":
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`)
+		case "direct", "ready_nydus_v3", "burst_nydus_v3":
 			io.WriteString(w, converted)
 		case "legacy_nydus_v3":
 			io.WriteString(w, legacy)
@@ -98,7 +119,7 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`)
-		case "v1", "denied", "occupied", "occupied_nydus_v3", "ready", "legacy", "ambiguous":
+		case "v1", "invalid", "denied", "occupied", "occupied_nydus_v3", "ready", "legacy", "ambiguous":
 			io.WriteString(w, ordinary)
 		default:
 			t.Errorf("unexpected manifest %s", tag)
@@ -113,7 +134,16 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 
 	calls := make(chan string, 8)
 	builder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			io.WriteString(w, "[]")
+			return
+		}
 		calls <- r.FormValue("image")
+		if r.FormValue("image") == repo+":moved" {
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"id":"moved","status":"queued"}`)
+			return
+		}
 		// Hold the build open until the queue is closed. The next create
 		// must still be able to observe the published sibling.
 		select {
@@ -209,18 +239,26 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 	check(repo+":direct", RootfsPlan{ImageURL: nydusRef})
 	check(repo+":ready", RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef})
 	check(repo+":legacy", RootfsPlan{ImageURL: repo + "@" + reference(legacy), FallbackOCI: originalRef})
+	// The queued source changes on its second lookup and must never be published.
+	check(repo+":racing", RootfsPlan{ImageURL: originalRef})
+	check(repo+":invalid", RootfsPlan{ImageURL: originalRef})
 	check(repo+":moved", RootfsPlan{ImageURL: repo + "@" + reference(moved)})
 	check(repo+":onbuild", RootfsPlan{ImageURL: repo + "@" + reference(onBuild)})
 	check(repo+":ambiguous", RootfsPlan{ImageURL: originalRef})
 	check(repo+":denied", RootfsPlan{ImageURL: originalRef})
 	check(repo+":occupied", RootfsPlan{ImageURL: originalRef})
 	check(repo+":v1", RootfsPlan{ImageURL: originalRef})
-	select {
-	case target := <-calls:
-		require.Equal(t, repo+":v1", target)
-	case <-time.After(3 * time.Second):
-		t.Fatal("missing conversion request")
+	for _, want := range []string{repo + ":moved", repo + ":v1"} {
+		select {
+		case target := <-calls:
+			require.Equal(t, want, target)
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing conversion request")
+		}
 	}
+	require.EqualValues(t, 2, racingReads.Load())
+	movedReady.Store(true)
+	check(repo+":moved", RootfsPlan{ImageURL: repo + "@" + reference(refreshed), FallbackOCI: repo + "@" + reference(moved)})
 	ready.Store(true)
 	check(repo+":v1", RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef})
 }

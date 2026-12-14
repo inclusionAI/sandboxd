@@ -50,6 +50,7 @@ type DaemonCreateOpt struct {
 	SourceType   string
 	RegistryAuth string // For Nydus: Docker config path or credentials
 	ImageURL     string // For Nydus: image URL to fetch bootstrap from registry
+	DerivedNydus bool   // Only an automatically selected sibling has an OCI fallback.
 }
 
 func (opts *DaemonCreateOpt) overwriteOSSConfig() bool {
@@ -75,7 +76,8 @@ type manager struct {
 	ossCfgTemplate   BackendConfig // OSS backend config template
 	nydusCfgTemplate BackendConfig // Nydus backend config template
 	daemons          map[string]*Daemon
-	nydusClient      NydusClient           // Client for fetching Nydus images
+	nydusClient      NydusClient // Client for fetching Nydus images
+	stageNydusBlobs  bool
 	ossAuths         OSSAuthsConfig        // OSS authentication credentials
 	registryAuths    RegistryAuthsConfig   // Registry authentication credentials
 	cgroupCtrl       *imgcgroup.Controller // Memory cgroup for daemon processes (nil = disabled)
@@ -123,6 +125,7 @@ type ManagerConfig struct {
 	NydusCfgPath      string          // Path to Nydus config template file
 	BinPath           string          // Path to distill_fs binary
 	NydusClient       NydusClient     // Client for fetching Nydus images
+	StageNydusBlobs   bool            // Download and verify derived Nydus blobs before mounting.
 	OSSAuthsPath      string          // Path to OSS auths file (oss_auths.json)
 	RegistryAuthsPath string          // Path to registry auths file (registry_auths.json)
 	CgroupMemoryLimit int64           // Memory limit in bytes for distill_fs cgroup (0 = no limit)
@@ -159,6 +162,7 @@ func NewManager(config *ManagerConfig) (Manager, error) {
 		daemons:          map[string]*Daemon{},
 		recovered:        map[string]bool{},
 		nydusClient:      config.NydusClient,
+		stageNydusBlobs:  config.StageNydusBlobs,
 		cgroupCtrl:       cgroupCtrl,
 	}
 	if err := mgr.prepare(config.OSSCfgPath, config.NydusCfgPath, config.OSSAuthsPath, config.RegistryAuthsPath); err != nil {
@@ -211,6 +215,8 @@ func (mgr *manager) loadExistedDaemons() error {
 			continue
 		}
 		d := &Daemon{ctx: mgr.ctx, binPath: mgr.binPath, cgroupCtrl: mgr.cgroupCtrl, chunkDBSize: mgr.chunkDBSize}
+		d.requireStaged = mgr.stageNydusBlobs
+		d.nydusClient = mgr.nydusClient
 		metaFilePath := filepath.Join(daemonConfigDir, entry.Name())
 		if err = d.LoadExisted(metaFilePath); err != nil {
 			logrus.Errorf("failed to load daemon from meta file %s: %v", metaFilePath, err)
@@ -433,11 +439,12 @@ func (mgr *manager) setupOSSDaemon(opts *DaemonCreateOpt) (*Daemon, error) {
 // setupNydusDaemon creates a daemon for Nydus source type
 func (mgr *manager) setupNydusDaemon(opts *DaemonCreateOpt) (*Daemon, error) {
 	d := &Daemon{
-		chunkDBSize: mgr.chunkDBSize,
-		ctx:         mgr.ctx,
-		config:      &BackendConfig{},
-		nydusClient: mgr.nydusClient,
-		cgroupCtrl:  mgr.cgroupCtrl,
+		chunkDBSize:   mgr.chunkDBSize,
+		ctx:           mgr.ctx,
+		config:        &BackendConfig{},
+		nydusClient:   mgr.nydusClient,
+		requireStaged: mgr.stageNydusBlobs,
+		cgroupCtrl:    mgr.cgroupCtrl,
 	}
 	d.meta.Name = opts.Name
 	d.meta.ID = opts.ID
@@ -459,7 +466,7 @@ func (mgr *manager) setupNydusDaemon(opts *DaemonCreateOpt) (*Daemon, error) {
 	// Extract proxy URL from nydus config template
 	if d.config.Registry != nil && d.config.Registry.Proxy != nil && d.config.Registry.Proxy.Url != "" {
 		d.proxyURL = d.config.Registry.Proxy.Url
-		logrus.Infof("using proxy %s for bootstrap download", d.proxyURL)
+		logrus.Info("using configured proxy for bootstrap download")
 	}
 
 	// Populate registry host/repo from image URL and fill auth if needed.
@@ -519,6 +526,10 @@ func (mgr *manager) setupNydusDaemon(opts *DaemonCreateOpt) (*Daemon, error) {
 	d.meta.PidFilePath = filepath.Join(daemonDir, "pid")
 	d.meta.ChunkDBDir = filepath.Join(mgr.root, "chunk_db")
 	d.meta.CacheDir = cacheDir
+	if mgr.stageNydusBlobs && opts.DerivedNydus {
+		// Never serialize the registry template, proxy or credentials to localfs.
+		d.config = &BackendConfig{BackendType: "localfs", LocalFS: &LocalFSConfig{Dir: filepath.Join(daemonDir, "blobs")}}
+	}
 	d.meta.CfgPath = filepath.Join(daemonDir, "backend.cfg")
 	// BootstrapPath will be set during Mount() when bootstrap is downloaded
 	d.savedPath = filepath.Join(mgr.root, "daemon_configs", d.meta.ID+".json")
@@ -532,6 +543,9 @@ func (mgr *manager) CreateDaemon(opts *DaemonCreateOpt) error {
 	defer mgr.mu.Unlock()
 
 	if d, ok := mgr.daemons[opts.ID]; ok {
+		if opts.DerivedNydus && !d.SupportsDerivedNydus() {
+			return fmt.Errorf("existing lazy mount cannot satisfy staged Nydus policy")
+		}
 		d.updateExpired()
 		// Clear mountFailed: a new CreateDaemon call means the caller intends
 		// to use this daemon, so GC should not clean it up.
@@ -544,6 +558,19 @@ func (mgr *manager) CreateDaemon(opts *DaemonCreateOpt) error {
 	}
 	mgr.daemons[d.meta.ID] = d
 	return nil
+}
+
+// SupportsDerivedNydus only probes compatibility. Unlike GetDaemon it does
+// not acquire a daemon, extend its lifetime or cancel pending failure GC.
+func SupportsDerivedNydus(mgr Manager, id string) bool {
+	m, ok := mgr.(*manager)
+	if !ok || m == nil || !m.stageNydusBlobs {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	d := m.daemons[id]
+	return d == nil || d.SupportsDerivedNydus()
 }
 
 func (mgr *manager) GetDaemon(id string) *Daemon {
@@ -651,7 +678,7 @@ func (mgr *manager) gcDaemons() {
 	// Second pass: normal expiry-based GC.
 	nrToDelete := 4
 	for _, d := range mgr.daemons {
-		if d.IsAlive() || time.Now().UnixNano() < d.expiredAt {
+		if d.getState() != DaemonStateStopped || d.IsAlive() || time.Now().UnixNano() < d.expiredAt {
 			continue
 		}
 		logrus.WithFields(d.daemonLogFields()).Info("delete daemon")
@@ -695,8 +722,8 @@ func (mgr *manager) gcDaemonsByDiskPressure() {
 	var inactiveDaemons []daemonWithExpiry
 
 	for _, d := range mgr.daemons {
-		// Only collect inactive daemons (not alive)
-		if !d.IsAlive() {
+		// A daemon staging blobs has no PID yet but owns its working directory.
+		if d.getState() == DaemonStateStopped && !d.IsAlive() {
 			inactiveDaemons = append(inactiveDaemons, daemonWithExpiry{
 				daemon:    d,
 				expiredAt: d.expiredAt,
@@ -718,6 +745,9 @@ func (mgr *manager) gcDaemonsByDiskPressure() {
 	cleaned := 0
 	for _, item := range inactiveDaemons {
 		d := item.daemon
+		if d.getState() != DaemonStateStopped || d.IsAlive() {
+			continue
+		}
 		logrus.WithFields(d.daemonLogFields()).WithField("expired_at", d.expiredAt).Info("cleaning up inactive daemon due to disk pressure")
 
 		mgr.cleanupDaemonResources(d)
