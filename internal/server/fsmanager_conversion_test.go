@@ -56,11 +56,11 @@ func TestConversionSwitchesOnlyNewRootsAndRestoresByDigest(t *testing.T) {
 	require.Equal(t, 3, svc.probes)
 	require.Equal(t, 2, svc.mountCalls(original))
 	require.Equal(t, 2, svc.mountCalls(converted))
-	restarted.Release("before")
+	require.NoError(t, restarted.Release("before"))
 	require.Equal(t, 1, svc.umountCalls(original))
-	restarted.Release("after")
+	require.NoError(t, restarted.Release("after"))
 	require.Zero(t, svc.umountCalls(converted))
-	restarted.Release("shared")
+	require.NoError(t, restarted.Release("shared"))
 	require.Equal(t, 1, svc.umountCalls(converted))
 }
 
@@ -104,4 +104,29 @@ func TestCheckpointStartSkipsConversion(t *testing.T) {
 	defer prepared.Rollback()
 	require.Zero(t, svc.probes)
 	require.Equal(t, request.Rootfs.GetImageUrl(), prepared.source.GetImageUrl())
+}
+
+func TestRetryReleasesOncePerImage(t *testing.T) {
+	backend := &ownershipBackend{}
+	db := store.NewMockStore()
+	before := newFSManager(imageapi.NewSharedOCIService(backend), db)
+	prepareAndCommitFS(t, before, "pending")
+	backend.failRelease.Store(true)
+	require.ErrorContains(t, before.Release("pending"), "busy")
+	require.EqualValues(t, 2, backend.unmounts.Load(), "one root and one volume")
+
+	// Deletion intent survives a restart even if the sandbox metadata remains.
+	after := newFSManager(imageapi.NewSharedOCIService(backend), db)
+	require.NoError(t, after.Restore(func(string) bool { return true }))
+	require.True(t, after.sandboxState["pending"].Releasing)
+	require.EqualValues(t, 4, backend.unmounts.Load())
+	after.retryReleases(t.Context())
+	require.EqualValues(t, 6, backend.unmounts.Load())
+	backend.failRelease.Store(false)
+	after.retryReleases(t.Context())
+	require.EqualValues(t, 8, backend.unmounts.Load())
+	require.Empty(t, after.sandboxState)
+	require.Empty(t, after.oci.entries)
+	after.retryReleases(t.Context())
+	require.EqualValues(t, 8, backend.unmounts.Load())
 }

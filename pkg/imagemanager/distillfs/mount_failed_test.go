@@ -16,10 +16,13 @@ package distillfs
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // newTestManager creates a minimal manager with pre-populated daemons for testing
@@ -227,14 +230,7 @@ func TestGCDaemons_DoesNotAffectHealthyDaemons(t *testing.T) {
 func TestGCDaemons_UnmountsAliveFailed(t *testing.T) {
 	d := newTestDaemon("alive-failed")
 	d.mountFailed.Store(true)
-	d.isAliveFunc = func() bool {
-		select {
-		case <-d.kickStop.Done():
-			return false
-		default:
-			return true
-		}
-	}
+	d.isAliveFunc = func() bool { return !d.userStopped.Load() }
 	// Set up stopChan so unmountLocked doesn't panic
 	d.stopChan = make(chan struct{})
 	d.kickStop = NewStopper()
@@ -510,4 +506,26 @@ func TestGCDaemons_MultipleFailedDaemons(t *testing.T) {
 	if remaining != 0 {
 		t.Errorf("all failed daemons should be cleaned, %d remain", remaining)
 	}
+}
+
+func TestMountAndPressureGCRespectTheSameOwner(t *testing.T) {
+	d := newTestDaemon("stage")
+	m := newTestManager(map[string]*Daemon{"stage": d})
+	// A remount owns the lock before it publishes Mounting or a PID.
+	d.mu.Lock()
+	m.cleanupUnderDiskPressure()
+	require.Same(t, d, m.GetDaemon("stage"))
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- d.MountContext(ctx) }()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("waiting for the remount consumed the OCI fallback budget")
+	}
+	d.mu.Unlock()
+	require.NoError(t, m.CleanupDaemon("stage"))
+	require.ErrorIs(t, d.MountContext(t.Context()), os.ErrNotExist)
 }

@@ -297,107 +297,56 @@ func (w *HttpWorker) mountNydusContext(ctx context.Context, req *NydusMountReque
 	}
 	timing.Stage("validate_request", time.Since(stageStart))
 
-	// Stage 2: Check if daemon already exists
 	stageStart = time.Now()
 	derived := ctx.Value(derivedNydusKey{}) == true
 	d := w.mgr.GetDaemon(id)
+	timing.Stage("check_existing_daemon", time.Since(stageStart))
 	if saved, ok := ctx.Value(recoveryKey{}).(*MountRecord); ok && (d == nil || d.MountPoint() != saved.MountPoint) {
 		return nil, fmt.Errorf("original daemon unavailable for %s", req.ImageURL)
 	}
-	if d != nil {
-		if derived && !d.SupportsDerivedNydus() {
-			err := fmt.Errorf("existing lazy mount cannot satisfy staged Nydus policy")
+	mountStage := "mount_existing_daemon"
+	if d == nil {
+		mountStage = "daemon_mount"
+		stageStart = time.Now()
+		opts := &distillfs.DaemonCreateOpt{
+			ID:           id,
+			Name:         strings.ReplaceAll(req.ImageURL, "/", "_"),
+			MountPoint:   req.MountPoint,
+			SourceType:   "nydus",
+			DerivedNydus: derived,
+			ImageURL:     req.ImageURL,
+		}
+		timing.Stage("prepare_options", time.Since(stageStart))
+		stageStart = time.Now()
+		if err := w.mgr.CreateDaemon(opts); err != nil {
+			timing.Fail(err)
+			return nil, fmt.Errorf("failed to create daemon: %w", err)
+		}
+		timing.Stage("create_daemon", time.Since(stageStart))
+		stageStart = time.Now()
+		d = w.mgr.GetDaemon(id)
+		if d == nil {
+			err := fmt.Errorf("can't find daemon, id = %s", id)
 			timing.Fail(err)
 			return nil, err
 		}
-		logrus.Infof("daemon %s for image %s already exists, reusing it", id, req.ImageURL)
-
-		info := &MountInfo{
-			MountPoint: d.MountPoint(),
-		}
-		timing.Stage("check_existing_daemon", time.Since(stageStart))
-
-		// Mount if not already mounted
-		stageStart = time.Now()
-		var err error
-		info.Env, info.ImageProcess, err = d.MountImageContext(ctx)
-		if err != nil {
-			timing.Fail(err)
-			return nil, fmt.Errorf("failed to mount existing daemon %s: %w", id, err)
-		}
-		w.mgr.SetDaemonReferenced(id, true)
-		timing.Stage("mount_existing_daemon", time.Since(stageStart))
-
-		return info, nil
+		timing.Stage("get_daemon", time.Since(stageStart))
 	}
-	timing.Stage("check_existing_daemon", time.Since(stageStart))
-
-	// Stage 3: Create daemon options
-	stageStart = time.Now()
-	opts := &distillfs.DaemonCreateOpt{
-		ID:           id,
-		Name:         strings.ReplaceAll(req.ImageURL, "/", "_"),
-		MountPoint:   req.MountPoint,
-		SourceType:   "nydus",
-		DerivedNydus: derived,
-		ImageURL:     req.ImageURL,
-	}
-	logrus.WithFields(logrus.Fields{
-		"daemon_id":   opts.ID,
-		"mount_point": req.MountPoint,
-		"source_type": "nydus",
-		"image_url":   req.ImageURL,
-	}).Info("mount path daemon info")
-	timing.Stage("prepare_options", time.Since(stageStart))
-
-	// Stage 4: Create daemon (bootstrap download happens here)
-	stageStart = time.Now()
-	if err := w.mgr.CreateDaemon(opts); err != nil {
-		timing.Fail(err)
-		return nil, fmt.Errorf("failed to create daemon: %w", err)
-	}
-	logrus.Infof("daemon %s is ready to mount", opts.ID)
-	timing.Stage("create_daemon", time.Since(stageStart))
-
-	// Stage 5: Get daemon
-	stageStart = time.Now()
-	d = w.mgr.GetDaemon(opts.ID)
-	if d == nil {
-		err := fmt.Errorf("can't find daemon, id = %s", opts.ID)
+	if derived && !d.SupportsDerivedNydus() {
+		err := fmt.Errorf("existing lazy mount cannot satisfy staged Nydus policy")
 		timing.Fail(err)
 		return nil, err
 	}
 
-	info := &MountInfo{
-		MountPoint: d.MountPoint(),
-		FilePath:   "",
-	}
-	timing.Stage("get_daemon", time.Since(stageStart))
-
-	// Stage 6: Mount daemon
 	stageStart = time.Now()
-	logrus.WithFields(logrus.Fields{
-		"daemon_id":   opts.ID,
-		"mount_point": d.MountPoint(),
-		"source_type": "nydus",
-		"image_url":   req.ImageURL,
-	}).Info("mount path begin daemon mount")
-	var err error
-	info.Env, info.ImageProcess, err = d.MountImageContext(ctx)
+	env, process, err := d.MountImageContext(ctx)
 	if err != nil {
 		timing.Fail(err)
-		return nil, fmt.Errorf("failed to mount %s: %w", opts.ID, err)
+		return nil, fmt.Errorf("failed to mount %s: %w", id, err)
 	}
-	w.mgr.SetDaemonReferenced(opts.ID, true)
-	logrus.WithFields(logrus.Fields{
-		"daemon_id":   opts.ID,
-		"mount_point": d.MountPoint(),
-		"source_type": "nydus",
-		"image_url":   req.ImageURL,
-	}).Info("mount path daemon mount completed")
-	timing.Stage("daemon_mount", time.Since(stageStart))
-
-	return info, nil
+	w.mgr.SetDaemonReferenced(id, true)
+	timing.Stage(mountStage, time.Since(stageStart))
+	return &MountInfo{MountPoint: d.MountPoint(), Env: env, ImageProcess: process}, nil
 }
 
 func (w *HttpWorker) UnmountNydus(req *NydusUmountRequest) (*MountInfo, error) {
@@ -453,10 +402,15 @@ func (w *HttpWorker) UnmountNydus(req *NydusUmountRequest) (*MountInfo, error) {
 }
 
 type nydusMountAttempt struct {
-	mountPoint   string
-	env          []string
-	imageProcess *imageconfig.Process
-	detected     bool
+	*OCIMountResponse
+	detected bool
+}
+
+func (w *HttpWorker) publishNydus(image, actual string, attempt nydusMountAttempt) (*OCIMountResponse, error) {
+	if err := w.recordMount(image, "nydus", actual, attempt.MountPath); err != nil {
+		return nil, err
+	}
+	return attempt.OCIMountResponse, nil
 }
 
 // tryMountNydus attempts to mount an image as Nydus format.
@@ -476,35 +430,24 @@ func (w *HttpWorker) tryMountNydus(ctx context.Context, imageURL string) (nydusM
 				}
 			}
 		}
-		if found {
-			if !isNydus {
-				return nydusMountAttempt{}, fmt.Errorf("not a Nydus image (cached)")
-			}
-			info, err := w.mountNydusContext(ctx, &NydusMountRequest{ImageURL: imageURL})
+		if !found {
+			var err error
+			isNydus, err = w.nydusClient.ProbeImageFormat(ctx, imageURL, w.ociMgr.RegistryProxyURL())
 			if err != nil {
-				return nydusMountAttempt{detected: true}, fmt.Errorf("failed to mount Nydus image: %w", err)
+				return nydusMountAttempt{}, fmt.Errorf("failed to check image format: %w", err)
 			}
-			return nydusMountAttempt{mountPoint: info.MountPoint, env: info.Env, imageProcess: info.ImageProcess, detected: true}, nil
+			w.nydusCache.Set(imageURL, isNydus)
 		}
-
-		// Cache miss, fetch and check.
-		logrus.Debugf("cache miss for %s, fetching from registry", imageURL)
-		isNydus, err := w.nydusClient.ProbeImageFormat(ctx, imageURL, w.ociMgr.RegistryProxyURL())
-		if err != nil {
-			return nydusMountAttempt{}, fmt.Errorf("failed to check image format: %w", err)
-		}
-		w.nydusCache.Set(imageURL, isNydus)
-
 		if !isNydus {
 			return nydusMountAttempt{}, fmt.Errorf("not a Nydus image")
 		}
-
-		logrus.Infof("detected Nydus image at %s, routing to Nydus mount", imageURL)
 		info, err := w.mountNydusContext(ctx, &NydusMountRequest{ImageURL: imageURL})
 		if err != nil {
 			return nydusMountAttempt{detected: true}, fmt.Errorf("failed to mount Nydus image: %w", err)
 		}
-		return nydusMountAttempt{mountPoint: info.MountPoint, env: info.Env, imageProcess: info.ImageProcess, detected: true}, nil
+		return nydusMountAttempt{detected: true, OCIMountResponse: &OCIMountResponse{
+			MountPath: info.MountPoint, Env: info.Env, ImageProcess: info.ImageProcess,
+		}}, nil
 	})
 }
 
@@ -549,7 +492,7 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		}
 		if record != nil && record.MountType == "nydus" && w.mgr != nil {
 			if d := w.mgr.GetDaemon(generateNydusID(record.NydusImageURL)); d != nil && d.IsAlive() && d.MountPoint() == record.MountPoint {
-				restoreCtx, _, err := w.RecoverImage(ctx, req.ImageURL)
+				restoreCtx, _, err := w.validateRecovery(ctx, req.ImageURL, record)
 				if err != nil {
 					return nil, err
 				}
@@ -561,10 +504,7 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 	if w.nydusClient != nil {
 		// Try original URL
 		if attempt, err := w.tryMountNydus(ctx, req.ImageURL); err == nil {
-			if err := w.recordMount(req.ImageURL, "nydus", req.ImageURL, attempt.mountPoint); err != nil {
-				return nil, err
-			}
-			return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
+			return w.publishNydus(req.ImageURL, req.ImageURL, attempt)
 		} else if ctx.Err() != nil {
 			return nil, ctx.Err()
 		} else if attempt.detected {
@@ -593,10 +533,7 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 				attempt, err := w.tryMountNydus(attemptCtx, candidate)
 				cancel()
 				if err == nil {
-					if err := w.recordMount(req.ImageURL, "nydus", candidate, attempt.mountPoint); err != nil {
-						return nil, err
-					}
-					return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
+					return w.publishNydus(req.ImageURL, candidate, attempt)
 				}
 				if ctx.Err() != nil {
 					return nil, ctx.Err()

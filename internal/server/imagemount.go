@@ -314,52 +314,63 @@ func (m *ociMountManager) cleanupPending(ctx context.Context, image string) erro
 	return m.unmountF(image)
 }
 
-func (m *ociMountManager) retryUnowned(ctx context.Context) error {
-	cleaner, ok := m.svc.(interface{ RetryUnowned(context.Context) error })
+// Snapshot uncommitted rollback work. A volume can appear in both layers
+// and an image root can be present only in the shared image service.
+func (m *ociMountManager) unownedImages() map[string]struct{} {
+	cleaner, ok := m.svc.(interface{ UnownedImages() []string })
 	if !ok {
 		return nil
 	}
-	if err := cleaner.RetryUnowned(ctx); err != nil {
-		return err
+	images := make(map[string]struct{})
+	for _, image := range cleaner.UnownedImages() {
+		images[image] = struct{}{}
 	}
-	// Also retire empty upper entries left by canceled volume acquisition.
-	// releaseOCI checks for replacement owners again under the per-image lock.
 	m.mu.Lock()
-	var empty []string
+	defer m.mu.Unlock()
 	for image, entry := range m.entries {
 		if entry.refcount == 0 {
-			empty = append(empty, image)
+			images[image] = struct{}{}
 		}
 	}
-	m.mu.Unlock()
-	for _, image := range empty {
-		if err := m.releaseOCI(ctx, image, true); err != nil {
-			return err
-		}
-	}
-	return nil
+	return images
 }
 
-func (m *ociMountManager) unmountOCI(imageURL string) error {
-	return m.releaseOCI(context.Background(), imageURL, false)
+type imageReleaseMode uint8
+
+const (
+	releaseReference imageReleaseMode = iota
+	retryDetach
+	releaseAllReferences
+)
+
+func (m *ociMountManager) unmountOCI(image string) error {
+	return m.releaseOCI(context.Background(), image, releaseReference)
 }
 
-func (m *ociMountManager) releaseOCI(ctx context.Context, imageURL string, retryOnly bool) error {
-	if imageURL == "" {
+func (m *ociMountManager) releaseOCI(ctx context.Context, image string, mode imageReleaseMode) error {
+	if image == "" {
 		return nil
 	}
-	unlock, err := m.operations.Acquire(ctx, imageURL)
+	unlock, err := m.operations.Acquire(ctx, image)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	m.mu.Lock()
-	entry := m.entries[imageURL]
-	if entry == nil || (retryOnly && entry.refcount > 0) {
+	entry := m.entries[image]
+	if entry == nil {
+		m.mu.Unlock()
+		if mode == retryDetach {
+			// Failed roots have no upper volume entry.
+			return m.cleanupPending(ctx, image)
+		}
+		return nil
+	}
+	if mode == retryDetach && entry.refcount > 0 {
 		m.mu.Unlock()
 		return nil
 	}
-	if entry.refcount > 1 {
+	if mode == releaseReference && entry.refcount > 1 {
 		entry.refcount--
 		m.mu.Unlock()
 		return nil
@@ -368,21 +379,20 @@ func (m *ociMountManager) releaseOCI(ctx context.Context, imageURL string, retry
 	entry.refcount = 0
 	m.mu.Unlock()
 	if pending {
-		err = m.cleanupPending(ctx, imageURL)
+		err = m.cleanupPending(ctx, image)
 	} else {
-		err = m.unmountF(imageURL)
+		err = m.unmountF(image)
 	}
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
-	delete(m.entries, imageURL)
+	delete(m.entries, image)
 	m.mu.Unlock()
 	return nil
 }
 
-// cleanupAllOciUnmounts unmounts all remaining OCI image mounts.
-// Called during shutdown.
+// Each volume entry owns one lower reference, even with multiple users.
 func (m *ociMountManager) cleanupAllOciUnmounts() {
 	m.mu.Lock()
 	keys := make([]string, 0, len(m.entries))
@@ -391,28 +401,8 @@ func (m *ociMountManager) cleanupAllOciUnmounts() {
 	}
 	m.mu.Unlock()
 	for _, key := range keys {
-		unlock, _ := m.operations.Acquire(context.Background(), key)
-		m.mu.Lock()
-		entry := m.entries[key]
-		m.mu.Unlock()
-		if entry != nil {
-			var err error
-			if entry.refcount == 0 {
-				err = m.cleanupPending(context.Background(), key)
-			} else {
-				err = m.unmountF(key)
-			}
-			if err != nil {
-				m.mu.Lock()
-				entry.refcount = 0
-				m.mu.Unlock()
-				logrus.Warnf("ocimount: cleanup failed for %s: %v", key, err)
-			} else {
-				m.mu.Lock()
-				delete(m.entries, key)
-				m.mu.Unlock()
-			}
+		if err := m.releaseOCI(context.Background(), key, releaseAllReferences); err != nil {
+			logrus.Warnf("ocimount: cleanup failed for %s: %v", key, err)
 		}
-		unlock()
 	}
 }

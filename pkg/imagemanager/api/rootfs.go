@@ -118,8 +118,11 @@ func (w *HttpWorker) resolve(ctx context.Context, image string, allowConversion 
 				return RootfsPlan{}, err
 			}
 			resolved := r.Val.(tagResolution)
-			if allowConversion && resolved.convert && w.conversion != nil && w.nydusSuffix == conversion.NydusSuffix {
-				w.enqueueConversion(resolved.plan.ImageURL, tag)
+			if allowConversion && resolved.convert && w.nydusSuffix == conversion.NydusSuffix {
+				ref, client := resolved.plan.ImageURL, w.nydusClient
+				w.conversion.Enqueue(ref, tag.Name(), func(ctx context.Context) (bool, error) {
+					return conversionStillNeeded(ctx, client, tag, ref)
+				})
 			}
 			return resolved.plan, nil
 		}
@@ -193,15 +196,7 @@ func staleSibling(converted, source nydus.ManifestInfo) bool {
 		source.Platform.Equals(converted.Platform) && err == nil && origin.Algorithm == "sha256" && origin != source.Digest
 }
 
-func (w *HttpWorker) enqueueConversion(ref string, tag name.Tag) {
-	// A queued job can outlive the request and its registry observations.
-	// Recheck at the origin, bypassing any proxy's cached tag resolution.
-	client := w.nydusClient
-	w.conversion.Enqueue(ref, tag.Name(), func(ctx context.Context) (bool, error) {
-		return conversionStillNeeded(ctx, client, tag, ref)
-	})
-}
-
+// A queued job can outlive the source tag. Recheck at the origin before publishing.
 func conversionStillNeeded(ctx context.Context, client *nydus.RegistryClient, tag name.Tag, ref string) (bool, error) {
 	source, err := client.InspectImage(ctx, tag.Name(), "")
 	if err != nil {

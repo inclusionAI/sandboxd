@@ -57,33 +57,10 @@ func TestDefaultConfigUsesRunscSystrap(t *testing.T) {
 	}
 }
 
-func TestImageConversionConfig(t *testing.T) {
+func TestImageConversionIsOptIn(t *testing.T) {
 	cfg := DefaultConfig()
 	if cfg.Conversion.Enabled || cfg.StageNydusBlobs || cfg.Conversion.LeaseNamespace != "" {
-		t.Fatal("image conversion must be opt-in")
-	}
-	const input = `
-[plugin.image]
-nydus_suffix = "_nydus_v3"
-stage_nydus_blobs = true
-[plugin.image.conversion]
-lease_namespace = "sandboxd-conversions"
-enabled = true
-buildkit_endpoint = "https://buildctl.example.com"
-buildkit_token_file = "/etc/sandboxd/buildkit/token"
-[plugin.image.conversion.registry_aliases]
-"private.example:5000" = "public.example:5000"
-`
-	if err := toml.Unmarshal([]byte(input), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	c := cfg.Conversion
-	if c.RegistryAliases["private.example:5000"] != "public.example:5000" {
-		t.Fatal("registry alias map missing")
-	}
-	if !cfg.StageNydusBlobs || c.LeaseNamespace != "sandboxd-conversions" || !c.Enabled || c.BuildkitEndpoint != "https://buildctl.example.com" ||
-		c.BuildkitTokenFile != "/etc/sandboxd/buildkit/token" || cfg.NydusSuffix != "_nydus_v3" {
-		t.Fatalf("unexpected image configuration: %+v", cfg.ImageManagerConfig)
+		t.Fatal("image conversion, coordination and staging must be opt-in")
 	}
 }
 

@@ -526,15 +526,8 @@ func (d *Daemon) watch(stopChan chan struct{}, kickStop *Stopper) {
 }
 
 func (d *Daemon) remount() {
-	// Early check: skip if user explicitly unmounted.
-	// The authoritative check happens inside mount(false) under d.mu to close the race
-	// window where Unmount() could execute between this check and acquiring the lock.
-	if d.userStopped.Load() {
-		logrus.WithFields(d.daemonLogFields()).Info("skip remount: daemon was explicitly unmounted")
-		return
-	}
 	logrus.WithFields(d.daemonLogFields()).Info("try remount daemon")
-	if err := d.mount(false); err != nil {
+	if _, _, err := d.mountContext(d.ctx, false); err != nil {
 		logrus.WithFields(d.daemonLogFields()).WithError(err).Error("failed to remount daemon")
 	}
 }
@@ -605,7 +598,7 @@ func (d *Daemon) buildMountArgs() []string {
 }
 
 func (d *Daemon) Mount() error {
-	return d.mount(true)
+	return d.MountContext(d.ctx)
 }
 
 // MountContext ties preparation to its owner. A failed/canceled acquire joins
@@ -621,16 +614,8 @@ func (d *Daemon) MountImageContext(ctx context.Context) ([]string, *imageconfig.
 	return d.mountContext(ctx, true)
 }
 
-// mount is the internal mount implementation.
-// When userInitiated is true (explicit Mount call), userStopped is cleared to re-enable auto-remount.
-// When userInitiated is false (auto-remount), userStopped is checked under lock and mount is
-// rejected if the daemon was explicitly unmounted, closing the race window between remount()
-// checking the flag and acquiring the lock.
-func (d *Daemon) mount(userInitiated bool) error {
-	_, _, err := d.mountContext(d.ctx, userInitiated)
-	return err
-}
-
+// Check userStopped under the mount lock so a delayed watcher cannot
+// restart a daemon that was explicitly unmounted while it waited.
 func (d *Daemon) mountContext(parent context.Context, userInitiated bool) ([]string, *imageconfig.Process, error) {
 	if err := parent.Err(); err != nil {
 		return nil, nil, err
@@ -657,28 +642,16 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) ([]str
 		return nil, nil, os.ErrNotExist
 	}
 
-	// Clear mountFailed: a new mount attempt supersedes any prior timeout.
-	// GC's unmountForGC checks this flag under d.mu, so they serialize correctly.
-	d.mountFailed.Store(false)
-
 	if userInitiated {
-		// Clear userStopped flag: explicit Mount() re-enables auto-remount
 		d.userStopped.Store(false)
-	} else {
-		// Auto-remount: recheck under lock to close the race with Unmount()
-		if d.userStopped.Load() {
-			logrus.WithFields(d.daemonLogFields()).Info("skip mount: daemon was explicitly unmounted")
-			return nil, nil, fmt.Errorf("daemon %s was explicitly unmounted, skip auto-remount", d.meta.ID)
-		}
+	} else if d.userStopped.Load() {
+		return nil, nil, fmt.Errorf("daemon %s was explicitly unmounted, skip auto-remount", d.meta.ID)
 	}
 
-	// Check if daemon is already alive
+	// Only an admitted attempt supersedes the previous failure for GC.
+	d.mountFailed.Store(false)
 	isAlive := d.IsAlive()
-	state := d.getState()
-
-	// Fast path: if already running and alive, return immediately
-	if state == DaemonStateRunning && isAlive {
-		logrus.WithFields(d.daemonLogFields()).Info("daemon already mounted")
+	if d.getState() == DaemonStateRunning && isAlive {
 		return append([]string(nil), d.meta.Env...), imageconfig.Clone(d.meta.ImageProcess), nil
 	}
 	if d.stagedNydus() {
@@ -708,7 +681,6 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) ([]str
 	case <-ctx.Done():
 		// Set this before the watcher can decide to auto-remount.
 		d.userStopped.Store(true)
-		cancel()
 		<-done
 	case <-done:
 	}

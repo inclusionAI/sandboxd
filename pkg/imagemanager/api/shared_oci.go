@@ -59,12 +59,9 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 	if image != nil {
 		// A canceled acquire or a final rootfs release left cleanup pending.
 		// The old mount may already be detached. Never hand out its path.
-		if err := s.Service.UmountOCI(&OCIUmountRequest{ImageURL: request.ImageURL}); err != nil {
+		if err := s.detach(request.ImageURL); err != nil {
 			return nil, err
 		}
-		s.mu.Lock()
-		delete(s.images, request.ImageURL)
-		s.mu.Unlock()
 	}
 	response, err := s.Service.MountOCI(ctx, request)
 	if err != nil {
@@ -121,13 +118,7 @@ func (s *SharedOCIService) releaseOCI(request *OCIUmountRequest, ownerWillRetry 
 		}
 	}
 	s.mu.Unlock()
-	if err := s.Service.UmountOCI(request); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	delete(s.images, request.ImageURL)
-	s.mu.Unlock()
-	return nil
+	return s.detach(request.ImageURL)
 }
 
 // CleanupUnowned retries only pending cleanup without a live owner. A new
@@ -144,6 +135,12 @@ func (s *SharedOCIService) CleanupUnowned(ctx context.Context, image string) err
 	if entry == nil || entry.refs > 0 {
 		return nil
 	}
+	return s.detach(image)
+}
+
+// Call with the image operation lock held. Forget the entry only after the
+// lower provider has released it successfully.
+func (s *SharedOCIService) detach(image string) error {
 	if err := s.Service.UmountOCI(&OCIUmountRequest{ImageURL: image}); err != nil {
 		return err
 	}
@@ -153,26 +150,16 @@ func (s *SharedOCIService) CleanupUnowned(ctx context.Context, image string) err
 	return nil
 }
 
-// RetryUnowned covers failed rollback before a sandbox has committed its
-// filesystem state. Recheck each entry under its operation lock, as another
-// owner may have acquired a replacement since this snapshot.
-func (s *SharedOCIService) RetryUnowned(ctx context.Context) error {
+// UnownedImages includes failed rollbacks before filesystem state was
+// committed. CleanupUnowned rechecks ownership under the operation lock.
+func (s *SharedOCIService) UnownedImages() []string {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	var pending []string
 	for image, entry := range s.images {
 		if entry.refs == 0 {
 			pending = append(pending, image)
 		}
 	}
-	s.mu.Unlock()
-	var failures []error
-	for _, image := range pending {
-		if err := s.CleanupUnowned(ctx, image); err != nil {
-			failures = append(failures, err)
-			if ctx.Err() != nil {
-				break
-			}
-		}
-	}
-	return errors.Join(failures...)
+	return pending
 }

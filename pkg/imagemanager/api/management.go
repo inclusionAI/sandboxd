@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -36,7 +37,7 @@ type ManagementServer struct {
 	active  sync.WaitGroup
 	closing sync.Mutex
 	closed  bool
-	ready   bool
+	ready   atomic.Bool
 	once    sync.Once
 	mounts  *managedMounts
 	ctx     context.Context
@@ -87,9 +88,7 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 // Ready admits broker mounts only after all old owners have been registered
 // and unclaimed daemons have been reconciled.
 func (s *ManagementServer) Ready() {
-	s.closing.Lock()
-	defer s.closing.Unlock()
-	s.ready = true
+	s.ready.Store(true)
 }
 
 // ListenRecoveringManagement allows native adoption while fencing external
@@ -161,10 +160,7 @@ func ListenRecoveringManagement(path string, service ManagedImageMounter, reader
 	result := &ManagementServer{done: make(chan struct{}), cancel: cancel, mounts: mounts, ctx: serverCtx}
 	ownerPattern := regexp.MustCompile(`^[a-f0-9]{32}$`)
 	mux.HandleFunc("/oci_mount", func(w http.ResponseWriter, r *http.Request) {
-		result.closing.Lock()
-		ready := result.ready
-		result.closing.Unlock()
-		if !ready {
+		if !result.ready.Load() {
 			http.Error(w, "image service recovering", http.StatusServiceUnavailable)
 			return
 		}

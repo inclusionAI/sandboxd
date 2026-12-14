@@ -67,14 +67,6 @@ Live sandboxes keep their current filesystem and open handles. New derived reque
 
 On an inactive staged mount, missing or corrupt blobs can be downloaded again from the pinned image. Verified local files are hard-linked into the replacement directory. The old cache stays in place until the completed directory is exchanged atomically. Linux requires filesystem support for RENAME_EXCHANGE. An active or ambiguous mount, a failed download or an unsupported exchange prevents replacement. Recovery reports failure if the original filesystem of a running sandbox cannot be verified.
 
-To exercise the real RAFS v5 and OCI paths on Linux, use a private mount and network namespace with FUSE, overlayfs, loopback and sufficient free space. Set `DISTILL_FS_BINARY` and `NYDUS_IMAGE_BINARY` to absolute binary paths. The test uses a loopback Registry, disables it before the first file read and separately denies the blob download to verify OCI fallback. It also reopens a legacy tag record for a real lazy FUSE mount with staging enabled and verifies the second owner can still read after the first owner exits.
+### Verification
 
-```sh
-testdir=$(mktemp -d)
-trap 'rm -rf "$testdir"' EXIT
-go test -c -o "$testdir/staging.test" ./internal/server
-sudo unshare --mount --net --propagation private env \
-  SANDBOXD_RUN_STAGED_NYDUS_INTEGRATION=1 \
-  DISTILL_FS_BINARY="$DISTILL_FS_BINARY" NYDUS_IMAGE_BINARY="$NYDUS_IMAGE_BINARY" \
-  sh -ec 'ip link set lo up && "$1" -test.run "^TestStagedNydusIntegration$" -test.v' sh "$testdir/staging.test"
-```
+Run `make distillfs-test` and `make managed-registry-test` on an isolated Linux host with the required mount privileges. For a staging rollout, also verify a fresh sandbox can read its first file with the Registry offline after staging. With a different uncached image, deny a required blob before activation and check that the sandbox starts on the pinned OCI digest. During a same-Pod restart verify that releasing the first of two owners leaves the shared mount readable.

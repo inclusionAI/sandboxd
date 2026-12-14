@@ -7,6 +7,7 @@ package conversion
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -202,6 +203,7 @@ func (q *Queue) retryDue(now time.Time) {
 const pushCooldown = 30 * time.Minute
 
 var errPushDenied = errors.New("registry push denied, suspending conversion for repository")
+var errBuildNotFound = errors.New("BuildKit GET returned HTTP 404")
 var errOversizedTask = errors.New("invalid BuildKit task response: exceeds size limit")
 
 func (q *Queue) run() {
@@ -306,7 +308,7 @@ func (q *Queue) process(j *recentTask) error {
 		if err != nil {
 			return err
 		}
-		task, err := q.do(req, http.StatusOK)
+		task, err := q.requestTask(req, http.StatusOK)
 		if errors.Is(err, errOversizedTask) {
 			// The daemon includes the full exporter error in its JSON.
 			// Keep the detail cap and require an exact match in the
@@ -409,9 +411,7 @@ func (q *Queue) process(j *recentTask) error {
 	}
 	logrus.Infof("Nydus conversion accepted for %s (task %s)", j.target, task.ID)
 	// Older versions only returned an ID.
-	if task.Status == "" {
-		task.Status = "queued"
-	}
+	task.Status = cmp.Or(task.Status, "queued")
 	return j.observe(task)
 }
 
@@ -461,7 +461,7 @@ func (q *Queue) submit(j job) (buildTask, error) {
 		return buildTask{}, err
 	}
 	req.Header.Set("Content-Type", form.FormDataContentType())
-	return q.do(req, http.StatusAccepted)
+	return q.requestTask(req, http.StatusAccepted)
 }
 
 func readToken(path string) (string, error) {
@@ -491,26 +491,40 @@ func readToken(path string) (string, error) {
 	return token, nil
 }
 
-func (q *Queue) do(req *http.Request, expected int) (buildTask, error) {
+// Every request reopens the projected token. Only a missing task detail
+// can trigger reconciliation. A missing list must block submission.
+func (q *Queue) send(req *http.Request, expected int) (io.ReadCloser, error) {
 	token, err := readToken(q.tokenFile)
 	if err != nil {
-		return buildTask{}, err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := q.client.Do(req)
 	if err != nil {
 		// Never log transport errors containing server-controlled text.
-		return buildTask{}, errors.New("BuildKit request failed")
+		return nil, errors.New("BuildKit request failed")
 	}
-	defer resp.Body.Close()
+	if resp.StatusCode == expected {
+		return resp.Body, nil
+	}
+	resp.Body.Close()
 	if req.Method == http.MethodGet && resp.StatusCode == http.StatusNotFound {
+		return nil, errBuildNotFound
+	}
+	return nil, fmt.Errorf("BuildKit %s returned HTTP %d", req.Method, resp.StatusCode)
+}
+
+func (q *Queue) requestTask(req *http.Request, expected int) (buildTask, error) {
+	body, err := q.send(req, expected)
+	if err == errBuildNotFound {
 		return buildTask{}, nil
 	}
-	if resp.StatusCode != expected {
-		return buildTask{}, fmt.Errorf("BuildKit %s returned HTTP %d", req.Method, resp.StatusCode)
+	if err != nil {
+		return buildTask{}, err
 	}
+	defer body.Close()
 	const maxResponseBytes = 64 << 10
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	data, err := io.ReadAll(io.LimitReader(body, maxResponseBytes+1))
 	if len(data) > maxResponseBytes {
 		return buildTask{}, errOversizedTask
 	}

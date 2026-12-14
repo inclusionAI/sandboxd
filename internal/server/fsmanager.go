@@ -35,17 +35,16 @@ import (
 )
 
 type fsManager struct {
-	rootfs   *langrtmanager.LangRTManager
-	resolver imageapi.RootfsResolver
-	s3       *s3MountManager
-	oci      *ociMountManager
+	rootfs *langrtmanager.LangRTManager
+	s3     *s3MountManager
+	oci    *ociMountManager
 
 	mu              sync.Mutex
 	sandboxRootfs   map[string]*langrtmanager.LanguageRuntime
 	sandboxS3Mount  map[string][]*runtime.S3Config
 	sandboxOCIMount map[string][]string
 	sandboxState    map[string]sandboxFSState
-	pendingCleanup  map[string]fsCleanup
+	pendingCleanup  map[string][]string // image references already dropped, awaiting physical cleanup
 	releaseLocks    keyedlock.Locks
 	store           store.DbStore
 	persistMu       sync.Mutex
@@ -58,13 +57,6 @@ type preparedFS struct {
 	mounts  []*runtime.Mount
 	s3      []*runtime.S3Config
 	oci     []string
-}
-
-// A failed detach has already dropped its reference. Retries can only
-// finish an unowned mount, never decrement a newly created owner's reference.
-type fsCleanup struct {
-	root    string
-	volumes []string
 }
 
 type sandboxFSState struct {
@@ -85,9 +77,7 @@ func newFSManager(imgSvc imageapi.Service, stores ...store.DbStore) *fsManager {
 	if len(stores) > 0 {
 		stateStore = stores[0]
 	}
-	resolver, _ := imgSvc.(imageapi.RootfsResolver)
 	return &fsManager{
-		resolver:        resolver,
 		rootfs:          langrtmanager.NewLanguageRuntimeManager(langrtmanager.NewDefaultMounter(imgSvc)),
 		s3:              s3Mgr,
 		oci:             ociMgr,
@@ -95,7 +85,7 @@ func newFSManager(imgSvc imageapi.Service, stores ...store.DbStore) *fsManager {
 		sandboxS3Mount:  make(map[string][]*runtime.S3Config),
 		sandboxOCIMount: make(map[string][]string),
 		sandboxState:    make(map[string]sandboxFSState),
-		pendingCleanup:  make(map[string]fsCleanup),
+		pendingCleanup:  make(map[string][]string),
 		store:           stateStore,
 	}
 }
@@ -122,34 +112,44 @@ func newOciMountManagerForFS(imgSvc imageapi.Service) *ociMountManager {
 
 // Volumes and checkpoint requests must validate the same sibling as a new
 // root, but must never initiate a conversion.
-func (m *fsManager) readOnlyPlan(ctx context.Context, image string) (imageapi.RootfsPlan, error) {
+func (m *fsManager) imagePlan(ctx context.Context, image string, allowConversion bool) (imageapi.RootfsPlan, error) {
+	if resolver, ok := m.oci.svc.(imageapi.RootfsResolver); ok && allowConversion {
+		return resolver.ResolveRootfs(ctx, image)
+	}
 	if resolver, ok := m.oci.svc.(imageapi.ReadOnlyResolver); ok {
 		return resolver.ResolveReadOnly(ctx, image)
 	}
 	return imageapi.RootfsPlan{ImageURL: image}, nil
 }
 
-func (m *fsManager) prepareVolume(ctx context.Context, image string) (string, string, error) {
-	plan, err := m.readOnlyPlan(ctx, image)
-	if err != nil {
-		return "", "", err
-	}
+// mountImage gives an optional Nydus mount part of the start budget and
+// falls back once to the selected OCI digest while the caller is still live.
+func mountImage[T any](ctx context.Context, plan imageapi.RootfsPlan, mount func(context.Context, string) (T, error)) (T, string, error) {
 	ref := plan.ImageURL
 	if plan.FallbackOCI != "" {
 		attempt, cancel := imageapi.OptionalNydusContext(ctx)
-		path, err := m.oci.mountOCIWithContext(attempt, ref)
+		value, err := mount(attempt, ref)
 		cancel()
 		if err == nil {
-			return path, ref, nil
+			return value, ref, nil
 		}
 		if ctx.Err() != nil {
-			return "", "", ctx.Err()
+			var zero T
+			return zero, "", ctx.Err()
 		}
-		logrus.WithError(err).Warnf("optional Nydus volume %s failed, retrying OCI %s", ref, plan.FallbackOCI)
+		logrus.WithError(err).Warnf("optional Nydus mount %s failed, retrying OCI %s", ref, plan.FallbackOCI)
 		ref = plan.FallbackOCI
 	}
-	path, err := m.oci.mountOCIWithContext(ctx, ref)
-	return path, ref, err
+	value, err := mount(ctx, ref)
+	return value, ref, err
+}
+
+func (m *fsManager) prepareVolume(ctx context.Context, image string) (string, string, error) {
+	plan, err := m.imagePlan(ctx, image, false)
+	if err != nil {
+		return "", "", err
+	}
+	return mountImage(ctx, plan, m.oci.mountOCIWithContext)
 }
 
 func (m *fsManager) prepareRootfs(ctx context.Context, request *runtime.StartRequest) (*langrtmanager.LanguageRuntime, error) {
@@ -157,38 +157,22 @@ func (m *fsManager) prepareRootfs(ctx context.Context, request *runtime.StartReq
 		return m.rootfs.AddLangRuntimeWithContext(ctx, request, true)
 	}
 	image := request.Rootfs.GetImageUrl()
-	var plan imageapi.RootfsPlan
-	var err error
-	if request.CheckpointInfo != nil || m.resolver == nil {
-		plan, err = m.readOnlyPlan(ctx, image)
-	} else {
-		plan, err = m.resolver.ResolveRootfs(ctx, image)
-	}
+	plan, err := m.imagePlan(ctx, image, request.CheckpointInfo == nil)
 	if err != nil {
 		return nil, err
 	}
-	if plan.ImageURL == image {
-		return m.rootfs.AddLangRuntimeWithContext(ctx, request, true)
+	// Pin the physical image in the runtime without changing the caller's tag.
+	resolved := request
+	if plan.ImageURL != image || plan.FallbackOCI != "" {
+		resolved = proto.Clone(request).(*runtime.StartRequest)
 	}
-	// Keep the caller's logical image intact. Both the shared rootfs and
-	// the lower image service must acquire and release by the same digest.
-	resolved := proto.Clone(request).(*runtime.StartRequest)
-	resolved.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: plan.ImageURL}
-	if plan.FallbackOCI == "" {
+	root, _, err := mountImage(ctx, plan, func(ctx context.Context, ref string) (*langrtmanager.LanguageRuntime, error) {
+		if resolved != request {
+			resolved.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: ref}
+		}
 		return m.rootfs.AddLangRuntimeWithContext(ctx, resolved, true)
-	}
-	attemptCtx, cancel := imageapi.OptionalNydusContext(ctx)
-	root, err := m.rootfs.AddLangRuntimeWithContext(attemptCtx, resolved, true)
-	cancel()
-	if err == nil {
-		return root, nil
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	logrus.WithError(err).Warnf("sandbox %s: optional Nydus root %s failed, retrying OCI %s", request.SandboxID, plan.ImageURL, plan.FallbackOCI)
-	resolved.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: plan.FallbackOCI}
-	return m.rootfs.AddLangRuntimeWithContext(ctx, resolved, true)
+	})
+	return root, err
 }
 
 func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) (_ *preparedFS, retErr error) {
@@ -534,48 +518,33 @@ func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState, orpha
 	return nil
 }
 
-// markReleasing writes intent before dropping any references. A crash after
-// detach can leave the runtime's metadata until Delete is retried. Recovery
-// must treat the ledger entry as cleanup-only even if that metadata survives.
-func (m *fsManager) markReleasing(id string) error {
+// Record intent before dropping any references. After detach, a failed
+// write restores only the ledger entry so the retry cannot decrement a new owner.
+func (m *fsManager) updateRelease(id string, complete, persist bool) error {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	m.mu.Lock()
-	state, exists := m.sandboxState[id]
-	if !exists || state.Releasing {
+	previous, exists := m.sandboxState[id]
+	if complete {
+		delete(m.sandboxState, id)
+		delete(m.pendingCleanup, id)
+	} else if exists && !previous.Releasing {
+		next := previous
+		next.Releasing = true
+		m.sandboxState[id] = next
+	} else {
 		m.mu.Unlock()
 		return nil
 	}
-	state.Releasing = true
-	m.sandboxState[id] = state
-	m.mu.Unlock()
-	if err := m.persistCurrentState(); err != nil {
-		m.mu.Lock()
-		state.Releasing = false
-		m.sandboxState[id] = state
-		m.mu.Unlock()
-		return fmt.Errorf("persist filesystem release intent for sandbox %s: %w", id, err)
-	}
-	return nil
-}
-
-func (m *fsManager) finishRelease(id string, persist bool) error {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
-	m.mu.Lock()
-	state, exists := m.sandboxState[id]
-	delete(m.sandboxState, id)
-	delete(m.pendingCleanup, id)
 	m.mu.Unlock()
 	if !persist || !exists {
 		return nil
 	}
 	if err := m.persistCurrentState(); err != nil {
-		// Only retry the ledger update. The references are already gone.
 		m.mu.Lock()
-		m.sandboxState[id] = state
+		m.sandboxState[id] = previous
 		m.mu.Unlock()
-		return fmt.Errorf("persist released filesystem state for sandbox %s: %w", id, err)
+		return fmt.Errorf("persist filesystem release for sandbox %s (complete=%t): %w", id, complete, err)
 	}
 	return nil
 }
@@ -586,12 +555,26 @@ func (m *fsManager) release(sandboxID string, persist bool) error {
 	}
 	unlock, _ := m.releaseLocks.Acquire(context.Background(), sandboxID)
 	defer unlock()
-	return m.releaseLocked(context.Background(), sandboxID, persist)
+	return m.releaseLocked(sandboxID, persist, func(image string) error {
+		return m.oci.releaseOCI(context.Background(), image, retryDetach)
+	})
 }
 
 // retryReleases only processes recorded cleanup work. The same ID may have
 // been reused after the snapshot, so recheck intent under its lifecycle lock.
 func (m *fsManager) retryReleases(ctx context.Context) {
+	// Several failed owners can name one image. Retry its pending detach
+	// once per sweep, preserving the error for every affected ledger.
+	unowned := m.oci.unownedImages()
+	results := make(map[string]error)
+	retry := func(image string) error {
+		delete(unowned, image)
+		if err, tried := results[image]; tried {
+			return err
+		}
+		results[image] = m.oci.releaseOCI(ctx, image, retryDetach)
+		return results[image]
+	}
 	m.mu.Lock()
 	var ids []string
 	for id, state := range m.sandboxState {
@@ -609,7 +592,7 @@ func (m *fsManager) retryReleases(ctx context.Context) {
 		releasing := m.sandboxState[id].Releasing
 		m.mu.Unlock()
 		if releasing {
-			if err := m.releaseLocked(ctx, id, true); err != nil {
+			if err := m.releaseLocked(id, true, retry); err != nil {
 				logrus.WithError(err).WithField("sandbox_id", id).Warn("filesystem cleanup deferred")
 			}
 		}
@@ -617,14 +600,19 @@ func (m *fsManager) retryReleases(ctx context.Context) {
 	}
 	// Canceled prepares and failed commits have no durable sandbox ID.
 	// The lower service retains their unowned mounts until cleanup succeeds.
-	if err := m.oci.retryUnowned(ctx); err != nil {
-		logrus.WithError(err).Warn("uncommitted image cleanup deferred")
+	for image := range unowned {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := m.oci.releaseOCI(ctx, image, retryDetach); err != nil {
+			logrus.WithError(err).WithField("image", image).Warn("unowned image cleanup deferred")
+		}
 	}
 }
 
-func (m *fsManager) releaseLocked(ctx context.Context, sandboxID string, persist bool) error {
+func (m *fsManager) releaseLocked(sandboxID string, persist bool, retry func(string) error) error {
 	if persist {
-		if err := m.markReleasing(sandboxID); err != nil {
+		if err := m.updateRelease(sandboxID, false, true); err != nil {
 			return err
 		}
 	}
@@ -639,37 +627,29 @@ func (m *fsManager) releaseLocked(ctx context.Context, sandboxID string, persist
 	delete(m.sandboxOCIMount, sandboxID)
 	m.mu.Unlock()
 
-	var failed fsCleanup
+	var failed []string
 	var failures []error
+	record := func(image string, err error) {
+		if err != nil && image != "" {
+			failed = append(failed, image)
+			failures = append(failures, fmt.Errorf("release image %s: %w", image, err))
+		}
+	}
+	// A failed detach already dropped its reference. A retry must never
+	// decrement an image now owned by a different sandbox.
+	for _, image := range pending {
+		record(image, retry(image))
+	}
 	if rootfs != nil {
-		if err := rootfs.DecRef(); err != nil {
-			if image := rootfs.RootFS.Config().ImageUrl; image != "" {
-				failed.root = image
-				failures = append(failures, fmt.Errorf("release rootfs %s: %w", image, err))
-			}
-		}
-	} else if pending.root != "" {
-		if err := m.oci.cleanupPending(ctx, pending.root); err != nil {
-			failed.root = pending.root
-			failures = append(failures, fmt.Errorf("retry rootfs release %s: %w", pending.root, err))
-		}
+		record(rootfs.RootFS.Config().ImageUrl, rootfs.DecRef())
 	}
 	for _, cfg := range s3Configs {
 		if err := m.s3.unmountS3(cfg); err != nil {
 			logrus.Warnf("failed to unmount S3 for sandbox %s: %v", sandboxID, err)
 		}
 	}
-	release := func(image string, retryOnly bool) {
-		if err := m.oci.releaseOCI(ctx, image, retryOnly); err != nil {
-			failed.volumes = append(failed.volumes, image)
-			failures = append(failures, fmt.Errorf("release volume %s: %w", image, err))
-		}
-	}
-	for _, image := range pending.volumes {
-		release(image, true)
-	}
 	for _, image := range ociURLs {
-		release(image, false)
+		record(image, m.oci.unmountOCI(image))
 	}
 	if len(failures) > 0 {
 		m.mu.Lock()
@@ -677,7 +657,7 @@ func (m *fsManager) releaseLocked(ctx context.Context, sandboxID string, persist
 		m.mu.Unlock()
 		return errors.Join(failures...)
 	}
-	return m.finishRelease(sandboxID, persist)
+	return m.updateRelease(sandboxID, true, persist)
 }
 
 func (p *preparedFS) RootfsPath() string {

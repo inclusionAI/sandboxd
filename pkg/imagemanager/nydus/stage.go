@@ -99,20 +99,20 @@ func (c *RegistryClient) StageNydusBlobs(ctx context.Context, imageURL, daemonDi
 		proxyCtx, cancel := context.WithTimeout(ctx, nydusProxyTimeout)
 		err = c.downloadBlobs(proxyCtx, ref, proxyURL, blobs, tmp)
 		cancel()
-		if err == nil {
-			return publishBlobs(ctx, tmp, dest, repair)
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 	}
-	if err := c.downloadBlobs(ctx, ref, "", blobs, tmp); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	if (proxyURL == "" || err != nil) && ctx.Err() == nil {
+		err = c.downloadBlobs(ctx, ref, "", blobs, tmp)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
 		return err
 	}
-	return publishBlobs(ctx, tmp, dest, repair)
+	if repair {
+		return exchangeBlobDirs(tmp, dest)
+	}
+	return os.Rename(tmp, dest)
 }
 
 // Only inactive, digest-pinned mounts enter this path. Recovery can reuse a
@@ -147,16 +147,6 @@ func (c *RegistryClient) stageBootstrap(ctx context.Context, imageURL, dir, prox
 		return nil, errors.Join(err, cache.discardBootstrap(imageURL, dir))
 	}
 	return ids, err
-}
-
-func publishBlobs(ctx context.Context, tmp, dest string, repair bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if repair {
-		return exchangeBlobDirs(tmp, dest)
-	}
-	return os.Rename(tmp, dest)
 }
 
 // localfs joins its directory with the blob IDs from the bootstrap, not the
@@ -239,7 +229,7 @@ func (c *RegistryClient) downloadBlobs(ctx context.Context, ref name.Digest, pro
 		return errors.New("invalid Nydus manifest")
 	}
 	layers := manifest.Layers
-	if layers[len(layers)-1].Annotations[LayerAnnotationNydusBootstrap] != "true" {
+	if !hasNydusBootstrap(layers) {
 		return errors.New("missing Nydus bootstrap layer")
 	}
 	sizes := make(map[v1.Hash]int64)

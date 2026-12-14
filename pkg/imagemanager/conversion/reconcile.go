@@ -4,6 +4,7 @@
 package conversion
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -38,24 +39,16 @@ func (q *Queue) lookup(j job) (buildTask, error) {
 // another writer now targets the same tag. Never infer its outcome from a
 // different build or from the absence of a retained task.
 func (q *Queue) lookupTasks(j job, id string) (buildTask, error) {
-	token, err := readToken(q.tokenFile)
-	if err != nil {
-		return buildTask{}, err
-	}
 	req, err := http.NewRequestWithContext(q.ctx, http.MethodGet, q.endpoint, nil)
 	if err != nil {
 		return buildTask{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := q.client.Do(req)
+	body, err := q.send(req, http.StatusOK)
 	if err != nil {
-		return buildTask{}, errors.New("BuildKit task lookup failed")
+		return buildTask{}, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return buildTask{}, fmt.Errorf("BuildKit task lookup returned HTTP %d", resp.StatusCode)
-	}
-	limited := &io.LimitedReader{R: resp.Body, N: maxListBytes + 1}
+	defer body.Close()
+	limited := &io.LimitedReader{R: body, N: maxListBytes + 1}
 	decoder := json.NewDecoder(limited)
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
 		return buildTask{}, errors.New("invalid BuildKit task list")
@@ -69,10 +62,7 @@ func (q *Queue) lookupTasks(j job, id string) (buildTask, error) {
 		if err := decoder.Decode(&task); err != nil {
 			return buildTask{}, errors.New("invalid BuildKit task list entry")
 		}
-		destination := task.RoutedTarget
-		if destination == "" {
-			destination = task.Image
-		}
+		destination := cmp.Or(task.RoutedTarget, task.Image)
 		if !validTaskID.MatchString(task.ID) || destination == "" || task.ImageType == "" {
 			return buildTask{}, errors.New("invalid BuildKit task list entry")
 		}
@@ -130,13 +120,8 @@ func (q *Queue) lookupTasks(j job, id string) (buildTask, error) {
 		}
 		return known, nil
 	}
-	if active.ID != "" {
-		return active, nil
-	}
-	if denied.ID != "" {
-		return denied, nil
-	}
-	return terminal, nil
+	// A writer takes priority over a repository pause or a completed build.
+	return cmp.Or(active, denied, terminal), nil
 }
 
 func (task buildTask) pushBlockedUntil() time.Time {

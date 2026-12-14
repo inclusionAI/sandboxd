@@ -65,7 +65,6 @@ type Config struct {
 //	... use svc ...
 //	mod.Stop()
 type Module struct {
-	cfg           Config
 	mgr           distillfs.Manager
 	ociMgr        *oci.Manager
 	worker        *api.HttpWorker
@@ -121,14 +120,14 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 		return nil, fmt.Errorf("imagemanager: %w", err)
 	}
 	daemonCtx, cancelDaemons := context.WithCancel(context.Background())
+	m := &Module{conversion: queue, cancelDaemons: cancelDaemons}
 	defer func() {
 		if retErr != nil {
-			cancelDaemons()
-			queue.Close()
+			m.Abort()
 		}
 	}()
 
-	mgr, err := distillfs.NewManager(&distillfs.ManagerConfig{
+	m.mgr, err = distillfs.NewManager(&distillfs.ManagerConfig{
 		ChunkDBSize:       cfg.ChunkDBSize,
 		StageNydusBlobs:   cfg.StageNydusBlobs,
 		Context:           daemonCtx,
@@ -146,7 +145,7 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 		return nil, fmt.Errorf("imagemanager: distillfs manager: %w", err)
 	}
 
-	ociMgr, err := oci.NewManagerWithZeroRefTTL(cfg.Root, cfg.NydusTemplate, zeroRefTTL, sharedRegistryClient)
+	m.ociMgr, err = oci.NewManagerWithZeroRefTTL(cfg.Root, cfg.NydusTemplate, zeroRefTTL, sharedRegistryClient)
 	if err != nil {
 		return nil, fmt.Errorf("imagemanager: oci manager: %w", err)
 	}
@@ -154,31 +153,26 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 	// Mount records stay in the image-manager root, separate from sandbox
 	// lifecycle metadata.
 	dbPath := filepath.Join(cfg.Root, "mount_records.db")
-	worker, err := api.NewHttpWorker(&api.HttpWorkerConfig{
-		Manager:     mgr,
-		OCIManager:  ociMgr,
+	m.worker, err = api.NewHttpWorker(&api.HttpWorkerConfig{
+		Manager:     m.mgr,
+		OCIManager:  m.ociMgr,
 		NydusClient: nydusClient,
 		NydusSuffix: cfg.NydusSuffix,
 		Conversion:  queue,
 		DBPath:      dbPath,
 	})
 	if err != nil {
-		ociMgr.ClosePreservingMounts()
 		return nil, fmt.Errorf("imagemanager: http worker: %w", err)
 	}
 
 	// An old digest or suffixed tag may still be mounted even if the current
 	// deployment disabled conversion. Always share physical image ownership.
-	shared := api.NewSharedOCIService(worker)
-	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, conversion: queue, service: shared, cancelDaemons: cancelDaemons}
+	m.service = api.NewSharedOCIService(m.worker)
 	if cfg.ManagementSocket != "" {
-		management, err := api.ListenRecoveringManagement(cfg.ManagementSocket, shared, sharedRegistryClient)
+		m.management, err = api.ListenRecoveringManagement(cfg.ManagementSocket, m.service, sharedRegistryClient)
 		if err != nil {
-			worker.Close()
-			ociMgr.ClosePreservingMounts()
 			return nil, fmt.Errorf("image management socket: %w", err)
 		}
-		m.management = management
 	}
 	m.healthy.Store(true)
 	return m, nil

@@ -153,6 +153,12 @@ func (w *HttpWorker) recoveryReference(ctx context.Context, image string, orphan
 	if record == nil || (orphan && record.MountType == "nydus") {
 		return ctx, "", fmt.Errorf("no local overlay to recover for %s: %w", image, os.ErrNotExist)
 	}
+	return w.validateRecovery(ctx, image, record)
+}
+
+// Validate the same snapshot that will be adopted, including when a
+// legacy caller resolves a saved tag inside MountOCI.
+func (w *HttpWorker) validateRecovery(ctx context.Context, image string, record *MountRecord) (context.Context, string, error) {
 	if record.ImageURL != image || record.MountPoint == "" {
 		return ctx, "", fmt.Errorf("cannot determine previously mounted provider for %s", image)
 	}

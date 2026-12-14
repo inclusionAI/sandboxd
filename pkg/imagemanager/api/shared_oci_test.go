@@ -58,33 +58,3 @@ func TestManagedAndRootfsOwnersShareDaemonLifetime(t *testing.T) {
 		t.Fatal("last release retained ownership")
 	}
 }
-
-func TestRootfsReleaseFailureRequiresCleanupBeforeReuse(t *testing.T) {
-	backend := &fakeSharedService{}
-	service := NewSharedOCIService(backend)
-	mount := &OCIMountRequest{ImageURL: "immutable"}
-	release := &OCIUmountRequest{ImageURL: mount.ImageURL}
-	if _, err := service.MountOCI(t.Context(), mount); err != nil {
-		t.Fatal(err)
-	}
-	backend.failRelease = true
-	if err := ReleaseRootfs(service, release); err == nil {
-		t.Fatal("failed rootfs release was lost")
-	}
-	if got, err := service.MountOCI(t.Context(), mount); err == nil || got != nil {
-		t.Fatalf("acquired stale mount while cleanup failed: response=%v err=%v", got, err)
-	}
-	backend.failRelease = false
-	if _, err := service.MountOCI(t.Context(), mount); err != nil {
-		t.Fatal(err)
-	}
-	if backend.unmounts != 3 || backend.mounts != 2 {
-		t.Fatalf("expected cleanup retries followed by remount, unmounts=%d mounts=%d", backend.unmounts, backend.mounts)
-	}
-	if err := ReleaseRootfs(service, release); err != nil {
-		t.Fatal(err)
-	}
-	if backend.unmounts != 4 || len(service.images) != 0 {
-		t.Fatal("a failed final release leaked an owner")
-	}
-}

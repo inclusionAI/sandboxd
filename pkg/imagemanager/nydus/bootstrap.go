@@ -52,14 +52,12 @@ func IsNydusImage(img v1.Image) (bool, error) {
 		return false, fmt.Errorf("failed to get manifest: %w", err)
 	}
 
-	layers := manifest.Layers
-	if len(layers) == 0 {
-		return false, nil
-	}
+	return hasNydusBootstrap(manifest.Layers), nil
+}
 
-	// In Nydus images, the bootstrap layer is always the last layer
-	lastLayer := layers[len(layers)-1]
-	return lastLayer.Annotations[LayerAnnotationNydusBootstrap] == "true", nil
+// The bootstrap must be the final layer and explicitly marked as such.
+func hasNydusBootstrap(layers []v1.Descriptor) bool {
+	return len(layers) > 0 && layers[len(layers)-1].Annotations[LayerAnnotationNydusBootstrap] == "true"
 }
 
 // ExtractBootstrap extracts the Nydus bootstrap from the image
