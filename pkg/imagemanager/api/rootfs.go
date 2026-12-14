@@ -46,7 +46,7 @@ func OptionalNydusContext(ctx context.Context) (context.Context, context.CancelF
 // Never enqueue a conversion for a volume, a restore, or an explicit digest.
 func (w *HttpWorker) ResolveRootfs(ctx context.Context, image string) (RootfsPlan, error) {
 	original := RootfsPlan{ImageURL: image}
-	if w.conversion == nil || w.nydusClient == nil || strings.Contains(image, "@") || strings.HasSuffix(image, w.nydusSuffix) {
+	if w.nydusClient == nil || w.nydusSuffix != conversion.NydusSuffix || strings.Contains(image, "@") || strings.HasSuffix(image, w.nydusSuffix) {
 		return original, nil
 	}
 	tag, err := name.NewTag(imageregistry.NormalizeImageRef(image))
@@ -54,10 +54,44 @@ func (w *HttpWorker) ResolveRootfs(ctx context.Context, image string) (RootfsPla
 		return original, nil
 	}
 
+	// Concurrent starts share only the in-flight probes. A completed miss
+	// must not hide a newly published sibling from the next start.
+	for {
+		if err := ctx.Err(); err != nil {
+			return RootfsPlan{}, err
+		}
+		result := w.rootfsProbes.DoChan(tag.Name(), func() (any, error) {
+			plan, err := w.resolveTag(ctx, tag)
+			if ctx.Err() != nil {
+				return nil, errProbeCanceled
+			}
+			return plan, err
+		})
+		select {
+		case <-ctx.Done():
+			return RootfsPlan{}, ctx.Err()
+		case r := <-result:
+			if r.Err == errProbeCanceled {
+				continue
+			}
+			if r.Err != nil {
+				return RootfsPlan{}, r.Err
+			}
+			return r.Val.(RootfsPlan), nil
+		}
+	}
+}
+
+// A canceled leader must not cancel callers that still have time to retry.
+var errProbeCanceled = errors.New("rootfs probe owner canceled")
+
+func (w *HttpWorker) resolveTag(ctx context.Context, tag name.Tag) (RootfsPlan, error) {
 	// Resolve the tag once. Both FROM and the OCI fallback must use exactly
 	// the source manifest whose format was checked, even if the tag moves.
 	proxy := w.ociMgr.RegistryProxyURL()
-	source, err := w.nydusClient.InspectImage(ctx, tag.Name(), proxy)
+	sourceCtx, cancelSource := context.WithTimeout(ctx, 30*time.Second)
+	source, err := w.nydusClient.InspectImage(sourceCtx, tag.Name(), proxy)
+	cancelSource()
 	if err != nil {
 		return RootfsPlan{}, err
 	}
@@ -83,7 +117,7 @@ func (w *HttpWorker) ResolveRootfs(ctx context.Context, image string) (RootfsPla
 		return RootfsPlan{}, ctx.Err()
 	}
 	if err != nil {
-		if missingManifest(err, tag.TagStr()+w.nydusSuffix) {
+		if w.conversion != nil && missingManifest(err, tag.TagStr()+w.nydusSuffix) {
 			w.conversion.Enqueue(ref, tag.Name())
 		}
 		return RootfsPlan{ImageURL: ref}, nil

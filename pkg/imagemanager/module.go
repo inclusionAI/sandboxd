@@ -165,7 +165,7 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 	var shared api.Service = worker
 	// Converted roots are acquired by digest and can share the same physical
 	// image with a volume or a managed collection. Release only the last user.
-	if cfg.ManagementSocket != "" || cfg.Conversion.Enabled {
+	if cfg.ManagementSocket != "" || (nydusClient != nil && cfg.NydusSuffix == conversion.NydusSuffix) {
 		shared = api.NewSharedOCIService(worker)
 	}
 	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, conversion: queue, service: shared}

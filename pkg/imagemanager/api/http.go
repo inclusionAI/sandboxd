@@ -30,7 +30,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
@@ -100,6 +102,7 @@ type HttpWorker struct {
 	mountStore  *MountStore
 
 	nydusOperations keyedlock.Locks
+	rootfsProbes    singleflight.Group
 }
 
 // Close releases resources held by the HttpWorker (e.g., mount store DB).
@@ -453,7 +456,19 @@ type nydusMountAttempt struct {
 func (w *HttpWorker) tryMountNydus(ctx context.Context, imageURL string) (nydusMountAttempt, error) {
 	return w.mountNydusOnceContext(ctx, imageURL, func() (nydusMountAttempt, error) {
 		// Recheck the cache under this image's cancelable operation lock.
-		if isNydus, found := w.nydusCache.Get(imageURL); found {
+		isNydus, found := w.nydusCache.Get(imageURL)
+		// A daemon restart clears the format cache. Immutable mount records
+		// identify the original provider even while the registry is offline.
+		if !found && w.mountStore != nil {
+			if _, err := name.NewDigest(imageURL); err == nil {
+				record, err := w.mountStore.Get(imageURL)
+				if err == nil && record != nil && record.ImageURL == imageURL {
+					isNydus = record.MountType == "nydus" && record.NydusImageURL == imageURL
+					found = isNydus || record.MountType == "oci"
+				}
+			}
+		}
+		if found {
 			if !isNydus {
 				return nydusMountAttempt{}, fmt.Errorf("not a Nydus image (cached)")
 			}
@@ -634,21 +649,21 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 		if err != nil {
 			logrus.Warnf("failed to query mount store for %s: %v, falling back to legacy", req.ImageURL, err)
 		} else if record != nil {
-			defer func() {
-				if delErr := w.mountStore.Delete(req.ImageURL); delErr != nil {
-					logrus.Errorf("failed to delete mount record for %s: %v", req.ImageURL, delErr)
-				}
-			}()
-
 			switch record.MountType {
 			case "nydus":
 				logrus.Infof("mount store: image %s was mounted as Nydus (url=%s), unmounting via Nydus", req.ImageURL, record.NydusImageURL)
-				_, err := w.UnmountNydus(&NydusUmountRequest{ImageURL: record.NydusImageURL})
-				return err
+				_, err = w.UnmountNydus(&NydusUmountRequest{ImageURL: record.NydusImageURL})
 			default:
 				logrus.Infof("mount store: image %s was mounted as OCI, unmounting via OCI manager", req.ImageURL)
-				return w.ociMgr.UnmountImageWithContext(w.ctx, req.ImageURL)
+				err = w.ociMgr.UnmountImageWithContext(w.ctx, req.ImageURL)
 			}
+			if err != nil {
+				return err
+			}
+			if delErr := w.mountStore.Delete(req.ImageURL); delErr != nil {
+				logrus.Errorf("failed to delete mount record for %s: %v", req.ImageURL, delErr)
+			}
+			return nil
 		}
 	}
 

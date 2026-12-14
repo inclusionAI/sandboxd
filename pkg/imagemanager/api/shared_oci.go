@@ -45,8 +45,8 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 	}
 	s.mu.Unlock()
 	if image != nil {
-		// A previous canceled acquire reported a rollback failure. Keep that
-		// ownership visible and finish cleanup before publishing another acquire.
+		// A canceled acquire or a final rootfs release left cleanup pending.
+		// The old mount may already be detached. Never hand out its path.
 		if err := s.Service.UmountOCI(&OCIUmountRequest{ImageURL: request.ImageURL}); err != nil {
 			return nil, err
 		}
@@ -77,6 +77,19 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 }
 
 func (s *SharedOCIService) UmountOCI(request *OCIUmountRequest) error {
+	return s.releaseOCI(request, true)
+}
+
+// ReleaseRootfs drops the ordinary rootfs owner's final reference even on
+// error. Managed owners retain their reference until they retry UmountOCI.
+func ReleaseRootfs(service Service, request *OCIUmountRequest) error {
+	if shared, ok := service.(*SharedOCIService); ok {
+		return shared.releaseOCI(request, false)
+	}
+	return service.UmountOCI(request)
+}
+
+func (s *SharedOCIService) releaseOCI(request *OCIUmountRequest, ownerWillRetry bool) error {
 	unlock, _ := s.operations.Acquire(context.Background(), request.ImageURL)
 	defer unlock()
 	s.mu.Lock()
@@ -85,6 +98,9 @@ func (s *SharedOCIService) UmountOCI(request *OCIUmountRequest) error {
 		image.refs--
 		s.mu.Unlock()
 		return nil
+	}
+	if image != nil && !ownerWillRetry {
+		image.refs = 0
 	}
 	s.mu.Unlock()
 	if err := s.Service.UmountOCI(request); err != nil {
@@ -96,7 +112,7 @@ func (s *SharedOCIService) UmountOCI(request *OCIUmountRequest) error {
 	return nil
 }
 
-// CleanupUnowned retries only rollback state left by a failed acquire. A new
+// CleanupUnowned retries only pending cleanup without a live owner. A new
 // ordinary rootfs/collection reference must never be decremented by this path.
 func (s *SharedOCIService) CleanupUnowned(ctx context.Context, image string) error {
 	unlock, err := s.operations.Acquire(ctx, image)

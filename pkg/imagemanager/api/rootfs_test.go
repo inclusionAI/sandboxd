@@ -6,6 +6,7 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,16 +14,31 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/oci"
 	"github.com/stretchr/testify/require"
 )
+
+// Signal when a follower has joined the in-flight call and is selecting
+// on cancellation. This avoids sleeps and depends on no scheduling order.
+type probeFollower struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *probeFollower) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
 
 func TestResolveRootfsLazyConversion(t *testing.T) {
 	blobs := map[string]string{}
@@ -40,6 +56,8 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 	converted := manifest(nydusAnnotation, fmt.Sprintf(`{"config":{"Labels":{%q:%q}}}`, conversion.SourceLabel, reference(ordinary)))
 	legacy := manifest(nydusAnnotation, `{}`)
 	var ready atomic.Bool
+	var burstReads atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v2/" {
 			return
@@ -51,7 +69,17 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
 		tag := strings.TrimPrefix(r.URL.Path, "/v2/team/image/manifests/")
 		switch tag {
-		case "direct", "ready_nydus_v3", "moved_nydus_v3":
+		case "burst":
+			if burstReads.Add(1) == 1 {
+				close(entered)
+				select {
+				case <-r.Context().Done():
+					return
+				case <-release:
+				}
+			}
+			io.WriteString(w, ordinary)
+		case "direct", "ready_nydus_v3", "moved_nydus_v3", "burst_nydus_v3":
 			io.WriteString(w, converted)
 		case "legacy_nydus_v3":
 			io.WriteString(w, legacy)
@@ -118,6 +146,65 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
+	t.Run("submission disabled still validates siblings", func(t *testing.T) {
+		reader, err := NewHttpWorker(&HttpWorkerConfig{
+			OCIManager: mgr, NydusClient: nydus.NewRegistryClientFromShared(client),
+			NydusSuffix: conversion.NydusSuffix,
+		})
+		require.NoError(t, err)
+		defer reader.Close()
+		for _, tc := range []struct {
+			tag  string
+			want RootfsPlan
+		}{
+			{"moved", RootfsPlan{ImageURL: repo + "@" + reference(moved)}},
+			{"ready", RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef}},
+			{"v1", RootfsPlan{ImageURL: originalRef}},
+		} {
+			got, err := reader.ResolveRootfs(t.Context(), repo+":"+tc.tag)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got, tc.tag)
+		}
+	})
+	t.Run("concurrent creates share one probe and wait independently", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		const followers = 12
+		outcomes := make(chan error, followers+1)
+		resolve := func(ctx context.Context) {
+			plan, err := service.ResolveRootfs(ctx, repo+":burst")
+			if err == nil && plan.ImageURL != nydusRef {
+				err = fmt.Errorf("unexpected root %v", plan)
+			}
+			outcomes <- err
+		}
+		go resolve(ctx)
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("registry probe never started")
+		}
+		for i := range followers {
+			followerCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			follower := &probeFollower{Context: followerCtx, waiting: make(chan struct{})}
+			go resolve(follower)
+			select {
+			case <-follower.waiting:
+			case <-ctx.Done():
+				t.Fatal("follower never joined")
+			}
+			if i == 0 {
+				stop()
+				require.ErrorIs(t, <-outcomes, context.Canceled)
+			}
+		}
+		close(release)
+		for range followers {
+			require.NoError(t, <-outcomes)
+		}
+		require.EqualValues(t, 1, burstReads.Load())
+	})
 	check(originalRef, RootfsPlan{ImageURL: originalRef})
 	check(repo+":direct", RootfsPlan{ImageURL: nydusRef})
 	check(repo+":ready", RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef})
@@ -136,4 +223,47 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 	}
 	ready.Store(true)
 	check(repo+":v1", RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef})
+}
+
+func TestPersistedNydusDigestSurvivesRegistryOutage(t *testing.T) {
+	root := t.TempDir()
+	db := filepath.Join(root, "records.db")
+	ref := "registry.example/team/app@sha256:" + strings.Repeat("a", 64)
+	previous, err := NewHttpWorker(&HttpWorkerConfig{DBPath: db})
+	require.NoError(t, err)
+	previous.recordMount(ref, "nydus", ref, "/rootfs")
+	previous.Close()
+
+	// No Registry client backend is usable on restart. A failed daemon start
+	// must still report its real failure instead of trying to extract Nydus as OCI.
+	manager := newMockManager()
+	unavailable := errors.New("daemon recovery failed")
+	manager.createDaemonFunc = func(opt *distillfs.DaemonCreateOpt) error {
+		require.Equal(t, ref, opt.ImageURL)
+		return unavailable
+	}
+	ociManager, err := oci.NewManager(t.TempDir(), "")
+	require.NoError(t, err)
+	defer ociManager.Close()
+	worker, err := NewHttpWorker(&HttpWorkerConfig{DBPath: db, Manager: manager, OCIManager: ociManager, NydusClient: &nydus.RegistryClient{}})
+	require.NoError(t, err)
+	defer worker.Close()
+	_, err = worker.MountOCI(t.Context(), &OCIMountRequest{ImageURL: ref})
+	require.ErrorIs(t, err, unavailable)
+}
+
+func TestUnmountFailureKeepsRecordForRetry(t *testing.T) {
+	ociManager, err := oci.NewManager(t.TempDir(), "")
+	require.NoError(t, err)
+	defer ociManager.Close()
+	worker, err := NewHttpWorker(&HttpWorkerConfig{DBPath: filepath.Join(t.TempDir(), "records.db"), Manager: newMockManager(), OCIManager: ociManager})
+	require.NoError(t, err)
+	defer worker.Close()
+	const ref = "registry.example/team/app:v1"
+	worker.recordMount(ref, "nydus", ref+conversion.NydusSuffix, "/rootfs")
+	require.Error(t, worker.UnmountOCI(&OCIUmountRequest{ImageURL: ref}))
+	record, err := worker.mountStore.Get(ref)
+	require.NoError(t, err)
+	require.NotNil(t, record)
+	require.Equal(t, ref+conversion.NydusSuffix, record.NydusImageURL)
 }

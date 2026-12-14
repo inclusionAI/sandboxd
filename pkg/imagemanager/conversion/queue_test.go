@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,8 +61,9 @@ func waitForSubmission(t *testing.T, q *Queue, j job) time.Time {
 	require.Eventually(t, func() bool {
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		until, _ = q.recent.Peek(j)
-		return !until.IsZero()
+		state, _ := q.recent.Peek(j)
+		until = state.until
+		return !until.IsZero() && !q.pending[j]
 	}, 3*time.Second, time.Millisecond)
 	return until
 }
@@ -95,6 +97,7 @@ func TestQueueSubmitsPinnedDockerfileAndReloadsToken(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, "FROM "+testJob.source+"\nLABEL "+SourceLabel+"=sha256:"+strings.Repeat("a", 64)+"\n", string(data))
 		w.WriteHeader(http.StatusAccepted)
+		io.WriteString(w, `{"id":"task-1"}`)
 	})
 	for n := 1; n <= 2; n++ {
 		j := job{source: testJob.source, target: fmt.Sprintf("%s:v%d", testRepo, n)}
@@ -146,7 +149,8 @@ func TestQueueRejectsRedirectAndBacksOff(t *testing.T) {
 		calls.Add(1)
 		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
 	})
-	require.Error(t, q.submit(testJob)) // Missing token file.
+	_, err := q.submit(testJob) // Missing token file.
+	require.Error(t, err)
 	require.Zero(t, calls.Load())
 	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
 	q.Enqueue(testJob.source, testJob.target)
@@ -168,4 +172,81 @@ func TestQueueSkipsUnsafeReferences(t *testing.T) {
 	q.Close()
 	require.Empty(t, q.pending)
 	require.Zero(t, q.recent.Len())
+}
+
+func TestQueueRechecksAcceptedBuildOnLaterMiss(t *testing.T) {
+	var posts, gets atomic.Int32
+	q := newTestQueue(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			id := posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprintf(w, `{"id":"task-%d","status":"queued"}`, id)
+			return
+		}
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, fmt.Sprintf("/api/v1/builds/task-%d", posts.Load()), r.URL.Path)
+		assert.Equal(t, "Bearer new-token", r.Header.Get("Authorization"))
+		switch n := gets.Add(1); n {
+		case 1, 2, 5, 6:
+			states := map[int32]string{1: "queued", 2: "running", 5: "failed", 6: "canceled"}
+			fmt.Fprintf(w, `{"id":"task-%d","status":%q}`, posts.Load(), states[n])
+		case 3:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 4:
+			io.WriteString(w, `{"id":"wrong","status":"failed"}`)
+		case 7:
+			w.WriteHeader(http.StatusNotFound)
+		case 8:
+			io.WriteString(w, `{"id":"task-4","status":"succeeded"}`)
+		default:
+			t.Error("unexpected status request")
+		}
+	})
+	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
+	q.Enqueue(testJob.source, testJob.target)
+	waitForSubmission(t, q, testJob)
+	require.NoError(t, os.WriteFile(q.tokenFile, []byte("new-token"), 0600))
+	q.Enqueue(testJob.source, testJob.target)
+	require.Zero(t, gets.Load())
+	for step, wantPosts := range []int32{1, 1, 1, 1, 2, 3, 4, 4, 5} {
+		q.mu.Lock()
+		old, _ := q.recent.Peek(testJob)
+		old.until = time.Time{}
+		q.recent.Add(testJob, old)
+		q.mu.Unlock()
+		q.Enqueue(testJob.source, testJob.target)
+		waitForSubmission(t, q, testJob)
+		require.Equal(t, wantPosts, posts.Load(), "step %d", step)
+		require.EqualValues(t, min(step+1, 8), gets.Load(), "step %d", step)
+	}
+}
+
+func TestQueueRejectsInvalidTaskIDs(t *testing.T) {
+	for _, payload := range []string{`{}`, `{"id":""}`, `{"id":"../bad"}`, `{"id":"a?b"}`, `{"id":"%2f"}`, `{"id":"ok"}` + strings.Repeat(" ", 64<<10)} {
+		q := newTestQueue(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, payload)
+		})
+		require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
+		_, err := q.submit(testJob)
+		require.ErrorContains(t, err, "invalid BuildKit task response")
+	}
+}
+
+func TestReadTokenAcceptsProjectedSecretsAndRejectsSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token")
+	projected := filepath.Join(dir, "projected")
+	require.NoError(t, os.WriteFile(path, []byte("test-token\n"), 0600))
+	require.NoError(t, os.Symlink(path, projected))
+	token, err := readToken(projected)
+	require.NoError(t, err)
+	require.Equal(t, "test-token", token)
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("x", 16385)), 0600))
+	_, err = readToken(projected)
+	require.Error(t, err)
+	fifo := filepath.Join(dir, "fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0600))
+	_, err = readToken(fifo)
+	require.Error(t, err)
 }
