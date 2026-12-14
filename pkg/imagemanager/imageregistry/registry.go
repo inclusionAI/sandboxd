@@ -147,8 +147,16 @@ func (c *Client) FetchImageWithFallback(ctx context.Context, imageRef string, pr
 
 // FetchImage fetches an image from the registry with authentication and optional proxy.
 func (c *Client) FetchImage(ctx context.Context, imageRef string, proxyURL string, useHTTP bool) (v1.Image, error) {
+	img, _, err := c.FetchImageWithDescriptor(ctx, imageRef, proxyURL, useHTTP)
+	return img, err
+}
+
+// FetchImageWithDescriptor returns the platform image and its top-level
+// descriptor from one tag resolution. A child manifest does not describe
+// the full tag when the registry returned an index or a manifest list.
+func (c *Client) FetchImageWithDescriptor(ctx context.Context, imageRef, proxyURL string, useHTTP bool) (v1.Image, v1.Descriptor, error) {
 	if c == nil {
-		return nil, fmt.Errorf("registry client is nil")
+		return nil, v1.Descriptor{}, fmt.Errorf("registry client is nil")
 	}
 
 	stageStart := time.Now()
@@ -161,7 +169,7 @@ func (c *Client) FetchImage(ctx context.Context, imageRef string, proxyURL strin
 	}
 	ref, err := name.ParseReference(imageRef, parseOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse image reference %s: %w", imageRef, err)
+		return nil, v1.Descriptor{}, fmt.Errorf("failed to parse image reference %s: %w", imageRef, err)
 	}
 	parseDuration := time.Since(stageStart)
 
@@ -176,9 +184,13 @@ func (c *Client) FetchImage(ctx context.Context, imageRef string, proxyURL strin
 	transportDuration := time.Since(stageStart)
 
 	stageStart = time.Now()
-	img, err := remote.Image(ref, options...)
+	desc, err := remote.Get(ref, options...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch image %s: %w", imageRef, ClassifyError(err))
+		return nil, v1.Descriptor{}, fmt.Errorf("failed to fetch image %s: %w", imageRef, ClassifyError(err))
+	}
+	img, err := desc.Image()
+	if err != nil {
+		return nil, v1.Descriptor{}, fmt.Errorf("failed to fetch image %s: %w", imageRef, ClassifyError(err))
 	}
 	fetchDuration := time.Since(stageStart)
 
@@ -192,7 +204,7 @@ func (c *Client) FetchImage(ctx context.Context, imageRef string, proxyURL strin
 		)
 	}
 
-	return img, nil
+	return img, desc.Descriptor, nil
 }
 
 func (c *Client) getOrCreateTransport(proxyURL string) *registryTransport {

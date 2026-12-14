@@ -327,6 +327,49 @@ func (m *Manager) MountImage(imageURL string) (string, []string, error) {
 	return m.MountImageWithContext(context.Background(), imageURL)
 }
 
+func containerFromRecord(rec *OciMountRecord) *ContainerInfo {
+	return &ContainerInfo{
+		MountID:       rec.MountID,
+		ImageURL:      rec.ImageURL,
+		MountPath:     rec.MountPath,
+		LayerDigests:  append([]string(nil), rec.LayerDigests...),
+		ChainIDs:      append([]string(nil), rec.ChainIDs...),
+		LowerDirs:     append([]string(nil), rec.LowerDirs...),
+		Env:           append([]string(nil), rec.Env...),
+		ImageProcess:  imageconfig.Clone(rec.ImageProcess),
+		CreatedAtUnix: rec.CreatedAtUnix,
+	}
+}
+
+// RecoverMount reclaims a recorded tag only when its original overlay still
+// exists. Fetching a mutable tag during recovery could silently change roots.
+func (m *Manager) RecoverMount(ctx context.Context, image, path string) (*ContainerInfo, error) {
+	unlock, err := m.acquireImageLockWithContext(ctx, image)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	info := m.getContainer(image)
+	if info == nil {
+		rec, err := m.readVerifiedMount(image)
+		if err != nil {
+			return nil, err
+		}
+		if rec == nil {
+			return nil, fmt.Errorf("missing original OCI mount for %s: %w", image, os.ErrNotExist)
+		}
+		if rec.MountPath != path {
+			return nil, fmt.Errorf("unexpected original OCI mount for %s", image)
+		}
+		info = containerFromRecord(rec)
+		m.setContainer(image, info)
+	}
+	if info.MountPath != path {
+		return nil, fmt.Errorf("OCI mount point changed for %s", image)
+	}
+	return info, nil
+}
+
 // MountImageWithContext pulls and extracts OCI layers, then mounts a readonly overlay rootfs.
 // Returns the mount path, environment variables from the image config, and any error.
 func (m *Manager) MountImageWithContext(ctx context.Context, imageURL string) (string, []string, error) {
@@ -393,17 +436,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		return "", nil, nil, err
 	}
 	if rec != nil {
-		info := &ContainerInfo{
-			MountID:       rec.MountID,
-			ImageURL:      rec.ImageURL,
-			MountPath:     rec.MountPath,
-			LayerDigests:  append([]string(nil), rec.LayerDigests...),
-			ChainIDs:      append([]string(nil), rec.ChainIDs...),
-			LowerDirs:     append([]string(nil), rec.LowerDirs...),
-			Env:           append([]string(nil), rec.Env...),
-			ImageProcess:  imageconfig.Clone(rec.ImageProcess),
-			CreatedAtUnix: rec.CreatedAtUnix,
-		}
+		info := containerFromRecord(rec)
 		m.setContainer(imageURL, info)
 		timing.Stage("reuse_persisted_mount", time.Since(stageStart))
 		logrus.Infof("OCI mount reuse persisted: image=%s mount_path=%s cost=%s", imageURL, rec.MountPath, time.Since(opStart))
@@ -1869,14 +1902,7 @@ func (m *Manager) reconcileState() error {
 				continue
 			}
 		}
-		m.containers[mount.ImageURL] = &ContainerInfo{
-			MountID:      mount.MountID,
-			ImageURL:     mount.ImageURL,
-			MountPath:    mount.MountPath,
-			LayerDigests: append([]string(nil), mount.LayerDigests...),
-			ChainIDs:     append([]string(nil), mount.ChainIDs...),
-			LowerDirs:    append([]string(nil), mount.LowerDirs...),
-		}
+		m.containers[mount.ImageURL] = containerFromRecord(mount)
 	}
 
 	if shouldCheckMounts {
@@ -2255,12 +2281,15 @@ func (m *Manager) getContainer(imageURL string) *ContainerInfo {
 		return nil
 	}
 	return &ContainerInfo{
-		MountID:      info.MountID,
-		ImageURL:     info.ImageURL,
-		MountPath:    info.MountPath,
-		LayerDigests: append([]string(nil), info.LayerDigests...),
-		ChainIDs:     append([]string(nil), info.ChainIDs...),
-		LowerDirs:    append([]string(nil), info.LowerDirs...),
+		MountID:       info.MountID,
+		ImageURL:      info.ImageURL,
+		Env:           append([]string(nil), info.Env...),
+		ImageProcess:  imageconfig.Clone(info.ImageProcess),
+		CreatedAtUnix: info.CreatedAtUnix,
+		MountPath:     info.MountPath,
+		LayerDigests:  append([]string(nil), info.LayerDigests...),
+		ChainIDs:      append([]string(nil), info.ChainIDs...),
+		LowerDirs:     append([]string(nil), info.LowerDirs...),
 	}
 }
 

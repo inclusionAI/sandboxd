@@ -17,6 +17,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -88,4 +89,32 @@ func (s *MountStore) Delete(imageURL string) error {
 // Close closes the underlying BoltDB.
 func (s *MountStore) Close() error {
 	return s.db.Close()
+}
+
+// Legacy roots could be recorded as base -> suffix. Once the last physical
+// owner has released its mount, discard the matching legacy alias too. Never
+// delete a later mount that happens to use the same base tag.
+func (s *MountStore) deleteReleased(record *MountRecord, suffix string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(mountRecordsBucket)
+		if err := b.Delete([]byte(record.ImageURL)); err != nil {
+			return err
+		}
+		if record.MountType != "nydus" || suffix == "" || !strings.HasSuffix(record.ImageURL, suffix) {
+			return nil
+		}
+		base := strings.TrimSuffix(record.ImageURL, suffix)
+		raw := b.Get([]byte(base))
+		if raw == nil {
+			return nil
+		}
+		var alias MountRecord
+		if err := json.Unmarshal(raw, &alias); err != nil {
+			return err
+		}
+		if alias.ImageURL == base && alias.MountType == "nydus" && alias.NydusImageURL == record.ImageURL && alias.MountPoint == record.MountPoint {
+			return b.Delete([]byte(base))
+		}
+		return nil
+	})
 }

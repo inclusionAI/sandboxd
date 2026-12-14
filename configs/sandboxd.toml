@@ -170,6 +170,9 @@ enabled = false
 # buildkit_token_file = "/etc/sandboxd/buildkit/token"
 # Set this on all workers after applying the namespace-scoped Lease RBAC.
 # lease_namespace = "sandboxd-conversions"
+# Optional coordination aliases for the same registry instance only.
+# [plugin.image.conversion.registry_aliases]
+# "private.example:5000" = "public.example:5000"
 
 # The optional node-resource integration is intended for an AKernel node.
 # Kubernetes is the backward-compatible default. Standalone deployments can

@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
@@ -43,11 +44,12 @@ func TestStagedNydusIntegration(t *testing.T) {
 	}
 	require.NotEmpty(t, os.Getenv("DISTILL_FS_BINARY"))
 	require.NotEmpty(t, os.Getenv("NYDUS_IMAGE_BINARY"))
-	t.Run("first read with registry offline", func(t *testing.T) { verifyStagedRoot(t, false) })
-	t.Run("unavailable blob falls back before start", func(t *testing.T) { verifyStagedRoot(t, true) })
+	t.Run("first read with registry offline", func(t *testing.T) { verifyStagedRoot(t, false, false) })
+	t.Run("unavailable blob falls back before start", func(t *testing.T) { verifyStagedRoot(t, true, false) })
+	t.Run("legacy lazy mount survives policy upgrade", func(t *testing.T) { verifyStagedRoot(t, false, true) })
 }
 
-func verifyStagedRoot(t *testing.T, denyBlob bool) {
+func verifyStagedRoot(t *testing.T, denyBlob, legacy bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -111,19 +113,26 @@ func verifyStagedRoot(t *testing.T, denyBlob bool) {
 	nydusClient := nydus.NewRegistryClientFromShared(client)
 	cfg := filepath.Join(dir, "empty.json")
 	require.NoError(t, os.WriteFile(cfg, []byte("{}"), 0600))
+	registryCfg := filepath.Join(dir, "registry.json")
+	require.NoError(t, os.WriteFile(registryCfg, []byte(`{"type":"registry","registry":{"scheme":"http","blob_url_scheme":"http","connect_timeout":5,"timeout":10}}`), 0600))
 	manager, err := distillfs.NewManager(&distillfs.ManagerConfig{
 		Context: ctx, Root: filepath.Join(dir, "data"), BinPath: os.Getenv("DISTILL_FS_BINARY"),
-		OSSCfgPath: cfg, NydusCfgPath: cfg, OSSAuthsPath: cfg, RegistryAuthsPath: cfg,
+		OSSCfgPath: cfg, NydusCfgPath: registryCfg, OSSAuthsPath: cfg, RegistryAuthsPath: cfg,
 		DisableCgroup: true, NydusClient: nydusClient, StageNydusBlobs: true,
 	})
 	require.NoError(t, err)
 	ociMgr, err := oci.NewManager(t.TempDir(), "", client)
 	require.NoError(t, err)
 	defer ociMgr.Close()
-	worker, err := api.NewHttpWorker(&api.HttpWorkerConfig{
+	workerConfig := &api.HttpWorkerConfig{
 		Manager: manager, OCIManager: ociMgr, NydusClient: nydusClient,
 		NydusSuffix: conversion.NydusSuffix, DBPath: filepath.Join(dir, "mounts.db"),
-	})
+	}
+	if legacy {
+		verifyLegacyMount(t, workerConfig, tag.Name(), ntag.Name(), payload)
+		return
+	}
+	worker, err := api.NewHttpWorker(workerConfig)
 	require.NoError(t, err)
 	defer worker.Close()
 	fs := newFSManager(api.NewSharedOCIService(worker))
@@ -145,4 +154,37 @@ func verifyStagedRoot(t *testing.T, denyBlob bool) {
 	data, err := os.ReadFile(filepath.Join(f.RootfsPath(), "offline"))
 	require.NoError(t, err)
 	require.Equal(t, payload, string(data))
+}
+
+// Model the old mount-store layout with an already running lazy daemon.
+// Reopen the worker's state with staging enabled and require the original
+// mount to survive the first of two releases.
+func verifyLegacyMount(t *testing.T, cfg *api.HttpWorkerConfig, tag, physical, payload string) {
+	t.Helper()
+	before, err := api.NewHttpWorker(cfg)
+	require.NoError(t, err)
+	info, err := before.MountNydus(&api.NydusMountRequest{ImageURL: physical})
+	before.Close()
+	require.NoError(t, err)
+	store, err := api.OpenMountStore(cfg.DBPath)
+	require.NoError(t, err)
+	require.NoError(t, store.Put(tag, &api.MountRecord{ImageURL: tag, MountType: "nydus", NydusImageURL: physical, MountPoint: info.MountPoint}))
+	require.NoError(t, store.Close())
+	worker, err := api.NewHttpWorker(cfg)
+	require.NoError(t, err)
+	defer worker.Close()
+	fs := newFSManager(api.NewSharedOCIService(worker))
+	source, err := proto.Marshal(rootRequest("legacy", tag).Rootfs)
+	require.NoError(t, err)
+	for _, id := range []string{"first", "second"} {
+		require.NoError(t, fs.restoreSandbox(id, sandboxFSState{Rootfs: source, OCI: []string{tag}}, false))
+		require.Equal(t, info.MountPoint, fs.sandboxRootfs[id].RootFS.Path())
+		require.Equal(t, physical, fs.sandboxRootfs[id].RootFS.Config().ImageUrl)
+	}
+	require.NoError(t, fs.Release("first"))
+	data, err := os.ReadFile(filepath.Join(info.MountPoint, "offline"))
+	require.NoError(t, err)
+	require.Equal(t, payload, string(data))
+	require.NoError(t, fs.Release("second"))
+	require.NoFileExists(t, filepath.Join(info.MountPoint, "offline"))
 }

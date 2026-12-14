@@ -648,6 +648,18 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 		logrus.WithFields(d.daemonLogFields()).Info("daemon already mounted")
 		return nil
 	}
+	if d.stagedNydus() {
+		// Staging may replace damaged blobs. A missing/stale PID alone does
+		// not establish that no reader exists. Refuse ambiguous ownership
+		// before entering the rollback path that would unmount the daemon.
+		mounted, err := isMountPoint(d.MountPoint())
+		if err != nil {
+			return fmt.Errorf("verify inactive Nydus mount: %w", err)
+		}
+		if isAlive || mounted {
+			return errors.New("cannot stage Nydus blobs for an active mount")
+		}
+	}
 
 	// One bounded owner covers bootstrap, launcher and readiness. No background
 	// operation may outlive an unsuccessful acquire and mount after GC sees failure.

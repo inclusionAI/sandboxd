@@ -19,11 +19,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"sync"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
 	"github.com/inclusionAI/sandboxd/internal/langrtmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	imageapi "github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
@@ -38,13 +40,15 @@ type fsManager struct {
 	s3       *s3MountManager
 	oci      *ociMountManager
 
-	mu              sync.Mutex
-	sandboxRootfs   map[string]*langrtmanager.LanguageRuntime
-	sandboxS3Mount  map[string][]*runtime.S3Config
-	sandboxOCIMount map[string][]string
-	sandboxState    map[string]sandboxFSState
-	store           store.DbStore
-	persistMu       sync.Mutex
+	mu                   sync.Mutex
+	sandboxRootfs        map[string]*langrtmanager.LanguageRuntime
+	sandboxS3Mount       map[string][]*runtime.S3Config
+	sandboxOCIMount      map[string][]string
+	sandboxState         map[string]sandboxFSState
+	pendingVolumeCleanup map[string][]string
+	releaseLocks         keyedlock.Locks
+	store                store.DbStore
+	persistMu            sync.Mutex
 }
 
 type preparedFS struct {
@@ -75,15 +79,16 @@ func newFSManager(imgSvc imageapi.Service, stores ...store.DbStore) *fsManager {
 	}
 	resolver, _ := imgSvc.(imageapi.RootfsResolver)
 	return &fsManager{
-		resolver:        resolver,
-		rootfs:          langrtmanager.NewLanguageRuntimeManager(langrtmanager.NewDefaultMounter(imgSvc)),
-		s3:              s3Mgr,
-		oci:             ociMgr,
-		sandboxRootfs:   make(map[string]*langrtmanager.LanguageRuntime),
-		sandboxS3Mount:  make(map[string][]*runtime.S3Config),
-		sandboxOCIMount: make(map[string][]string),
-		sandboxState:    make(map[string]sandboxFSState),
-		store:           stateStore,
+		resolver:             resolver,
+		rootfs:               langrtmanager.NewLanguageRuntimeManager(langrtmanager.NewDefaultMounter(imgSvc)),
+		s3:                   s3Mgr,
+		oci:                  ociMgr,
+		sandboxRootfs:        make(map[string]*langrtmanager.LanguageRuntime),
+		sandboxS3Mount:       make(map[string][]*runtime.S3Config),
+		sandboxOCIMount:      make(map[string][]string),
+		sandboxState:         make(map[string]sandboxFSState),
+		pendingVolumeCleanup: make(map[string][]string),
+		store:                stateStore,
 	}
 }
 
@@ -107,12 +112,50 @@ func newOciMountManagerForFS(imgSvc imageapi.Service) *ociMountManager {
 	}
 }
 
+// Volumes and checkpoint requests must validate the same sibling as a new
+// root, but must never initiate a conversion.
+func (m *fsManager) readOnlyPlan(ctx context.Context, image string) (imageapi.RootfsPlan, error) {
+	if resolver, ok := m.oci.svc.(imageapi.ReadOnlyResolver); ok {
+		return resolver.ResolveReadOnly(ctx, image)
+	}
+	return imageapi.RootfsPlan{ImageURL: image}, nil
+}
+
+func (m *fsManager) prepareVolume(ctx context.Context, image string) (string, string, error) {
+	plan, err := m.readOnlyPlan(ctx, image)
+	if err != nil {
+		return "", "", err
+	}
+	ref := plan.ImageURL
+	if plan.FallbackOCI != "" {
+		attempt, cancel := imageapi.OptionalNydusContext(ctx)
+		path, err := m.oci.mountOCIWithContext(attempt, ref)
+		cancel()
+		if err == nil {
+			return path, ref, nil
+		}
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		logrus.WithError(err).Warnf("optional Nydus volume %s failed, retrying OCI %s", ref, plan.FallbackOCI)
+		ref = plan.FallbackOCI
+	}
+	path, err := m.oci.mountOCIWithContext(ctx, ref)
+	return path, ref, err
+}
+
 func (m *fsManager) prepareRootfs(ctx context.Context, request *runtime.StartRequest) (*langrtmanager.LanguageRuntime, error) {
-	if m.resolver == nil || request.GetRootfs().GetType() != runtime.RootfsSrcType_IMAGE || request.CheckpointInfo != nil {
+	if request.GetRootfs().GetType() != runtime.RootfsSrcType_IMAGE {
 		return m.rootfs.AddLangRuntimeWithContext(ctx, request, true)
 	}
 	image := request.Rootfs.GetImageUrl()
-	plan, err := m.resolver.ResolveRootfs(ctx, image)
+	var plan imageapi.RootfsPlan
+	var err error
+	if request.CheckpointInfo != nil || m.resolver == nil {
+		plan, err = m.readOnlyPlan(ctx, image)
+	} else {
+		plan, err = m.resolver.ResolveRootfs(ctx, image)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -167,6 +210,11 @@ func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) 
 		}
 	}()
 
+	// One start observes a single version for repeated logical references.
+	selected := make(map[string]string)
+	if prepared.source.Type == runtime.RootfsSrcType_IMAGE {
+		selected[request.Rootfs.GetImageUrl()] = prepared.source.GetImageUrl()
+	}
 	prepared.mounts = cloneMounts(request.Mounts)
 	for _, mount := range prepared.mounts {
 		if mount == nil {
@@ -188,12 +236,19 @@ func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) 
 			if err := requireReadOnlyMount(mount); err != nil {
 				return nil, fmt.Errorf("invalid image mount: %w", err)
 			}
-			path, err := m.oci.mountOCIWithContext(ctx, src.ImageUrl)
+			ref, seen := selected[src.ImageUrl]
+			var path string
+			if seen {
+				path, err = m.oci.mountOCIWithContext(ctx, ref)
+			} else {
+				path, ref, err = m.prepareVolume(ctx, src.ImageUrl)
+			}
 			if err != nil {
 				return nil, errord.WithStage("image pull (volume "+mount.Target+")", err)
 			}
 			mount.Source = &runtime.Mount_HostPath{HostPath: path}
-			prepared.oci = append(prepared.oci, src.ImageUrl)
+			selected[src.ImageUrl] = ref
+			prepared.oci = append(prepared.oci, ref)
 		default:
 			if mount.GetHostPath() == "" {
 				logrus.Warnf("mount %s has no source, skipping", mount.GetTarget())
@@ -371,24 +426,33 @@ func (m *fsManager) Restore(sandboxExists func(string) bool) error {
 		return ids[i] < ids[j]
 	})
 
-	var restoreErrors []error
+	// Acquire all live references before considering any orphan release.
+	// Two orphans can also share a legacy mount record. Releasing the first
+	// one too early would remove the second one's only recovery identity.
 	for _, sandboxID := range ids {
 		state := cloneFSState(stored.Items[sandboxID])
-		if err := m.restoreSandbox(sandboxID, state); err != nil {
-			restoreErrors = append(restoreErrors, fmt.Errorf("sandbox %s: %w", sandboxID, err))
-			continue
-		}
-		if orphaned[sandboxID] {
-			_ = m.release(sandboxID, false)
+		if err := m.restoreSandbox(sandboxID, state, orphaned[sandboxID]); err != nil {
+			return fmt.Errorf("sandbox %s: %w", sandboxID, err)
 		}
 	}
-	if len(restoreErrors) > 0 {
-		return errors.Join(restoreErrors...)
+	var releaseErrors []error
+	for _, sandboxID := range ids {
+		if orphaned[sandboxID] {
+			if err := m.release(sandboxID, false); err != nil {
+				releaseErrors = append(releaseErrors, err)
+			}
+		}
+	}
+	if len(releaseErrors) > 0 {
+		return errors.Join(releaseErrors...)
 	}
 	return m.persistState()
 }
 
-func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState) (retErr error) {
+// These are existing, possibly live filesystems, not speculative acquisitions
+// for a new start. A later recovery failure must not roll back a running
+// sandbox's mounts. Abort startup before orphan reconciliation instead.
+func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState, orphan bool) error {
 	rootfs := &runtime.RootfsConfig{}
 	if len(state.Rootfs) == 0 {
 		return fmt.Errorf("rootfs source is missing")
@@ -396,21 +460,26 @@ func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState) (retE
 	if err := proto.Unmarshal(state.Rootfs, rootfs); err != nil {
 		return fmt.Errorf("unmarshal rootfs source: %w", err)
 	}
-	lrt, err := m.rootfs.AddLangRuntime(&runtime.StartRequest{
-		SandboxID: sandboxID,
-		Rootfs:    rootfs,
-	}, true)
-	if err != nil {
-		return fmt.Errorf("restore rootfs: %w", err)
-	}
-	lrt.IncRef()
-	prepared := &preparedFS{manager: m, rootfs: lrt, source: rootfs}
-	defer func() {
-		if retErr != nil {
-			prepared.Rollback()
+	prepared := &preparedFS{manager: m, source: rootfs}
+	ctx := context.Background()
+	var err error
+	if rootfs.Type == runtime.RootfsSrcType_IMAGE {
+		var ref string
+		ctx, ref, err = imageapi.RecoveryReference(ctx, m.oci.svc, rootfs.GetImageUrl())
+		if err == nil {
+			rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: ref}
 		}
-	}()
-
+	}
+	if err == nil {
+		prepared.rootfs, err = m.rootfs.AddLangRuntimeWithContext(ctx, &runtime.StartRequest{SandboxID: sandboxID, Rootfs: rootfs}, true)
+	}
+	if err != nil {
+		if !orphan || !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("restore rootfs: %w", err)
+		}
+	} else {
+		prepared.rootfs.IncRef()
+	}
 	for _, cfg := range state.S3 {
 		if _, err := m.s3.mountS3(cfg); err != nil {
 			return fmt.Errorf("restore S3 mount: %w", err)
@@ -418,10 +487,17 @@ func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState) (retE
 		prepared.s3 = append(prepared.s3, cfg)
 	}
 	for _, imageURL := range state.OCI {
-		if _, err := m.oci.mountOCI(imageURL); err != nil {
+		volumeCtx, ref, err := imageapi.RecoveryReference(context.Background(), m.oci.svc, imageURL)
+		if err == nil {
+			_, err = m.oci.mountOCIWithContext(volumeCtx, ref)
+		}
+		if err != nil {
+			if orphan && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return fmt.Errorf("restore OCI mount: %w", err)
 		}
-		prepared.oci = append(prepared.oci, imageURL)
+		prepared.oci = append(prepared.oci, ref)
 	}
 
 	m.mu.Lock()
@@ -438,8 +514,11 @@ func (m *fsManager) release(sandboxID string, persist bool) error {
 		return nil
 	}
 
+	unlock, _ := m.releaseLocks.Acquire(context.Background(), sandboxID)
+	defer unlock()
 	m.persistMu.Lock()
 	m.mu.Lock()
+	pending := m.pendingVolumeCleanup[sandboxID]
 	rootfs := m.sandboxRootfs[sandboxID]
 	s3Configs := append([]*runtime.S3Config(nil), m.sandboxS3Mount[sandboxID]...)
 	ociURLs := append([]string(nil), m.sandboxOCIMount[sandboxID]...)
@@ -479,12 +558,31 @@ func (m *fsManager) release(sandboxID string, persist bool) error {
 			logrus.Warnf("failed to unmount S3 for sandbox %s: %v", sandboxID, err)
 		}
 	}
-	for _, imageURL := range ociURLs {
-		if err := m.oci.unmountOCI(imageURL); err != nil {
-			logrus.Warnf("failed to unmount OCI image for sandbox %s: %v", sandboxID, err)
+	var failed []string
+	var failures []error
+	release := func(image string, retryOnly bool) {
+		if err := m.oci.releaseOCI(image, retryOnly); err != nil {
+			failed = append(failed, image)
+			failures = append(failures, fmt.Errorf("release volume %s: %w", image, err))
 		}
 	}
-	return nil
+	for _, image := range pending {
+		release(image, true)
+	}
+	for _, image := range ociURLs {
+		release(image, false)
+	}
+	m.mu.Lock()
+	if len(failed) > 0 {
+		if m.pendingVolumeCleanup == nil {
+			m.pendingVolumeCleanup = make(map[string][]string)
+		}
+		m.pendingVolumeCleanup[sandboxID] = failed
+	} else {
+		delete(m.pendingVolumeCleanup, sandboxID)
+	}
+	m.mu.Unlock()
+	return errors.Join(failures...)
 }
 
 func (p *preparedFS) RootfsPath() string {

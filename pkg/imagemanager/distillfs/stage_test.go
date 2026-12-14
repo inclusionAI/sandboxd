@@ -35,6 +35,26 @@ func TestSupportsDerivedNydusDoesNotAcquireDaemon(t *testing.T) {
 	}
 }
 
+func TestStagedNydusNeverRepairsLiveBackend(t *testing.T) {
+	client := &failingBlobClient{}
+	d := &Daemon{
+		ctx: t.Context(), meta: DaemonMeta{SourceType: "nydus", MountPoint: t.TempDir()},
+		config:      &BackendConfig{BackendType: "localfs"},
+		nydusClient: client, isAliveFunc: func() bool { return true },
+	}
+	d.setState(DaemonStateRunning)
+	if err := d.MountContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	d.setState(DaemonStateStopped)
+	if err := d.MountContext(t.Context()); err == nil || !strings.Contains(err.Error(), "active mount") {
+		t.Fatalf("ambiguous ownership did not prevent staging: %v", err)
+	}
+	if client.calls != 0 || d.userStopped.Load() {
+		t.Fatal("mount attempt re-staged or stopped a live backend")
+	}
+}
+
 func TestDerivedNydusStaging(t *testing.T) {
 	client := &failingBlobClient{}
 	mgr := &manager{

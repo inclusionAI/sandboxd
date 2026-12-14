@@ -209,6 +209,11 @@ func (lm *LangRTManager) AddLangRuntimeWithContext(ctx context.Context, request 
 		}
 	}
 
+	if err := rootfs.checkMountPolicy(ctx); err != nil {
+		rootfs.DecRef()
+		return nil, err
+	}
+
 	// Take write lock to insert. Double-check in case another goroutine
 	// added the same runtime while we were creating rootfs.
 	lm.lrMu.Lock()

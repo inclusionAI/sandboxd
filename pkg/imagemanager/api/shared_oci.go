@@ -18,8 +18,9 @@ type SharedOCIService struct {
 }
 
 type sharedOCI struct {
-	response OCIMountResponse
-	refs     int
+	response  OCIMountResponse
+	refs      int
+	releasing bool // last managed owner must finish a failed release before reuse
 }
 
 func NewSharedOCIService(service Service) *SharedOCIService {
@@ -38,6 +39,16 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 	s.mu.Lock()
 	image := s.images[request.ImageURL]
 	if image != nil && image.refs > 0 {
+		if image.releasing {
+			s.mu.Unlock()
+			return nil, errors.New("previous image release is incomplete")
+		}
+		// Check the actual provider while this image's operation lock still
+		// protects it. A direct digest mount may have raced the tag probe.
+		if err := CheckMountPolicy(ctx, s.Service, request.ImageURL); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
 		image.refs++
 		copy := image.response
 		s.mu.Unlock()
@@ -80,7 +91,7 @@ func (s *SharedOCIService) UmountOCI(request *OCIUmountRequest) error {
 	return s.releaseOCI(request, true)
 }
 
-// ReleaseRootfs drops the ordinary rootfs owner's final reference even on
+// ReleaseRootfs drops an ordinary root or volume owner's final reference on
 // error. Managed owners retain their reference until they retry UmountOCI.
 func ReleaseRootfs(service Service, request *OCIUmountRequest) error {
 	if shared, ok := service.(*SharedOCIService); ok {
@@ -99,8 +110,11 @@ func (s *SharedOCIService) releaseOCI(request *OCIUmountRequest, ownerWillRetry 
 		s.mu.Unlock()
 		return nil
 	}
-	if image != nil && !ownerWillRetry {
-		image.refs = 0
+	if image != nil {
+		image.releasing = true
+		if !ownerWillRetry {
+			image.refs = 0
+		}
 	}
 	s.mu.Unlock()
 	if err := s.Service.UmountOCI(request); err != nil {

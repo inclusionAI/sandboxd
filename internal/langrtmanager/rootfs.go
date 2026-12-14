@@ -75,6 +75,15 @@ func (cfg RootfsConfig) key() string {
 	)
 }
 
+// The root cache can satisfy a request without reaching SharedOCIService.
+// Check compatibility after acquiring a reference so the mount is stable.
+func (rf *RootFS) checkMountPolicy(ctx context.Context) error {
+	if m, ok := rf.mounter.(*defaultMounter); ok && rf.cfg.SrcType == runtime_api.RootfsSrcType_IMAGE {
+		return api.CheckMountPolicy(ctx, m.svc, rf.cfg.ImageUrl)
+	}
+	return nil
+}
+
 func (rf *RootFS) Path() string {
 	return rf.path
 }

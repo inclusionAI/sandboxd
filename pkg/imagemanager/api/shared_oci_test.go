@@ -47,6 +47,9 @@ func TestManagedAndRootfsOwnersShareDaemonLifetime(t *testing.T) {
 	if service.images["immutable"].refs != 1 {
 		t.Fatal("failed release lost ownership")
 	}
+	if response, err := service.MountOCI(t.Context(), &OCIMountRequest{ImageURL: "immutable"}); err == nil || response != nil {
+		t.Fatal("failed managed release leaked a potentially detached path")
+	}
 	backend.failRelease = false
 	if err := service.UmountOCI(&OCIUmountRequest{ImageURL: "immutable"}); err != nil {
 		t.Fatal(err)

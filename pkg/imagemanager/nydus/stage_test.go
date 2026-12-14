@@ -15,11 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
@@ -47,6 +49,105 @@ func writeV5Bootstrap(t *testing.T, dir string, ids ...string) {
 	if err := os.WriteFile(bootstrapOutputPath(dir), buf, 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestStageNydusBlobRepair(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "blobs")
+	tmp := filepath.Join(dir, ".blobs.staging")
+	require.NoError(t, os.Mkdir(local, 0700))
+	var layers []v1.Descriptor
+	var names []string
+	for _, data := range []string{"cached", "corrupt", "missing"} {
+		id, size, err := v1.SHA256(strings.NewReader(data))
+		require.NoError(t, err)
+		names = append(names, id.Hex)
+		layers = append(layers, v1.Descriptor{Digest: id, Size: size, MediaType: MediaTypeNydusBlob})
+	}
+	writeV5Bootstrap(t, dir, names...)
+	cached := filepath.Join(local, names[0])
+	damaged := filepath.Join(local, names[1])
+	missing := filepath.Join(local, names[2])
+	require.NoError(t, os.WriteFile(cached, []byte("cached"), 0400))
+	require.NoError(t, os.WriteFile(damaged, []byte("bad"), 0400))
+	original, err := os.Stat(cached)
+	require.NoError(t, err)
+	bootID, _, _ := v1.SHA256(strings.NewReader("boot"))
+	manifest, err := json.Marshal(v1.Manifest{
+		SchemaVersion: 2, MediaType: types.OCIManifestSchema1,
+		Config: v1.Descriptor{Digest: bootID, Size: 4},
+		Layers: append(layers, v1.Descriptor{Digest: bootID, Size: 4, Annotations: map[string]string{LayerAnnotationNydusBootstrap: "true"}}),
+	})
+	require.NoError(t, err)
+	digest, _, _ := v1.SHA256(bytes.NewReader(manifest))
+	var healthy atomic.Bool
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/":
+		case "/v2/test/image/manifests/" + digest.String():
+			w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+			w.Write(manifest)
+		case "/v2/test/image/blobs/" + layers[1].Digest.String():
+			if !healthy.Load() {
+				w.Write([]byte("invalid"))
+				return
+			}
+			reads.Add(1)
+			w.Write([]byte("corrupt"))
+		case "/v2/test/image/blobs/" + layers[2].Digest.String():
+			if healthy.Load() {
+				reads.Add(1)
+			}
+			w.Write([]byte("missing"))
+		default:
+			t.Errorf("unexpected fetch %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	shared, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
+	require.NoError(t, err)
+	client := NewRegistryClientFromShared(shared)
+	// Only two blocks are available, so downloading the intact blob would fail.
+	client.stageStatfsFn = testStageStatfs
+	ref := host + "/test/image@" + digest.String()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	check := func(path, expected string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, expected, string(data))
+	}
+	require.Error(t, client.StageNydusBlobs(ctx, ref, dir, ""))
+	check(damaged, "bad")
+	require.NoFileExists(t, missing)
+	require.NoDirExists(t, tmp)
+	require.Zero(t, client.reservedBlocks)
+	healthy.Store(true)
+	// Concurrent recoveries share the repaired directory. No second request
+	// fetches new bytes or removes another repair's scratch files.
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() { results <- client.StageNydusBlobs(ctx, ref, dir, "") }()
+	}
+	for range cap(results) {
+		require.NoError(t, <-results)
+	}
+	require.EqualValues(t, 2, reads.Load())
+	check(damaged, "corrupt")
+	check(missing, "missing")
+	current, err := os.Stat(cached)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(original, current))
+	require.NoDirExists(t, tmp)
+	require.Zero(t, client.reservedBlocks)
+	server.Close()
+	require.NoError(t, os.Mkdir(tmp, 0700))
+	require.NoError(t, client.StageNydusBlobs(ctx, ref, dir, ""))
+	require.NoDirExists(t, tmp)
 }
 
 // Fixed capacity keeps tests independent of worker free space.

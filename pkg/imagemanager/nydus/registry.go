@@ -82,13 +82,19 @@ func (c *RegistryClient) RegistryScheme(imageRef string) (string, bool) {
 
 // FetchImage fetches an image from the registry with authentication and optional proxy.
 func (c *RegistryClient) FetchImage(ctx context.Context, imageRef string, proxyURL string, useHTTP bool) (v1.Image, error) {
+	img, _, err := c.fetchImageWithDescriptor(ctx, imageRef, proxyURL, useHTTP)
+	return img, err
+}
+
+func (c *RegistryClient) fetchImageWithDescriptor(ctx context.Context, imageRef, proxyURL string, useHTTP bool) (v1.Image, v1.Descriptor, error) {
 	if c != nil && c.fetchImageFn != nil {
-		return c.fetchImageFn(ctx, imageRef, proxyURL, useHTTP)
+		img, err := c.fetchImageFn(ctx, imageRef, proxyURL, useHTTP)
+		return img, v1.Descriptor{}, err
 	}
 	if c == nil || c.shared == nil {
-		return nil, fmt.Errorf("registry client is not initialized")
+		return nil, v1.Descriptor{}, fmt.Errorf("registry client is not initialized")
 	}
-	return c.shared.FetchImage(ctx, imageRef, proxyURL, useHTTP)
+	return c.shared.FetchImageWithDescriptor(ctx, imageRef, proxyURL, useHTTP)
 }
 
 // FetchImageWithFallback fetches image through shared fallback strategy.
@@ -101,9 +107,17 @@ func (c *RegistryClient) FetchImageWithFallback(ctx context.Context, imageRef st
 
 // ManifestInfo identifies the platform manifest inspected by the format probe.
 type ManifestInfo struct {
-	Nydus  bool
-	Digest v1.Hash
-	Config v1.Config
+	Nydus    bool
+	Digest   v1.Hash
+	Config   v1.Config
+	Platform v1.Platform
+	TopLevel v1.Descriptor
+}
+
+// SingleManifest limits automatic publication to known single-image tags.
+// An index, an artifact or an unknown descriptor is never safe to replace.
+func (m ManifestInfo) SingleManifest() bool {
+	return m.TopLevel.MediaType.IsImage() && m.TopLevel.Digest == m.Digest && m.TopLevel.ArtifactType == ""
 }
 
 func (c *RegistryClient) ProbeImageFormat(ctx context.Context, imageRef, proxyURL string) (bool, error) {
@@ -124,7 +138,7 @@ func (c *RegistryClient) probeManifest(ctx context.Context, imageRef, proxyURL s
 		if err := ctx.Err(); err != nil {
 			return ManifestInfo{}, err
 		}
-		img, err := c.FetchImage(ctx, imageRef, proxy, proxy != "")
+		img, top, err := c.fetchImageWithDescriptor(ctx, imageRef, proxy, proxy != "")
 		if err != nil {
 			return ManifestInfo{}, err
 		}
@@ -145,6 +159,10 @@ func (c *RegistryClient) probeManifest(ctx context.Context, imageRef, proxyURL s
 			return ManifestInfo{}, imageregistry.ClassifyError(err)
 		}
 		info.Config = cfg.Config
+		info.TopLevel = top
+		if platform := cfg.Platform(); platform != nil {
+			info.Platform = *platform
+		}
 		return info, nil
 	}
 

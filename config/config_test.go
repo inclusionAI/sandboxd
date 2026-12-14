@@ -71,11 +71,16 @@ lease_namespace = "sandboxd-conversions"
 enabled = true
 buildkit_endpoint = "https://buildctl.example.com"
 buildkit_token_file = "/etc/sandboxd/buildkit/token"
+[plugin.image.conversion.registry_aliases]
+"private.example:5000" = "public.example:5000"
 `
 	if err := toml.Unmarshal([]byte(input), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	c := cfg.Conversion
+	if c.RegistryAliases["private.example:5000"] != "public.example:5000" {
+		t.Fatal("registry alias map missing")
+	}
 	if !cfg.StageNydusBlobs || c.LeaseNamespace != "sandboxd-conversions" || !c.Enabled || c.BuildkitEndpoint != "https://buildctl.example.com" ||
 		c.BuildkitTokenFile != "/etc/sandboxd/buildkit/token" || cfg.NydusSuffix != "_nydus_v3" {
 		t.Fatalf("unexpected image configuration: %+v", cfg.ImageManagerConfig)

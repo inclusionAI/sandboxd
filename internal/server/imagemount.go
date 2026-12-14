@@ -224,7 +224,7 @@ func newOciMountManager(svc imgApi.Service) *ociMountManager {
 		entries: make(map[string]*imageMountEntry),
 		svc:     svc,
 		unmountF: func(imageURL string) error {
-			return svc.UmountOCI(&imgApi.OCIUmountRequest{
+			return imgApi.ReleaseRootfs(svc, &imgApi.OCIUmountRequest{
 				ImageURL: imageURL,
 			})
 		},
@@ -256,6 +256,10 @@ func (m *ociMountManager) mountOCIWithContext(ctx context.Context, imageURL stri
 	m.mu.Lock()
 	entry := m.entries[imageURL]
 	if entry != nil && entry.refcount > 0 {
+		if err := imgApi.CheckMountPolicy(ctx, m.svc, imageURL); err != nil {
+			m.mu.Unlock()
+			return "", err
+		}
 		entry.refcount++
 		path := entry.path
 		m.mu.Unlock()
@@ -265,7 +269,7 @@ func (m *ociMountManager) mountOCIWithContext(ctx context.Context, imageURL stri
 	if entry != nil {
 		// A canceled first acquire could not roll back its lower ownership.
 		// Retain it and finish release before acquiring a new lower reference.
-		if err := m.unmountF(imageURL); err != nil {
+		if err := m.cleanupPending(ctx, imageURL); err != nil {
 			return "", err
 		}
 		m.mu.Lock()
@@ -292,17 +296,31 @@ func (m *ociMountManager) mountOCIWithContext(ctx context.Context, imageURL stri
 	return resp.MountPath, nil
 }
 
-// unmountOCI releases one upper owner. Keep the final lower acquire visible
-// until its release succeeds so failed deletion can be retried safely.
+// A failed detach may already have removed the mount. A later root or
+// managed acquire can finish that cleanup and establish a new owner. Never
+// decrement the new reference when retrying a previous volume's cleanup.
+func (m *ociMountManager) cleanupPending(ctx context.Context, image string) error {
+	if cleaner, ok := m.svc.(interface {
+		CleanupUnowned(context.Context, string) error
+	}); ok {
+		return cleaner.CleanupUnowned(ctx, image)
+	}
+	return m.unmountF(image)
+}
+
 func (m *ociMountManager) unmountOCI(imageURL string) error {
+	return m.releaseOCI(imageURL, false)
+}
+
+func (m *ociMountManager) releaseOCI(imageURL string, retryOnly bool) error {
 	if imageURL == "" {
-		return fmt.Errorf("image_url is empty")
+		return nil
 	}
 	unlock, _ := m.operations.Acquire(context.Background(), imageURL)
 	defer unlock()
 	m.mu.Lock()
 	entry := m.entries[imageURL]
-	if entry == nil {
+	if entry == nil || (retryOnly && entry.refcount > 0) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -311,8 +329,16 @@ func (m *ociMountManager) unmountOCI(imageURL string) error {
 		m.mu.Unlock()
 		return nil
 	}
+	pending := entry.refcount == 0
+	entry.refcount = 0
 	m.mu.Unlock()
-	if err := m.unmountF(imageURL); err != nil {
+	var err error
+	if pending {
+		err = m.cleanupPending(context.Background(), imageURL)
+	} else {
+		err = m.unmountF(imageURL)
+	}
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -336,7 +362,16 @@ func (m *ociMountManager) cleanupAllOciUnmounts() {
 		entry := m.entries[key]
 		m.mu.Unlock()
 		if entry != nil {
-			if err := m.unmountF(key); err != nil {
+			var err error
+			if entry.refcount == 0 {
+				err = m.cleanupPending(context.Background(), key)
+			} else {
+				err = m.unmountF(key)
+			}
+			if err != nil {
+				m.mu.Lock()
+				entry.refcount = 0
+				m.mu.Unlock()
 				logrus.Warnf("ocimount: cleanup failed for %s: %v", key, err)
 			} else {
 				m.mu.Lock()

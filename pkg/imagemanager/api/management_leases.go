@@ -10,8 +10,9 @@ import (
 )
 
 type managedMount struct {
-	response OCIMountResponse
-	owners   map[string]bool
+	response  OCIMountResponse
+	owners    map[string]bool
+	releasing bool
 }
 
 // One backend reference per image protects every collection using it. Legacy
@@ -43,6 +44,10 @@ func (m *managedMounts) acquire(ctx context.Context, owner string, request *OCIM
 	}
 	image := m.images[request.ImageURL]
 	if image != nil {
+		if image.releasing {
+			m.mu.Unlock()
+			return nil, errors.New("previous managed image release is incomplete")
+		}
 		image.owners[owner] = true
 		copy := image.response
 		m.mu.Unlock()
@@ -126,6 +131,8 @@ func (m *managedMounts) releaseOwner(ctx context.Context, owner string) error {
 		last := len(entry.owners) == 1
 		if !last {
 			delete(entry.owners, owner)
+		} else {
+			entry.releasing = true
 		}
 		m.mu.Unlock()
 		if last {

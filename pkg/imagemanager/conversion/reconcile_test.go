@@ -78,7 +78,7 @@ func TestLookupReconcilesPhysicalTag(t *testing.T) {
 func TestLookupDoesNotTreatAmbiguityAsAbsence(t *testing.T) {
 	j := job{target: "reg.example/team/python:main"}
 	for _, body := range []string{
-		"", "null", "{}", "[{}]", "[] trailing", "[]" + strings.Repeat(" ", 1<<20),
+		"", "null", "{}", "[{}]", "[] trailing", "[]" + strings.Repeat(" ", maxListBytes),
 		`[{"id":"../invalid","status":"queued","image":"reg.example/team/python:main","image_type":"nydus"}]`,
 		`[{"id":"good","status":"unknown","image":"reg.example/team/python:main","image_type":"nydus"}]`,
 	} {

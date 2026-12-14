@@ -7,9 +7,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"time"
 
 	coordination "k8s.io/api/coordination/v1"
@@ -57,12 +59,12 @@ func newLeaseGate(namespace string) (*leaseGate, error) {
 	return &leaseGate{leases: client.Leases(namespace), now: time.Now}, nil
 }
 
-// Acquire reserves one submission window. Hashing the destination (including
+// claim reserves one submission window. Hashing the destination (including
 // its tag) into 4096 slots bounds the object count. A hash collision can delay
 // conversion but never lets two nodes submit to the same tag simultaneously.
-func (g *leaseGate) Acquire(ctx context.Context, target string) (bool, error) {
+func (g *leaseGate) claim(ctx context.Context, target string) (*coordination.Lease, error) {
 	if g == nil {
-		return true, nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -75,36 +77,36 @@ func (g *leaseGate) Acquire(ctx context.Context, target string) (bool, error) {
 	if create {
 		lease = &coordination.Lease{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{leaseLabel: leasePurpose}}}
 	} else if err != nil {
-		return false, leaseError(err)
+		return nil, leaseError(err)
 	} else {
 		spec := lease.Spec
 		if lease.Labels[leaseLabel] != leasePurpose || lease.ResourceVersion == "" || lease.DeletionTimestamp != nil ||
 			spec.RenewTime == nil || spec.RenewTime.IsZero() || spec.LeaseDurationSeconds == nil || *spec.LeaseDurationSeconds != leaseSeconds ||
 			spec.HolderIdentity == nil || len(*spec.HolderIdentity) != len(holder) || (*spec.HolderIdentity)[:3] != holder[:3] {
-			return false, errors.New("invalid or foreign conversion lease")
+			return nil, errors.New("invalid or foreign conversion lease")
 		}
 		if _, err := hex.DecodeString(*spec.HolderIdentity); err != nil {
-			return false, errors.New("invalid conversion lease holder")
+			return nil, errors.New("invalid conversion lease holder")
 		}
 		if now.Time.Before(spec.RenewTime.Add(time.Duration(leaseSeconds) * time.Second)) {
-			return false, nil
+			return nil, nil
 		}
 	}
 	duration := leaseSeconds
 	lease.Spec = coordination.LeaseSpec{HolderIdentity: &holder, RenewTime: &now, LeaseDurationSeconds: &duration}
 	if create {
-		_, err = g.leases.Create(ctx, lease, metav1.CreateOptions{})
+		lease, err = g.leases.Create(ctx, lease, metav1.CreateOptions{})
 	} else {
 		// Preserve resourceVersion from Get so only one contender can win.
-		_, err = g.leases.Update(ctx, lease, metav1.UpdateOptions{})
+		lease, err = g.leases.Update(ctx, lease, metav1.UpdateOptions{})
 	}
 	if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, leaseError(err)
+		return nil, leaseError(err)
 	}
-	return true, nil
+	return lease, nil
 }
 
 func leaseError(err error) error {
@@ -112,4 +114,89 @@ func leaseError(err error) error {
 		return errors.New("conversion lease access denied")
 	}
 	return errors.New("conversion lease request failed")
+}
+
+const (
+	attemptsAnnotation = "sandboxd.akernel.io/retry-budget"
+	maxAttempts        = 6
+)
+
+func retryDelay(failures int) time.Duration { return (30 * time.Second) << min(failures, 4) }
+
+// Keep a small rolling budget per conversion recipe in the same Lease as
+// the destination lock. Multiple recipes can share a slot, either because
+// of a hash collision or because the source digest changed.
+type attemptBudget struct {
+	Issued     []int64 `json:"issued"`
+	FailedTask string  `json:"failedTask,omitempty"`
+	FailedAt   int64   `json:"failedAt,omitempty"`
+}
+
+// Debit an attempt before POST, even when its response is lost. The CAS
+// also fences out a submitter whose claim has since been replaced. A GET,
+// task poll or Registry check never consumes an attempt.
+func (g *leaseGate) reserve(ctx context.Context, lease *coordination.Lease, stage string, last buildTask) (time.Duration, bool, error) {
+	now := g.now()
+	if lease.ResourceVersion == "" || lease.Spec.RenewTime == nil || now.Sub(lease.Spec.RenewTime.Time) >= time.Duration(leaseSeconds)*time.Second {
+		return 0, false, errors.New("invalid or expired conversion lease")
+	}
+	budgets := make(map[string]attemptBudget)
+	if raw, ok := lease.Annotations[attemptsAnnotation]; ok {
+		if json.Unmarshal([]byte(raw), &budgets) != nil || budgets == nil {
+			return 0, false, errors.New("invalid conversion retry budgets")
+		}
+	}
+	cutoff := now.Add(-time.Hour).UnixMilli()
+	for key, b := range budgets {
+		if len(b.Issued) > maxAttempts || !slices.IsSorted(b.Issued) {
+			return 0, false, errors.New("invalid conversion attempt history")
+		}
+		b.Issued = slices.DeleteFunc(b.Issued, func(t int64) bool { return t <= cutoff })
+		if len(b.Issued) == 0 {
+			delete(budgets, key)
+		} else {
+			budgets[key] = b
+		}
+	}
+	b := budgets[stage]
+	if len(b.Issued) == maxAttempts {
+		return time.UnixMilli(b.Issued[0]).Add(time.Hour).Sub(now), true, nil
+	}
+	// Repeated observations of a single failure must not restart its clock.
+	// Missing completion timestamps are anchored at the first observation.
+	failure := last.Status == "failed" || last.Status == "canceled"
+	changed := failure && last.ID != "" && last.ID != b.FailedTask && len(b.Issued) > 0
+	if changed {
+		b.FailedTask = last.ID
+		finished := last.FinishedAt
+		if finished.IsZero() || finished.After(now) {
+			finished = now
+		}
+		b.FailedAt = finished.UnixMilli()
+	}
+	var delay time.Duration
+	if n := len(b.Issued); n != 0 {
+		anchor := time.UnixMilli(max(b.Issued[n-1], b.FailedAt))
+		delay = anchor.Add(retryDelay(n - 1)).Sub(now)
+	}
+	if delay <= 0 {
+		b.Issued = append(b.Issued, now.UnixMilli())
+	} else if !changed {
+		return delay, false, nil
+	}
+	budgets[stage] = b
+	data, err := json.Marshal(budgets)
+	if err != nil || len(data) > 128<<10 {
+		return 0, false, errors.New("conversion retry budgets exceed lease capacity")
+	}
+	if lease.Annotations == nil {
+		lease.Annotations = make(map[string]string)
+	}
+	lease.Annotations[attemptsAnnotation] = string(data)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := g.leases.Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+		return 0, false, leaseError(err)
+	}
+	return max(delay, 0), false, nil
 }

@@ -17,11 +17,17 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"golang.org/x/sys/unix"
 
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 )
 
-// StageNydusBlobs runs under the per-daemon mount lock. Only a complete,
-// verified directory is published. Never mutate a published localfs backend.
+var (
+	stageOperations keyedlock.Locks
+	errBlobDigest   = errors.New("staged Nydus blob digest mismatch")
+)
+
+// StageNydusBlobs runs under the per-daemon mount lock, before the localfs
+// backend has any readers. Serialize retries sharing a scratch directory.
 func (c *RegistryClient) StageNydusBlobs(ctx context.Context, imageURL, daemonDir, proxyURL string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -30,6 +36,11 @@ func (c *RegistryClient) StageNydusBlobs(ctx context.Context, imageURL, daemonDi
 	if err != nil {
 		return errors.New("Nydus staging requires a pinned manifest")
 	}
+	unlock, err := stageOperations.Acquire(ctx, filepath.Clean(daemonDir))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	info, err := os.Lstat(daemonDir)
 	if err != nil || !info.IsDir() || !filepath.IsAbs(daemonDir) {
 		return errors.New("invalid Nydus daemon directory")
@@ -38,38 +49,58 @@ func (c *RegistryClient) StageNydusBlobs(ctx context.Context, imageURL, daemonDi
 	if err != nil {
 		return err
 	}
+	// A crash can leave an unpublished download or the previous cache
+	// after an atomic exchange. Neither is ever a live backend.
+	tmp := filepath.Join(daemonDir, ".blobs.staging")
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
 	dest := filepath.Join(daemonDir, "blobs")
+	repair := false
 	if info, err := os.Lstat(dest); err == nil {
 		// Recovery must work without access to the original registry.
 		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 			return errors.New("unsafe staged Nydus directory")
 		}
 		for id := range blobs {
-			if err := verifyLocalBlob(ctx, filepath.Join(dest, id.Hex), id); err != nil {
+			err := verifyLocalBlob(ctx, filepath.Join(dest, id.Hex), id)
+			switch {
+			case err == nil:
+				blobs[id] = true
+			case os.IsNotExist(err), errors.Is(err, errBlobDigest):
+				repair = true
+			default:
+				// Never follow unsafe paths or confuse cancellation with corruption.
 				return err
 			}
 		}
-		return nil
+		if !repair {
+			return nil
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 
-	// Discard only the unpublished directory left by a previous crashed mount.
-	tmp := filepath.Join(daemonDir, ".blobs.staging")
-	if err := os.RemoveAll(tmp); err != nil {
-		return err
-	}
 	if err := os.Mkdir(tmp, 0700); err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
+	// Only the missing or damaged files need additional disk space. Keep
+	// the old directory intact until every replacement has been verified.
+	for id, verified := range blobs {
+		if verified {
+			if err := os.Link(filepath.Join(dest, id.Hex), filepath.Join(tmp, id.Hex)); err != nil {
+				return err
+			}
+		}
+	}
 
 	if proxyURL != "" {
 		proxyCtx, cancel := context.WithTimeout(ctx, nydusProxyTimeout)
 		err = c.downloadBlobs(proxyCtx, ref, proxyURL, blobs, tmp)
 		cancel()
 		if err == nil {
-			return publishBlobs(ctx, tmp, dest)
+			return publishBlobs(ctx, tmp, dest, repair)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -81,12 +112,15 @@ func (c *RegistryClient) StageNydusBlobs(ctx context.Context, imageURL, daemonDi
 		}
 		return err
 	}
-	return publishBlobs(ctx, tmp, dest)
+	return publishBlobs(ctx, tmp, dest, repair)
 }
 
-func publishBlobs(ctx context.Context, tmp, dest string) error {
+func publishBlobs(ctx context.Context, tmp, dest string, repair bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if repair {
+		return exchangeBlobDirs(tmp, dest)
 	}
 	return os.Rename(tmp, dest)
 }
@@ -146,7 +180,7 @@ func verifyLocalBlob(ctx context.Context, path string, id v1.Hash) error {
 		return err
 	}
 	if hash != id {
-		return errors.New("staged Nydus blob digest mismatch")
+		return errBlobDigest
 	}
 	return nil
 }

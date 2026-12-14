@@ -300,6 +300,9 @@ func (w *HttpWorker) mountNydusContext(ctx context.Context, req *NydusMountReque
 	stageStart = time.Now()
 	derived := ctx.Value(derivedNydusKey{}) == true
 	d := w.mgr.GetDaemon(id)
+	if saved, ok := ctx.Value(recoveryKey{}).(*MountRecord); ok && (d == nil || d.MountPoint() != saved.MountPoint) {
+		return nil, fmt.Errorf("original daemon unavailable for %s", req.ImageURL)
+	}
 	if d != nil {
 		if derived && !d.SupportsDerivedNydus() {
 			err := fmt.Errorf("existing lazy mount cannot satisfy staged Nydus policy")
@@ -533,6 +536,29 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		return nil, fmt.Errorf("image_url is required")
 	}
 
+	if saved, ok := ctx.Value(recoveryKey{}).(*MountRecord); ok {
+		if req.ImageURL != saved.ImageURL && req.ImageURL != saved.NydusImageURL {
+			return nil, fmt.Errorf("unexpected image in mount recovery")
+		}
+		return w.recoverMount(ctx, saved)
+	}
+	// Same-Pod legacy callers can reacquire an active tag directly. New
+	// root and volume starts normally arrive here already pinned by digest.
+	if w.nydusSuffix == conversion.NydusSuffix && !strings.Contains(req.ImageURL, "@") && w.mountStore != nil {
+		record, err := w.mountStore.Get(req.ImageURL)
+		if err != nil {
+			return nil, err
+		}
+		if record != nil && record.MountType == "nydus" && w.mgr != nil {
+			if d := w.mgr.GetDaemon(generateNydusID(record.NydusImageURL)); d != nil && d.IsAlive() && d.MountPoint() == record.MountPoint {
+				restoreCtx, _, err := w.RecoverImage(ctx, req.ImageURL)
+				if err != nil {
+					return nil, err
+				}
+				return w.recoverMount(restoreCtx, record)
+			}
+		}
+	}
 	// Try to detect Nydus image if nydusClient is available
 	if w.nydusClient != nil {
 		// Try original URL
@@ -546,20 +572,36 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 			return nil, err
 		}
 
-		// Try with suffix if configured
+		// The compatibility path must not select an unverified sibling
+		// from a stale format-cache entry. Managed mounts are digest-only.
 		if w.nydusSuffix != "" && !strings.Contains(req.ImageURL, "@") && !strings.HasSuffix(req.ImageURL, w.nydusSuffix) {
-			imageWithSuffix := req.ImageURL + w.nydusSuffix
-			logrus.Infof("trying Nydus detection with suffix: %s", imageWithSuffix)
-			attemptCtx, cancel := OptionalNydusContext(ctx)
-			attempt, err := w.tryMountNydus(attemptCtx, imageWithSuffix)
-			cancel()
-			if err == nil {
-				w.recordMount(req.ImageURL, "nydus", imageWithSuffix, attempt.mountPoint)
-				return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
-			} else if ctx.Err() != nil {
-				return nil, ctx.Err()
-			} else if attempt.detected {
-				logrus.WithError(err).Warnf("optional Nydus mount %s failed, falling back to OCI %s", imageWithSuffix, req.ImageURL)
+			candidate := req.ImageURL + w.nydusSuffix
+			if w.nydusSuffix == conversion.NydusSuffix {
+				candidate = ""
+				if w.mountStore != nil {
+					plan, err := w.ResolveReadOnly(ctx, req.ImageURL)
+					if err != nil {
+						return nil, err
+					}
+					if plan.FallbackOCI != "" {
+						candidate = plan.ImageURL
+					}
+				}
+			}
+			if candidate != "" {
+				attemptCtx, cancel := OptionalNydusContext(ctx)
+				attempt, err := w.tryMountNydus(attemptCtx, candidate)
+				cancel()
+				if err == nil {
+					w.recordMount(req.ImageURL, "nydus", candidate, attempt.mountPoint)
+					return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if attempt.detected {
+					logrus.WithError(err).Warnf("optional Nydus mount %s failed, falling back to OCI %s", candidate, req.ImageURL)
+				}
 			}
 		}
 	}
@@ -667,7 +709,7 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 			if err != nil {
 				return err
 			}
-			if delErr := w.mountStore.Delete(req.ImageURL); delErr != nil {
+			if delErr := w.mountStore.deleteReleased(record, w.nydusSuffix); delErr != nil {
 				logrus.Errorf("failed to delete mount record for %s: %v", req.ImageURL, delErr)
 			}
 			return nil

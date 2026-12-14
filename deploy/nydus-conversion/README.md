@@ -24,4 +24,11 @@ buildkit_endpoint = "https://buildctl.example.com"
 buildkit_token_file = "/etc/sandboxd/buildkit/token"
 ```
 
-Each Lease protects a 60-second submission window. Keep worker clocks synchronized. A denied Lease request skips the conversion attempt while the sandbox can use OCI. Verify the ServiceAccount's three verbs before rollout. Use a disposable source tag in an authorized test repository to verify that concurrent creates submit one conversion and that a later sandbox can read the published Nydus image.
+When both hostnames below address the same ACR instance, add the following optional mapping to every participating worker. The key is the alias and the value is the canonical authority. Use a single hop. Confirm the instance identity before adding each mapping. Docker and Registry auth still need the actual hosts used by the request.
+
+```toml
+[plugin.image.conversion.registry_aliases]
+"registry-vpc.example.com" = "registry.example.com"
+```
+
+Each Lease protects a 60-second submission window and records up to six attempts per conversion recipe in a rolling hour. The retry budget uses an annotation and the same three RBAC verbs. Keep worker clocks synchronized. A denied Lease request skips the conversion attempt while the sandbox can use OCI. Verify the ServiceAccount's three verbs before rollout. Use a disposable source tag in an authorized test repository to verify that concurrent creates submit one conversion and that a later sandbox can read the published Nydus image.

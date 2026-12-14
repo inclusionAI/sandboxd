@@ -1,5 +1,11 @@
 # Checkpoint and restore
 
+## Image identity during restore
+
+With the standard `_nydus_v3` policy, a checkpoint start resolves mutable image roots and additional image mounts without submitting conversions. A derived image carrying a source-digest label must match the current source. An explicit digest keeps its identity. Supply immutable image references when a checkpoint requires the exact image originally used. A mutable tag alone cannot establish historical content.
+
+A same-Pod sandboxd restart uses the saved physical image identity. Older records that contain a tag are matched against the original mount provider and mount point. A new staging policy only applies to new derived mounts. A missing or inconsistent live mount stops recovery before orphan cleanup. A later volume error must not tear down a live root. Orphans sharing a mount are reclaimed together before any of their references are released. See [image selection and recovery](oci-cache.md#lazy-nydus-conversion).
+
 ## Experimental runtime image collections
 
 The optional `[plugin.image].management_socket` exposes immutable OCI image preparation to a trusted node runtime adapter over a private Unix socket (0700 parent, 0600 socket). It is never mounted into a sandbox. The adapter exports ROFS through an operator-owned read-only collection and registers its checked metadata with inner containerd; Docker lower content remains outside the writable checkpoint. Arbitrary sandbox host-path access is not authorized by this API.

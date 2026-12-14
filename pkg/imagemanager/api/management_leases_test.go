@@ -111,6 +111,9 @@ func TestManagedReleaseFailureRetainsOwnershipForRetry(t *testing.T) {
 	if err := m.releaseOwner(ctx, "owner"); !errors.Is(err, want) {
 		t.Fatal("lost cleanup error")
 	}
+	if resp, err := m.acquire(ctx, "other", &OCIMountRequest{ImageURL: "image"}); err == nil || resp != nil {
+		t.Fatal("managed fast path reused an incomplete release")
+	}
 	if err := m.releaseOwner(ctx, "owner"); err != nil {
 		t.Fatal(err)
 	}

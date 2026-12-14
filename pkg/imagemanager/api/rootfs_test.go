@@ -19,6 +19,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/static"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
@@ -62,6 +70,8 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 	var ready atomic.Bool
 	var burstReads atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
+	var mixedReads atomic.Int32
+	mixedEntered, mixedRelease := make(chan struct{}), make(chan struct{})
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v2/" {
 			return
@@ -73,6 +83,16 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
 		tag := strings.TrimPrefix(r.URL.Path, "/v2/team/image/manifests/")
 		switch tag {
+		case "mixed":
+			if mixedReads.Add(1) == 1 {
+				close(mixedEntered)
+				select {
+				case <-r.Context().Done():
+					return
+				case <-mixedRelease:
+				}
+			}
+			io.WriteString(w, ordinary)
 		case "burst":
 			if burstReads.Add(1) == 1 {
 				close(entered)
@@ -112,14 +132,14 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 			http.NotFound(w, r)
 		case "denied_nydus_v3":
 			w.WriteHeader(http.StatusForbidden)
-		case "v1_nydus_v3":
+		case "v1_nydus_v3", "mixed_nydus_v3", "volume_nydus_v3":
 			if ready.Load() {
 				io.WriteString(w, converted)
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`)
-		case "v1", "invalid", "denied", "occupied", "occupied_nydus_v3", "ready", "legacy", "ambiguous":
+		case "volume", "v1", "invalid", "denied", "occupied", "occupied_nydus_v3", "ready", "legacy", "ambiguous":
 			io.WriteString(w, ordinary)
 		default:
 			t.Errorf("unexpected manifest %s", tag)
@@ -139,7 +159,7 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 			return
 		}
 		calls <- r.FormValue("image")
-		if r.FormValue("image") == repo+":moved" {
+		if r.FormValue("image") != repo+":v1" {
 			w.WriteHeader(http.StatusAccepted)
 			io.WriteString(w, `{"id":"moved","status":"queued"}`)
 			return
@@ -235,6 +255,51 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 		}
 		require.EqualValues(t, 1, burstReads.Load())
 	})
+	t.Run("read-only probes do not submit or suppress a concurrent root conversion", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		for _, tc := range []struct {
+			tag  string
+			want RootfsPlan
+		}{
+			{"volume", RootfsPlan{ImageURL: originalRef}},
+			{"moved", RootfsPlan{ImageURL: repo + "@" + reference(moved)}},
+			{"ready", RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef}},
+			{"ready_nydus_v3", RootfsPlan{ImageURL: nydusRef}},
+		} {
+			plan, err := service.ResolveReadOnly(ctx, repo+":"+tc.tag)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, plan)
+		}
+		// A read-only leader holds the shared registry probe open.
+		results := make(chan error, 2)
+		go func() { _, err := service.ResolveReadOnly(ctx, repo+":mixed"); results <- err }()
+		select {
+		case <-mixedEntered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		follower := &probeFollower{Context: ctx, waiting: make(chan struct{})}
+		go func() { _, err := service.ResolveRootfs(follower, repo+":mixed"); results <- err }()
+		select {
+		case <-follower.waiting:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		close(mixedRelease)
+		for range 2 {
+			require.NoError(t, <-results)
+		}
+		select {
+		case target := <-calls:
+			require.Equal(t, repo+":mixed", target)
+		case <-ctx.Done():
+			t.Fatal("read-only leader suppressed a root conversion")
+		}
+		// One shared source probe plus one pre-submit validation.
+		require.EqualValues(t, 2, mixedReads.Load())
+	})
+	check(repo+":ready_nydus_v3", RootfsPlan{ImageURL: nydusRef})
 	check(originalRef, RootfsPlan{ImageURL: originalRef})
 	check(repo+":direct", RootfsPlan{ImageURL: nydusRef})
 	check(repo+":ready", RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef})
@@ -304,4 +369,94 @@ func TestUnmountFailureKeepsRecordForRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, record)
 	require.Equal(t, ref+conversion.NydusSuffix, record.NydusImageURL)
+}
+
+// A tag can change into a multi-platform index after a job has been queued.
+// Both the initial decision and the last origin check must guard the whole tag.
+func TestResolveRootfsPlatformAndIndexes(t *testing.T) {
+	reg := httptest.NewServer(registry.New())
+	defer reg.Close()
+	host := strings.TrimPrefix(reg.URL, "http://")
+	tag, err := name.NewTag(host+"/team/app:v1", name.Insecure)
+	require.NoError(t, err)
+	target, err := name.NewTag(tag.Name()+conversion.NydusSuffix, name.Insecure)
+	require.NoError(t, err)
+	client, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
+	require.NoError(t, err)
+	mgr, err := oci.NewManager(t.TempDir(), "", client)
+	require.NoError(t, err)
+	defer mgr.Close()
+	images := nydus.NewRegistryClientFromShared(client)
+	worker, err := NewHttpWorker(&HttpWorkerConfig{OCIManager: mgr, NydusClient: images, NydusSuffix: conversion.NydusSuffix})
+	require.NoError(t, err)
+	defer worker.Close()
+
+	amd := v1.Platform{OS: "linux", Architecture: "amd64"}
+	arm := v1.Platform{OS: "linux", Architecture: "arm64"}
+	image := func(p v1.Platform, converted bool, origin string) v1.Image {
+		t.Helper()
+		cf := &v1.ConfigFile{OS: p.OS, Architecture: p.Architecture, Variant: p.Variant}
+		if origin != "" {
+			cf.Config.Labels = map[string]string{conversion.SourceLabel: origin}
+		}
+		img, err := mutate.ConfigFile(empty.Image, cf)
+		require.NoError(t, err)
+		if converted {
+			img, err = mutate.Append(img, mutate.Addendum{Layer: static.NewLayer([]byte("bootstrap"), types.OCILayer), Annotations: map[string]string{nydus.LayerAnnotationNydusBootstrap: "true"}})
+			require.NoError(t, err)
+		}
+		return img
+	}
+	index := func(mt types.MediaType, x86, arm64 v1.Image) v1.ImageIndex {
+		idx := mutate.AppendManifests(empty.Index,
+			mutate.IndexAddendum{Add: x86, Descriptor: v1.Descriptor{Platform: &amd}},
+			mutate.IndexAddendum{Add: arm64, Descriptor: v1.Descriptor{Platform: &arm}})
+		return mutate.IndexMediaType(idx, mt)
+	}
+	source := image(amd, false, "")
+	digest, err := source.Digest()
+	require.NoError(t, err)
+	original := tag.Context().Digest(digest.String()).Name()
+	require.NoError(t, remote.Write(tag, source))
+	check := func(t *testing.T, convert bool) {
+		t.Helper()
+		result, err := worker.resolveTag(t.Context(), tag)
+		require.NoError(t, err)
+		require.Equal(t, RootfsPlan{ImageURL: original}, result.plan)
+		require.Equal(t, convert, result.convert)
+		permitted, err := conversionStillNeeded(t.Context(), images, tag, original)
+		require.NoError(t, err)
+		require.Equal(t, convert, permitted)
+	}
+	stale := "sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		title    string
+		platform v1.Platform
+		origin   string
+	}{
+		{"unmarked different architecture", arm, ""},
+		{"matching label different architecture", arm, digest.String()},
+		{"stale label different architecture", arm, stale},
+		{"different OS", v1.Platform{OS: "windows", Architecture: "amd64"}, ""},
+		{"different variant", v1.Platform{OS: "linux", Architecture: "amd64", Variant: "v3"}, ""},
+		{"unknown platform", v1.Platform{}, ""},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			require.NoError(t, remote.Write(target, image(tc.platform, true, tc.origin)))
+			check(t, false)
+		})
+	}
+	staleImage := image(amd, true, stale)
+	for _, mt := range []types.MediaType{types.OCIImageIndex, types.DockerManifestList} {
+		t.Run(string(mt), func(t *testing.T) {
+			require.NoError(t, remote.Write(tag, source))
+			require.NoError(t, remote.Write(target, staleImage))
+			check(t, true)
+			require.NoError(t, remote.WriteIndex(target, index(mt, staleImage, image(arm, true, stale))))
+			check(t, false)
+			require.NoError(t, remote.Write(target, staleImage))
+			require.NoError(t, remote.WriteIndex(tag, index(mt, source, image(arm, false, ""))))
+			check(t, false)
+		})
+	}
 }
