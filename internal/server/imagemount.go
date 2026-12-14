@@ -256,12 +256,15 @@ func (m *ociMountManager) mountOCIWithContext(ctx context.Context, imageURL stri
 	m.mu.Lock()
 	entry := m.entries[imageURL]
 	if entry != nil && entry.refcount > 0 {
-		if err := imgApi.CheckMountPolicy(ctx, m.svc, imageURL); err != nil {
-			m.mu.Unlock()
+		// The image operation lock protects this entry throughout the check.
+		// Do not block unrelated mounts while inspecting a cached provider.
+		path := entry.path
+		m.mu.Unlock()
+		if err := imgApi.CheckMountPolicy(ctx, m.svc, imageURL, path); err != nil {
 			return "", err
 		}
+		m.mu.Lock()
 		entry.refcount++
-		path := entry.path
 		m.mu.Unlock()
 		return path, nil
 	}
@@ -281,6 +284,9 @@ func (m *ociMountManager) mountOCIWithContext(ctx context.Context, imageURL stri
 		return "", fmt.Errorf("failed to mount OCI image %s: %w", imageURL, err)
 	}
 	if err := ctx.Err(); err != nil {
+		if imgApi.IsMountRecovery(ctx) {
+			return "", err
+		}
 		cleanupErr := m.unmountF(imageURL)
 		if cleanupErr != nil {
 			m.mu.Lock()
@@ -308,15 +314,44 @@ func (m *ociMountManager) cleanupPending(ctx context.Context, image string) erro
 	return m.unmountF(image)
 }
 
-func (m *ociMountManager) unmountOCI(imageURL string) error {
-	return m.releaseOCI(imageURL, false)
+func (m *ociMountManager) retryUnowned(ctx context.Context) error {
+	cleaner, ok := m.svc.(interface{ RetryUnowned(context.Context) error })
+	if !ok {
+		return nil
+	}
+	if err := cleaner.RetryUnowned(ctx); err != nil {
+		return err
+	}
+	// Also retire empty upper entries left by canceled volume acquisition.
+	// releaseOCI checks for replacement owners again under the per-image lock.
+	m.mu.Lock()
+	var empty []string
+	for image, entry := range m.entries {
+		if entry.refcount == 0 {
+			empty = append(empty, image)
+		}
+	}
+	m.mu.Unlock()
+	for _, image := range empty {
+		if err := m.releaseOCI(ctx, image, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (m *ociMountManager) releaseOCI(imageURL string, retryOnly bool) error {
+func (m *ociMountManager) unmountOCI(imageURL string) error {
+	return m.releaseOCI(context.Background(), imageURL, false)
+}
+
+func (m *ociMountManager) releaseOCI(ctx context.Context, imageURL string, retryOnly bool) error {
 	if imageURL == "" {
 		return nil
 	}
-	unlock, _ := m.operations.Acquire(context.Background(), imageURL)
+	unlock, err := m.operations.Acquire(ctx, imageURL)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	m.mu.Lock()
 	entry := m.entries[imageURL]
@@ -332,9 +367,8 @@ func (m *ociMountManager) releaseOCI(imageURL string, retryOnly bool) error {
 	pending := entry.refcount == 0
 	entry.refcount = 0
 	m.mu.Unlock()
-	var err error
 	if pending {
-		err = m.cleanupPending(context.Background(), imageURL)
+		err = m.cleanupPending(ctx, imageURL)
 	} else {
 		err = m.unmountF(imageURL)
 	}

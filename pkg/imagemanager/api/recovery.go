@@ -19,17 +19,30 @@ import (
 // CheckMountPolicy runs at every reference-counted cache hit. A probe made
 // before the acquire cannot tell whether another caller just mounted the same
 // digest with a registry-backed daemon.
-func CheckMountPolicy(ctx context.Context, service Service, image string) error {
-	if ctx.Value(derivedNydusKey{}) != true {
-		return nil
+func CheckMountPolicy(ctx context.Context, service ManagedImageMounter, image, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if s, ok := service.(*SharedOCIService); ok {
 		service = s.Service
 	}
-	if checker, ok := service.(interface{ CheckDerivedMount(string) error }); ok {
-		return checker.CheckDerivedMount(image)
+	if saved, ok := ctx.Value(recoveryKey{}).(*MountRecord); ok && saved.MountPoint != path {
+		return fmt.Errorf("cached mount point changed during recovery of %s", image)
 	}
-	return nil
+	derived := ctx.Value(derivedNydusKey{}) == true
+	if w, ok := service.(*HttpWorker); ok {
+		if err := w.checkCachedMount(image, path, derived); err != nil {
+			return err
+		}
+	}
+	if derived {
+		if checker, ok := service.(interface{ CheckDerivedMount(string) error }); ok {
+			if err := checker.CheckDerivedMount(image); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 func (w *HttpWorker) CheckDerivedMount(image string) error {
@@ -39,7 +52,44 @@ func (w *HttpWorker) CheckDerivedMount(image string) error {
 	return nil
 }
 
+// A format probe may succeed before a daemon exists. A cache hit must
+// prove the original daemon is still serving the exact cached path.
+func (w *HttpWorker) checkCachedMount(image, path string, derived bool) error {
+	actual := image
+	if w.mountStore != nil {
+		rec, err := w.mountStore.Get(image)
+		if err != nil {
+			return err
+		}
+		if rec == nil || rec.ImageURL != image || rec.MountPoint != path {
+			return fmt.Errorf("cached mount identity unavailable for %s", image)
+		}
+		if rec.MountType == "oci" && !derived {
+			return nil
+		}
+		if rec.MountType != "nydus" || !w.validNydusReference(image, rec.NydusImageURL) {
+			return fmt.Errorf("unexpected cached mount provider for %s", image)
+		}
+		actual = rec.NydusImageURL
+	} else if !derived {
+		if isNydus, _ := w.nydusCache.Get(image); !isNydus {
+			return nil
+		}
+	}
+	if w.mgr == nil || !distillfs.HealthyNydusMount(w.mgr, generateNydusID(actual), path) {
+		return fmt.Errorf("cached Nydus mount unavailable for %s", image)
+	}
+	return nil
+}
+
 type recoveryKey struct{}
+
+// IsMountRecovery identifies an existing filesystem. Failed adoption must
+// leave the physical mount intact for pending owners and the next restart.
+func IsMountRecovery(ctx context.Context) bool {
+	_, ok := ctx.Value(recoveryKey{}).(*MountRecord)
+	return ok
+}
 
 // RecoveryReference is only for same-Pod restart. Old state stored the
 // caller's tag, even when a live daemon was mounted under the suffixed tag.
@@ -56,16 +106,52 @@ func RecoveryReference(ctx context.Context, service Service, image string) (cont
 	return ctx, image, nil
 }
 
+// OrphanRecoveryReference must not start a daemon or fetch a missing
+// image. Unclaimed daemons are reconciled once all live owners are known.
+func OrphanRecoveryReference(ctx context.Context, service Service, image string) (context.Context, string, error) {
+	if s, ok := service.(*SharedOCIService); ok {
+		service = s.Service
+	}
+	if w, ok := service.(*HttpWorker); ok {
+		if w.mountStore == nil {
+			return ctx, "", os.ErrNotExist
+		}
+		return w.recoveryReference(ctx, image, true)
+	}
+	return RecoveryReference(ctx, service, image)
+}
+
 func (w *HttpWorker) RecoverImage(ctx context.Context, image string) (context.Context, string, error) {
-	if strings.Contains(image, "@") || w.mountStore == nil || w.nydusSuffix != conversion.NydusSuffix {
+	if w.mountStore == nil {
 		return ctx, image, nil
 	}
+	return w.recoveryReference(ctx, image, false)
+}
+
+// A pinned digest is already the physical identity. Only historical tag
+// records may point at a sibling, even when the current suffix changed.
+func (w *HttpWorker) validNydusReference(image, actual string) bool {
+	if image == actual {
+		return image != ""
+	}
+	if strings.Contains(image, "@") || actual == "" {
+		return false
+	}
+	if actual == image+conversion.NydusSuffix || actual == image+w.nydusSuffix {
+		return true
+	}
+	tag, tagErr := name.NewTag(imageregistry.NormalizeImageRef(image))
+	digest, digestErr := name.NewDigest(actual)
+	return tagErr == nil && digestErr == nil && tag.Context().Name() == digest.Context().Name()
+}
+
+func (w *HttpWorker) recoveryReference(ctx context.Context, image string, orphan bool) (context.Context, string, error) {
 	record, err := w.mountStore.Get(image)
 	if err != nil {
 		return ctx, "", err
 	}
-	if record == nil {
-		return ctx, "", fmt.Errorf("no saved provider for %s: %w", image, os.ErrNotExist)
+	if record == nil || (orphan && record.MountType == "nydus") {
+		return ctx, "", fmt.Errorf("no local overlay to recover for %s: %w", image, os.ErrNotExist)
 	}
 	if record.ImageURL != image || record.MountPoint == "" {
 		return ctx, "", fmt.Errorf("cannot determine previously mounted provider for %s", image)
@@ -74,11 +160,17 @@ func (w *HttpWorker) RecoverImage(ctx context.Context, image string) (context.Co
 	switch record.MountType {
 	case "nydus":
 		actual = record.NydusImageURL
-		if actual != image && actual != image+w.nydusSuffix {
-			tag, tagErr := name.NewTag(imageregistry.NormalizeImageRef(image))
-			digest, digestErr := name.NewDigest(actual)
-			if tagErr != nil || digestErr != nil || tag.Context().Name() != digest.Context().Name() {
-				return ctx, "", fmt.Errorf("unexpected recovered Nydus reference for %s", image)
+		if !w.validNydusReference(image, actual) {
+			return ctx, "", fmt.Errorf("unexpected recovered Nydus reference for %s", image)
+		}
+		if actual != image {
+			physical, err := w.mountStore.Get(actual)
+			if err != nil {
+				return ctx, "", err
+			}
+			if physical != nil && (physical.ImageURL != actual || physical.MountType != "nydus" ||
+				physical.NydusImageURL != actual || physical.MountPoint != record.MountPoint) {
+				return ctx, "", fmt.Errorf("conflicting physical mount for %s", image)
 			}
 		}
 		if w.mgr == nil {
@@ -117,7 +209,11 @@ func (w *HttpWorker) recoverMount(ctx context.Context, record *MountRecord) (*OC
 		return nil, errors.New("recovered Nydus mount point changed")
 	}
 	if actual != record.ImageURL {
-		w.recordMount(actual, "nydus", actual, info.MountPoint)
+		physical := *record
+		physical.ImageURL = actual
+		if err := w.mountStore.Put(actual, &physical); err != nil {
+			return nil, fmt.Errorf("save recovered physical mount: %w", err)
+		}
 	}
 	return &OCIMountResponse{MountPath: info.MountPoint, Env: info.Env, ImageProcess: info.ImageProcess}, nil
 }

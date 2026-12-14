@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -312,21 +313,18 @@ func (w *HttpWorker) mountNydusContext(ctx context.Context, req *NydusMountReque
 		logrus.Infof("daemon %s for image %s already exists, reusing it", id, req.ImageURL)
 
 		info := &MountInfo{
-			MountPoint:   d.MountPoint(),
-			FilePath:     "",
-			Env:          d.Env(),
-			ImageProcess: d.ImageProcess(),
+			MountPoint: d.MountPoint(),
 		}
 		timing.Stage("check_existing_daemon", time.Since(stageStart))
 
 		// Mount if not already mounted
 		stageStart = time.Now()
-		if err := d.MountContext(ctx); err != nil {
+		var err error
+		info.Env, info.ImageProcess, err = d.MountImageContext(ctx)
+		if err != nil {
 			timing.Fail(err)
 			return nil, fmt.Errorf("failed to mount existing daemon %s: %w", id, err)
 		}
-		info.Env = d.Env()
-		info.ImageProcess = d.ImageProcess()
 		w.mgr.SetDaemonReferenced(id, true)
 		timing.Stage("mount_existing_daemon", time.Since(stageStart))
 
@@ -384,13 +382,13 @@ func (w *HttpWorker) mountNydusContext(ctx context.Context, req *NydusMountReque
 		"source_type": "nydus",
 		"image_url":   req.ImageURL,
 	}).Info("mount path begin daemon mount")
-	if err := d.MountContext(ctx); err != nil {
+	var err error
+	info.Env, info.ImageProcess, err = d.MountImageContext(ctx)
+	if err != nil {
 		timing.Fail(err)
 		return nil, fmt.Errorf("failed to mount %s: %w", opts.ID, err)
 	}
 	w.mgr.SetDaemonReferenced(opts.ID, true)
-	info.Env = d.Env()
-	info.ImageProcess = d.ImageProcess()
 	logrus.WithFields(logrus.Fields{
 		"daemon_id":   opts.ID,
 		"mount_point": d.MountPoint(),
@@ -563,7 +561,9 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 	if w.nydusClient != nil {
 		// Try original URL
 		if attempt, err := w.tryMountNydus(ctx, req.ImageURL); err == nil {
-			w.recordMount(req.ImageURL, "nydus", req.ImageURL, attempt.mountPoint)
+			if err := w.recordMount(req.ImageURL, "nydus", req.ImageURL, attempt.mountPoint); err != nil {
+				return nil, err
+			}
 			return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
 		} else if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -593,7 +593,9 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 				attempt, err := w.tryMountNydus(attemptCtx, candidate)
 				cancel()
 				if err == nil {
-					w.recordMount(req.ImageURL, "nydus", candidate, attempt.mountPoint)
+					if err := w.recordMount(req.ImageURL, "nydus", candidate, attempt.mountPoint); err != nil {
+						return nil, err
+					}
 					return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
 				}
 				if ctx.Err() != nil {
@@ -612,7 +614,9 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 	if err != nil {
 		return nil, err
 	}
-	w.recordMount(req.ImageURL, "oci", "", mountPoint)
+	if err := w.recordMount(req.ImageURL, "oci", "", mountPoint); err != nil {
+		return nil, err
+	}
 	return &OCIMountResponse{MountPath: mountPoint, Env: envVars, ImageProcess: imageProcess}, nil
 }
 
@@ -668,10 +672,11 @@ func (w *HttpWorker) ImageProcess(ctx context.Context, imageURL string) (*imagec
 	return w.ociMgr.ImageProcessWithContext(ctx, imageURL)
 }
 
-// recordMount persists a mount record. Errors are logged but not propagated.
-func (w *HttpWorker) recordMount(imageURL, mountType, nydusImageURL, mountPoint string) {
+// recordMount publishes a fresh acquisition only after its provider can
+// be recovered. Adoption of live mounts never uses this rollback path.
+func (w *HttpWorker) recordMount(imageURL, mountType, nydusImageURL, mountPoint string) error {
 	if w.mountStore == nil {
-		return
+		return nil
 	}
 	record := &MountRecord{
 		ImageURL:      imageURL,
@@ -680,8 +685,17 @@ func (w *HttpWorker) recordMount(imageURL, mountType, nydusImageURL, mountPoint 
 		MountPoint:    mountPoint,
 	}
 	if err := w.mountStore.Put(imageURL, record); err != nil {
-		logrus.Errorf("failed to record mount for %s: %v", imageURL, err)
+		// No record was published. Roll back through the known provider,
+		// never through a lookup that could identify an older mount.
+		var rollback error
+		if mountType == "nydus" {
+			_, rollback = w.UnmountNydus(&NydusUmountRequest{ImageURL: nydusImageURL})
+		} else {
+			rollback = w.ociMgr.UnmountImageWithContext(w.ctx, imageURL)
+		}
+		return errors.Join(fmt.Errorf("persist mount for %s: %w", imageURL, err), rollback)
 	}
+	return nil
 }
 
 func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {

@@ -48,6 +48,17 @@ func (m *managedMounts) acquire(ctx context.Context, owner string, request *OCIM
 			m.mu.Unlock()
 			return nil, errors.New("previous managed image release is incomplete")
 		}
+		// This image is locked, but retirement can fence this owner while
+		// we check the provider. Recheck the fence before publishing it.
+		m.mu.Unlock()
+		if err := CheckMountPolicy(ctx, m.service, request.ImageURL, image.response.MountPath); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if m.retired[owner] {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("managed collection is retired")
+		}
 		image.owners[owner] = true
 		copy := image.response
 		m.mu.Unlock()

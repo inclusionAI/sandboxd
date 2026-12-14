@@ -4,6 +4,7 @@
 package conversion
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -62,6 +63,93 @@ func TestRegistryAliases(t *testing.T) {
 	q.Close()
 	require.Empty(t, q.pending)
 	require.EqualValues(t, 1, posts.Load())
+}
+
+func TestQueueDeduplicatesRegistryCaseWithoutFoldingTags(t *testing.T) {
+	q := newTestQueueWithList(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		json.NewEncoder(w).Encode([]buildTask{{ID: "active", Status: "running", Image: testJob.target, ImageType: "nydus", Target: jobStage(testJob)}})
+	})
+	q.aliases = map[string]string{aliasHost: primaryHost}
+	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
+	upper := job{source: strings.Replace(testJob.source, primaryHost, strings.ToUpper(aliasHost), 1), target: strings.Replace(testJob.target, primaryHost, strings.ToUpper(aliasHost), 1)}
+	require.Equal(t, testJob, q.key(upper))
+	require.Equal(t, testRepo+":V1", q.canonical(strings.ToUpper(primaryHost)+"/team/runtime:V1"))
+	q.Enqueue(upper.source, upper.target, needed)
+	waitForSubmission(t, q, testJob)
+	q.Close()
+	got, _ := q.recent.Peek(testJob)
+	require.Equal(t, "active", got.id)
+	require.Equal(t, upper, got.job)
+}
+
+func TestDelayedWorkersYieldToNewDigest(t *testing.T) {
+	var clock, posts atomic.Int64
+	clock.Store(time.Now().Unix())
+	leases := &leaseStore{}
+	worker := func() *Queue {
+		q := newTestQueue(t, func(w http.ResponseWriter, r *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"id":"submitted","status":"succeeded"}`)
+		})
+		q.gate = &leaseGate{leases: leases, now: func() time.Time { return time.Unix(clock.Load(), 0) }}
+		require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
+		return q
+	}
+	// All old workers wake first. Neither their expired probes nor their
+	// retry timers may claim the destination once the source tag has moved.
+	var moved atomic.Bool
+	old := make([]*Queue, 4)
+	for i := range old {
+		old[i] = worker()
+		old[i].Enqueue(testJob.source, testJob.target, func(context.Context) (bool, error) { return !moved.Load(), nil })
+		waitForSubmission(t, old[i], testJob)
+	}
+	moved.Store(true)
+	latest := job{source: testRepo + "@sha256:" + strings.Repeat("b", 64), target: testJob.target}
+	fresh := worker()
+	fresh.Enqueue(latest.source, latest.target, needed)
+	due := waitForSubmission(t, fresh, latest)
+	require.EqualValues(t, 1, posts.Load())
+	version := leases.version
+	clock.Add(110)
+	for _, q := range old[1:] {
+		require.Nil(t, nextAttempt(t, q).check)
+	}
+	require.Equal(t, version, leases.version)
+	fresh.retryDue(due)
+	waitForSubmission(t, fresh, latest)
+	require.EqualValues(t, 2, posts.Load())
+}
+
+func TestLeaseRechecksUnderClaimAndYieldsUnusedWindow(t *testing.T) {
+	q := newTestQueue(t, func(http.ResponseWriter, *http.Request) { t.Error("obsolete submission") })
+	store := &leaseStore{}
+	q.gate = &leaseGate{leases: store, now: time.Now}
+	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
+	// Tag moves after preflight and before submission.
+	var checks int
+	j := recentTask{job: testJob, until: time.Now(), check: func(context.Context) (bool, error) {
+		checks++
+		return checks == 1, nil
+	}}
+	require.NoError(t, q.process(&j))
+	require.Equal(t, 2, checks)
+	require.Nil(t, j.check)
+	claim, err := q.gate.claim(t.Context(), testJob.target)
+	require.NoError(t, err)
+	require.NotNil(t, claim)
+	require.Empty(t, claim.Annotations[attemptsAnnotation])
+	// A delayed release after a reservation must fail its resourceVersion CAS.
+	stale := claim.DeepCopy()
+	_, _, err = q.gate.reserve(t.Context(), claim, jobStage(testJob), buildTask{})
+	require.NoError(t, err)
+	q.gate.expireUnused(t.Context(), stale)
+	busy, err := q.gate.claim(t.Context(), testJob.target)
+	require.NoError(t, err)
+	require.Nil(t, busy)
+	require.Contains(t, store.item.Annotations[attemptsAnnotation], jobStage(testJob))
 }
 
 func TestQueueImmediateDenialAndRemoteCooldown(t *testing.T) {

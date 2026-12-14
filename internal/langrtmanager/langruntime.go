@@ -47,7 +47,7 @@ func (lr *LanguageRuntime) IncRef() {
 	lr.refcnt += 1
 }
 
-func (lr *LanguageRuntime) DecRef() {
+func (lr *LanguageRuntime) DecRef() error {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 
@@ -55,10 +55,11 @@ func (lr *LanguageRuntime) DecRef() {
 
 	if lr.temporary && lr.refcnt == 0 {
 		logrus.Infof("Release language runtime %v.", lr.ID)
-		// release rootfs
-		lr.RootFS.DecRef()
+		err := lr.RootFS.DecRef()
 		lr.cleanupFunc()
+		return err
 	} else if lr.refcnt < 0 {
 		logrus.Warningf("Refcount %v < 0, leak happens.", lr.refcnt)
 	}
+	return nil
 }

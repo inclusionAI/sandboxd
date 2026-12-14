@@ -116,6 +116,22 @@ func leaseError(err error) error {
 	return errors.New("conversion lease request failed")
 }
 
+// expireUnused yields a claim that was never reserved for a POST. Keep
+// the retry budgets and holder intact. The resourceVersion of this exact
+// claim fences off later reservations and other holders. If the CAS fails,
+// leave the normal expiry in effect.
+func (g *leaseGate) expireUnused(ctx context.Context, lease *coordination.Lease) {
+	if lease == nil || lease.ResourceVersion == "" || lease.Spec.RenewTime == nil {
+		return
+	}
+	expired := lease.DeepCopy()
+	renew := metav1.NewMicroTime(lease.Spec.RenewTime.Add(-time.Duration(leaseSeconds) * time.Second))
+	expired.Spec.RenewTime = &renew
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, _ = g.leases.Update(ctx, expired, metav1.UpdateOptions{})
+}
+
 const (
 	attemptsAnnotation = "sandboxd.akernel.io/retry-budget"
 	maxAttempts        = 6

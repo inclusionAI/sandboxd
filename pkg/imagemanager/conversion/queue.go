@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -201,6 +202,7 @@ func (q *Queue) retryDue(now time.Time) {
 const pushCooldown = 30 * time.Minute
 
 var errPushDenied = errors.New("registry push denied, suspending conversion for repository")
+var errOversizedTask = errors.New("invalid BuildKit task response: exceeds size limit")
 
 func (q *Queue) run() {
 	ticker := time.NewTicker(time.Second)
@@ -260,6 +262,19 @@ func (j *recentTask) done() {
 	j.check = nil
 }
 
+func (j *recentTask) stillNeeded(parent context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	ok, err := j.check(ctx)
+	if err != nil || ctx.Err() != nil {
+		return false, errors.New("cannot verify registry state before conversion")
+	}
+	if !ok {
+		j.done()
+	}
+	return ok, nil
+}
+
 // An async POST may already return a terminal snapshot. Handle that
 // immediately, just as we do when polling an accepted build.
 func (j *recentTask) observe(task buildTask) error {
@@ -292,6 +307,12 @@ func (q *Queue) process(j *recentTask) error {
 			return err
 		}
 		task, err := q.do(req, http.StatusOK)
+		if errors.Is(err, errOversizedTask) {
+			// The daemon includes the full exporter error in its JSON.
+			// Keep the detail cap and require an exact match in the
+			// bounded task list before changing a known task's state.
+			task, err = q.lookupTasks(j.job, j.id)
+		}
 		if err != nil {
 			return err
 		}
@@ -312,6 +333,14 @@ func (q *Queue) process(j *recentTask) error {
 		}
 		q.gate = gate
 	}
+	// A herd of delayed workers for an old digest must not take turns
+	// holding the new digest's Lease. Initial requests already probed the
+	// Registry, so avoid a second round trip on every losing worker.
+	if q.gate != nil && !j.until.IsZero() {
+		if ok, err := j.stillNeeded(q.ctx); !ok {
+			return err
+		}
+	}
 	// Reserve enough of the 60-second Lease for the bounded POST even if
 	// registry or API work returns late after cancellation.
 	started := time.Now()
@@ -322,6 +351,7 @@ func (q *Queue) process(j *recentTask) error {
 	}
 	if q.gate != nil && lease == nil {
 		j.wait("")
+		j.until = j.until.Add(rand.N(15 * time.Second))
 		return nil
 	}
 	task, err := q.lookup(j.job)
@@ -349,16 +379,13 @@ func (q *Queue) process(j *recentTask) error {
 			return errPushDenied
 		}
 	}
-	ctx, cancel := context.WithTimeout(q.ctx, 10*time.Second)
-	ok, err := j.check(ctx)
-	timedOut := ctx.Err() != nil
-	cancel()
-	if err != nil || timedOut {
-		return errors.New("cannot verify registry state before conversion")
-	}
+	// Recheck under the claim even when a retry passed its preflight.
+	ok, err := j.stillNeeded(q.ctx)
 	if !ok {
-		j.done()
-		return nil
+		if q.gate != nil && err == nil {
+			q.gate.expireUnused(q.ctx, lease)
+		}
+		return err
 	}
 	if q.gate != nil {
 		delay, exhausted, err := q.gate.reserve(q.ctx, lease, jobStage(key), task)
@@ -484,8 +511,11 @@ func (q *Queue) do(req *http.Request, expected int) (buildTask, error) {
 	}
 	const maxResponseBytes = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if len(data) > maxResponseBytes {
+		return buildTask{}, errOversizedTask
+	}
 	var task buildTask
-	if err != nil || len(data) > maxResponseBytes || json.Unmarshal(data, &task) != nil || !validTaskID.MatchString(task.ID) {
+	if err != nil || json.Unmarshal(data, &task) != nil || !validTaskID.MatchString(task.ID) {
 		return buildTask{}, errors.New("invalid BuildKit task response")
 	}
 	return task, nil

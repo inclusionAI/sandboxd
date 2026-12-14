@@ -32,6 +32,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 
+	"github.com/inclusionAI/sandboxd/internal/contextlock"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imgcgroup"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/registryauth"
@@ -219,7 +220,8 @@ type DaemonInfo struct {
 
 type Daemon struct {
 	chunkDBSize string // Node configuration, also injected when recovering saved daemons.
-	mu          sync.Mutex
+	mu          contextlock.RWMutex
+	retired     bool // Guarded by mu. Stale pointers may not touch a replacement daemon.
 	ctx         context.Context
 	meta        DaemonMeta
 	binPath     string
@@ -319,18 +321,27 @@ func (d *Daemon) stageBlobs(ctx context.Context) error {
 }
 
 func (d *Daemon) Env() []string {
-	return d.meta.Env
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return append([]string(nil), d.meta.Env...)
 }
 
 func (d *Daemon) ImageProcess() *imageconfig.Process {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return imageconfig.Clone(d.meta.ImageProcess)
 }
 
 // ResolveImageProcess returns cached image process metadata or upgrades daemon
 // metadata created by an older sandboxd release on demand.
 func (d *Daemon) ResolveImageProcess(ctx context.Context) (*imageconfig.Process, error) {
-	d.mu.Lock()
+	if err := d.mu.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer d.mu.Unlock()
+	if d.retired {
+		return nil, os.ErrNotExist
+	}
 	if d.meta.SourceType != "nydus" {
 		return nil, fmt.Errorf("daemon %s is not backed by a Nydus image", d.meta.ID)
 	}
@@ -364,6 +375,8 @@ func (d *Daemon) ResolveImageProcess(ctx context.Context) (*imageconfig.Process,
 // BootstrapPath returns the local Nydus bootstrap that defines the mounted
 // filesystem content. Callers use it only after Mount has completed.
 func (d *Daemon) BootstrapPath() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.meta.BootstrapPath
 }
 
@@ -490,19 +503,21 @@ func (d *Daemon) watch(stopChan chan struct{}, kickStop *Stopper) {
 		// Set watcherActive to false before remount
 		// remount will call startWatch() which sets it back to true
 		d.watcherActive.Store(false)
-		if d.shouldRemount() {
+		if d.ctx.Err() == nil && d.shouldRemount() {
 			go d.remount()
 		}
 	}()
 
 	for {
 		select {
+		case <-d.ctx.Done():
+			return
 		case <-ticker.C:
 			if !d.tick() {
 				return
 			}
 		case <-kickStop.Done():
-			for d.IsAlive() {
+			for d.ctx.Err() == nil && d.IsAlive() {
 				time.Sleep(10 * time.Millisecond)
 			}
 			return
@@ -519,7 +534,6 @@ func (d *Daemon) remount() {
 		return
 	}
 	logrus.WithFields(d.daemonLogFields()).Info("try remount daemon")
-	os.Remove(d.meta.PidFilePath)
 	if err := d.mount(false); err != nil {
 		logrus.WithFields(d.daemonLogFields()).WithError(err).Error("failed to remount daemon")
 	}
@@ -597,6 +611,13 @@ func (d *Daemon) Mount() error {
 // MountContext ties preparation to its owner. A failed/canceled acquire joins
 // its preparation and rolls back any daemon before returning to the caller.
 func (d *Daemon) MountContext(ctx context.Context) error {
+	_, _, err := d.mountContext(ctx, true)
+	return err
+}
+
+// MountImageContext snapshots the process metadata before releasing the
+// mount lock. An automatic remount or lazy config upgrade may change it.
+func (d *Daemon) MountImageContext(ctx context.Context) ([]string, *imageconfig.Process, error) {
 	return d.mountContext(ctx, true)
 }
 
@@ -606,22 +627,34 @@ func (d *Daemon) MountContext(ctx context.Context) error {
 // rejected if the daemon was explicitly unmounted, closing the race window between remount()
 // checking the flag and acquiring the lock.
 func (d *Daemon) mount(userInitiated bool) error {
-	return d.mountContext(d.ctx, userInitiated)
+	_, _, err := d.mountContext(d.ctx, userInitiated)
+	return err
 }
 
-func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error {
+func (d *Daemon) mountContext(parent context.Context, userInitiated bool) ([]string, *imageconfig.Process, error) {
 	if err := parent.Err(); err != nil {
-		return err
+		return nil, nil, err
 	}
 	// Start timing operation
 	timing, _ := StartTimedOperation(parent, "daemon.Mount", d.meta.ID)
 	defer timing.End()
 	logrus.WithFields(d.daemonLogFields()).Info("daemon mount path started")
 
-	d.mu.Lock()
+	// Include time spent waiting on a concurrent remount in the request
+	// budget. A canceled waiter owns nothing and must not undo the owner.
+	ctx, cancel := context.WithTimeout(parent, daemonMountTimeout)
+	defer cancel()
+	stop := context.AfterFunc(d.ctx, cancel)
+	defer stop()
+	if err := d.mu.LockContext(ctx); err != nil {
+		return nil, nil, err
+	}
 	defer d.mu.Unlock()
-	if err := parent.Err(); err != nil {
-		return err
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if d.retired {
+		return nil, nil, os.ErrNotExist
 	}
 
 	// Clear mountFailed: a new mount attempt supersedes any prior timeout.
@@ -635,7 +668,7 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 		// Auto-remount: recheck under lock to close the race with Unmount()
 		if d.userStopped.Load() {
 			logrus.WithFields(d.daemonLogFields()).Info("skip mount: daemon was explicitly unmounted")
-			return fmt.Errorf("daemon %s was explicitly unmounted, skip auto-remount", d.meta.ID)
+			return nil, nil, fmt.Errorf("daemon %s was explicitly unmounted, skip auto-remount", d.meta.ID)
 		}
 	}
 
@@ -646,7 +679,7 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 	// Fast path: if already running and alive, return immediately
 	if state == DaemonStateRunning && isAlive {
 		logrus.WithFields(d.daemonLogFields()).Info("daemon already mounted")
-		return nil
+		return append([]string(nil), d.meta.Env...), imageconfig.Clone(d.meta.ImageProcess), nil
 	}
 	if d.stagedNydus() {
 		// Staging may replace damaged blobs. A missing/stale PID alone does
@@ -654,19 +687,19 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 		// before entering the rollback path that would unmount the daemon.
 		mounted, err := isMountPoint(d.MountPoint())
 		if err != nil {
-			return fmt.Errorf("verify inactive Nydus mount: %w", err)
+			return nil, nil, fmt.Errorf("verify inactive Nydus mount: %w", err)
 		}
 		if isAlive || mounted {
-			return errors.New("cannot stage Nydus blobs for an active mount")
+			return nil, nil, errors.New("cannot stage Nydus blobs for an active mount")
 		}
 	}
 
 	// One bounded owner covers bootstrap, launcher and readiness. No background
 	// operation may outlive an unsuccessful acquire and mount after GC sees failure.
-	ctx, cancel := context.WithTimeout(parent, daemonMountTimeout)
-	defer cancel()
-	stop := context.AfterFunc(d.ctx, cancel)
-	defer stop()
+	if !userInitiated && !isAlive {
+		// Never let a late watcher remove a newer daemon's PID.
+		_ = os.Remove(d.meta.PidFilePath)
+	}
 	d.setState(DaemonStateMounting)
 	done := make(chan struct{})
 	go func() { defer close(done); d.startDaemonProcessContext(ctx) }()
@@ -685,16 +718,16 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 		cleanupErr := d.unmountLocked()
 		err = errors.Join(fmt.Errorf("daemon %s preparation canceled: %w", d.meta.ID, err), cleanupErr)
 		timing.Fail(err)
-		return err
+		return nil, nil, err
 	}
 	if d.getState() != DaemonStateRunning {
 		err := fmt.Errorf("daemon %s failed to start", d.meta.ID)
 		timing.Fail(err)
-		return errors.Join(err, d.unmountLocked())
+		return nil, nil, errors.Join(err, d.unmountLocked())
 	}
 	timing.Stage("wait_daemon_running", time.Since(checkStart))
 	logrus.WithFields(d.daemonLogFields()).Info("daemon mount path completed")
-	return nil
+	return append([]string(nil), d.meta.Env...), imageconfig.Clone(d.meta.ImageProcess), nil
 }
 
 // startDaemonProcess starts the daemon process in background
@@ -989,6 +1022,9 @@ func (d *Daemon) cleanMountPoint() error {
 func (d *Daemon) Unmount() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.retired {
+		return nil
+	}
 	return d.unmountLocked()
 }
 
@@ -999,7 +1035,7 @@ func (d *Daemon) Unmount() error {
 func (d *Daemon) unmountForGC() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.mountFailed.Load() {
+	if d.retired || !d.mountFailed.Load() {
 		logrus.WithFields(d.daemonLogFields()).Info("gc: abort unmount, new mount cleared mountFailed")
 		return false
 	}

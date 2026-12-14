@@ -2151,3 +2151,26 @@ func newTestManager(t *testing.T) *Manager {
 	})
 	return mgr
 }
+
+func TestClosePreservingMountsKeepsRecoveredOverlay(t *testing.T) {
+	mgr := newTestManager(t)
+	const image = "registry.example/root:v1"
+	path := filepath.Join(mgr.mountsDir, "active")
+	mgr.setContainer(image, &ContainerInfo{ImageURL: image, MountPath: path})
+	if err := mgr.store.putMount(&OciMountRecord{ImageURL: image, MountPath: path}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.unmountFn = func(string) error { t.Fatal("abort must not detach an adopted root"); return nil }
+	if err := mgr.ClosePreservingMounts(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openMetadataStore(filepath.Join(mgr.root, "metadata.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.close()
+	rec, err := db.getMount(image)
+	if err != nil || rec == nil || rec.MountPath != path {
+		t.Fatalf("adopted mount not preserved: record=%+v err=%v", rec, err)
+	}
+}

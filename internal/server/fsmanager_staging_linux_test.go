@@ -44,12 +44,13 @@ func TestStagedNydusIntegration(t *testing.T) {
 	}
 	require.NotEmpty(t, os.Getenv("DISTILL_FS_BINARY"))
 	require.NotEmpty(t, os.Getenv("NYDUS_IMAGE_BINARY"))
-	t.Run("first read with registry offline", func(t *testing.T) { verifyStagedRoot(t, false, false) })
-	t.Run("unavailable blob falls back before start", func(t *testing.T) { verifyStagedRoot(t, true, false) })
-	t.Run("legacy lazy mount survives policy upgrade", func(t *testing.T) { verifyStagedRoot(t, false, true) })
+	t.Run("first read with registry offline", func(t *testing.T) { verifyStagedRoot(t, false, "") })
+	t.Run("unavailable blob falls back before start", func(t *testing.T) { verifyStagedRoot(t, true, "") })
+	t.Run("legacy lazy mount survives policy upgrade", func(t *testing.T) { verifyStagedRoot(t, false, "staging") })
+	t.Run("legacy lazy mount survives suffix removal", func(t *testing.T) { verifyStagedRoot(t, false, "suffix") })
 }
 
-func verifyStagedRoot(t *testing.T, denyBlob, legacy bool) {
+func verifyStagedRoot(t *testing.T, denyBlob bool, legacy string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -128,8 +129,8 @@ func verifyStagedRoot(t *testing.T, denyBlob, legacy bool) {
 		Manager: manager, OCIManager: ociMgr, NydusClient: nydusClient,
 		NydusSuffix: conversion.NydusSuffix, DBPath: filepath.Join(dir, "mounts.db"),
 	}
-	if legacy {
-		verifyLegacyMount(t, workerConfig, tag.Name(), ntag.Name(), payload)
+	if legacy != "" {
+		verifyLegacyMount(t, workerConfig, tag.Name(), ntag.Name(), payload, legacy == "suffix")
 		return
 	}
 	worker, err := api.NewHttpWorker(workerConfig)
@@ -151,6 +152,14 @@ func verifyStagedRoot(t *testing.T, denyBlob, legacy bool) {
 	require.NoError(t, err)
 	require.Equal(t, tag.Context().Digest(digest.String()).Name(), f.source.GetImageUrl())
 	reg.Close()
+	// Adopt the exact digest with no available Registry, and ensure a
+	// second local owner can release it without affecting the first.
+	recovered, ref, err := api.RecoveryReference(ctx, fs.oci.svc, f.source.GetImageUrl())
+	require.NoError(t, err)
+	response, err := fs.oci.svc.MountOCI(recovered, &api.OCIMountRequest{ImageURL: ref})
+	require.NoError(t, err)
+	require.Equal(t, f.RootfsPath(), response.MountPath)
+	require.NoError(t, fs.oci.svc.UmountOCI(&api.OCIUmountRequest{ImageURL: ref}))
 	data, err := os.ReadFile(filepath.Join(f.RootfsPath(), "offline"))
 	require.NoError(t, err)
 	require.Equal(t, payload, string(data))
@@ -159,7 +168,7 @@ func verifyStagedRoot(t *testing.T, denyBlob, legacy bool) {
 // Model the old mount-store layout with an already running lazy daemon.
 // Reopen the worker's state with staging enabled and require the original
 // mount to survive the first of two releases.
-func verifyLegacyMount(t *testing.T, cfg *api.HttpWorkerConfig, tag, physical, payload string) {
+func verifyLegacyMount(t *testing.T, cfg *api.HttpWorkerConfig, tag, physical, payload string, removeSuffix bool) {
 	t.Helper()
 	before, err := api.NewHttpWorker(cfg)
 	require.NoError(t, err)
@@ -170,6 +179,9 @@ func verifyLegacyMount(t *testing.T, cfg *api.HttpWorkerConfig, tag, physical, p
 	require.NoError(t, err)
 	require.NoError(t, store.Put(tag, &api.MountRecord{ImageURL: tag, MountType: "nydus", NydusImageURL: physical, MountPoint: info.MountPoint}))
 	require.NoError(t, store.Close())
+	if removeSuffix {
+		cfg.NydusSuffix = ""
+	}
 	worker, err := api.NewHttpWorker(cfg)
 	require.NoError(t, err)
 	defer worker.Close()

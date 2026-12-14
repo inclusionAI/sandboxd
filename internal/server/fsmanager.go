@@ -40,15 +40,15 @@ type fsManager struct {
 	s3       *s3MountManager
 	oci      *ociMountManager
 
-	mu                   sync.Mutex
-	sandboxRootfs        map[string]*langrtmanager.LanguageRuntime
-	sandboxS3Mount       map[string][]*runtime.S3Config
-	sandboxOCIMount      map[string][]string
-	sandboxState         map[string]sandboxFSState
-	pendingVolumeCleanup map[string][]string
-	releaseLocks         keyedlock.Locks
-	store                store.DbStore
-	persistMu            sync.Mutex
+	mu              sync.Mutex
+	sandboxRootfs   map[string]*langrtmanager.LanguageRuntime
+	sandboxS3Mount  map[string][]*runtime.S3Config
+	sandboxOCIMount map[string][]string
+	sandboxState    map[string]sandboxFSState
+	pendingCleanup  map[string]fsCleanup
+	releaseLocks    keyedlock.Locks
+	store           store.DbStore
+	persistMu       sync.Mutex
 }
 
 type preparedFS struct {
@@ -60,10 +60,18 @@ type preparedFS struct {
 	oci     []string
 }
 
+// A failed detach has already dropped its reference. Retries can only
+// finish an unowned mount, never decrement a newly created owner's reference.
+type fsCleanup struct {
+	root    string
+	volumes []string
+}
+
 type sandboxFSState struct {
-	Rootfs []byte              `json:"rootfs,omitempty"`
-	S3     []*runtime.S3Config `json:"s3,omitempty"`
-	OCI    []string            `json:"oci,omitempty"`
+	Releasing bool                `json:"releasing,omitempty"`
+	Rootfs    []byte              `json:"rootfs,omitempty"`
+	S3        []*runtime.S3Config `json:"s3,omitempty"`
+	OCI       []string            `json:"oci,omitempty"`
 }
 
 type storedSandboxFSStates struct {
@@ -79,16 +87,16 @@ func newFSManager(imgSvc imageapi.Service, stores ...store.DbStore) *fsManager {
 	}
 	resolver, _ := imgSvc.(imageapi.RootfsResolver)
 	return &fsManager{
-		resolver:             resolver,
-		rootfs:               langrtmanager.NewLanguageRuntimeManager(langrtmanager.NewDefaultMounter(imgSvc)),
-		s3:                   s3Mgr,
-		oci:                  ociMgr,
-		sandboxRootfs:        make(map[string]*langrtmanager.LanguageRuntime),
-		sandboxS3Mount:       make(map[string][]*runtime.S3Config),
-		sandboxOCIMount:      make(map[string][]string),
-		sandboxState:         make(map[string]sandboxFSState),
-		pendingVolumeCleanup: make(map[string][]string),
-		store:                stateStore,
+		resolver:        resolver,
+		rootfs:          langrtmanager.NewLanguageRuntimeManager(langrtmanager.NewDefaultMounter(imgSvc)),
+		s3:              s3Mgr,
+		oci:             ociMgr,
+		sandboxRootfs:   make(map[string]*langrtmanager.LanguageRuntime),
+		sandboxS3Mount:  make(map[string][]*runtime.S3Config),
+		sandboxOCIMount: make(map[string][]string),
+		sandboxState:    make(map[string]sandboxFSState),
+		pendingCleanup:  make(map[string]fsCleanup),
+		store:           stateStore,
 	}
 }
 
@@ -270,6 +278,8 @@ func (m *fsManager) Commit(sandboxID string, prepared *preparedFS) error {
 		return fmt.Errorf("encode filesystem state for sandbox %s: %w", sandboxID, err)
 	}
 
+	unlock, _ := m.releaseLocks.Acquire(context.Background(), sandboxID)
+	defer unlock()
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	m.mu.Lock()
@@ -304,26 +314,18 @@ func (m *fsManager) Release(sandboxID string) error {
 
 func (m *fsManager) Shutdown() {
 	m.mu.Lock()
-	rootfsRefs := make([]*langrtmanager.LanguageRuntime, 0, len(m.sandboxRootfs))
-	for _, rootfs := range m.sandboxRootfs {
-		rootfsRefs = append(rootfsRefs, rootfs)
+	ids := make([]string, 0, len(m.sandboxState))
+	for id := range m.sandboxState {
+		ids = append(ids, id)
 	}
-	m.sandboxRootfs = make(map[string]*langrtmanager.LanguageRuntime)
-	m.sandboxS3Mount = make(map[string][]*runtime.S3Config)
-	m.sandboxOCIMount = make(map[string][]string)
-	m.sandboxState = make(map[string]sandboxFSState)
 	m.mu.Unlock()
-
-	for _, rootfs := range rootfsRefs {
-		if rootfs != nil {
-			rootfs.DecRef()
+	for _, id := range ids {
+		if err := m.Release(id); err != nil {
+			logrus.WithError(err).Warnf("retaining incomplete filesystem cleanup for %s", id)
 		}
 	}
 	m.s3.cleanupAllS3Unmounts()
 	m.oci.cleanupAllOciUnmounts()
-	if err := m.persistState(); err != nil {
-		logrus.Warnf("persist filesystem shutdown state: %v", err)
-	}
 }
 
 func stateFromPrepared(prepared *preparedFS) (sandboxFSState, error) {
@@ -355,9 +357,10 @@ func cloneS3Configs(configs []*runtime.S3Config) []*runtime.S3Config {
 
 func cloneFSState(state sandboxFSState) sandboxFSState {
 	return sandboxFSState{
-		Rootfs: append([]byte(nil), state.Rootfs...),
-		S3:     cloneS3Configs(state.S3),
-		OCI:    append([]string(nil), state.OCI...),
+		Releasing: state.Releasing,
+		Rootfs:    append([]byte(nil), state.Rootfs...),
+		S3:        cloneS3Configs(state.S3),
+		OCI:       append([]string(nil), state.OCI...),
 	}
 }
 
@@ -391,30 +394,30 @@ func (m *fsManager) persistCurrentState() error {
 	return nil
 }
 
-// Restore rebuilds rootfs and additional-mount references after sandboxd
-// restarts in the same pod. State belonging to sandboxes that no longer exist
-// is re-acquired and immediately released so the underlying mount is cleaned.
+// Restore is the recovery path for callers without managed collections.
 func (m *fsManager) Restore(sandboxExists func(string) bool) error {
-	if m.store == nil {
-		return nil
-	}
-	data, err := m.store.LoadRaw(config.SandboxFSStateBucket)
-	if err != nil {
-		if errord.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("load sandbox filesystem state: %w", err)
-	}
+	return m.restoreWithManaged(sandboxExists, nil)
+}
 
+// Reestablish all ordinary and managed owners before releasing even one
+// orphan. The callback must also run on nodes without ordinary sandbox state.
+func (m *fsManager) restoreWithManaged(sandboxExists func(string) bool, recoverManaged func() error) error {
 	var stored storedSandboxFSStates
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return fmt.Errorf("decode sandbox filesystem state: %w", err)
+	if m.store != nil {
+		data, err := m.store.LoadRaw(config.SandboxFSStateBucket)
+		if err != nil {
+			if !errord.IsNotFound(err) {
+				return fmt.Errorf("load sandbox filesystem state: %w", err)
+			}
+		} else if err := json.Unmarshal(data, &stored); err != nil {
+			return fmt.Errorf("decode sandbox filesystem state: %w", err)
+		}
 	}
 	ids := make([]string, 0, len(stored.Items))
 	orphaned := make(map[string]bool, len(stored.Items))
 	for sandboxID := range stored.Items {
 		ids = append(ids, sandboxID)
-		orphaned[sandboxID] = sandboxExists != nil && !sandboxExists(sandboxID)
+		orphaned[sandboxID] = stored.Items[sandboxID].Releasing || (sandboxExists != nil && !sandboxExists(sandboxID))
 	}
 	// Restore live sandboxes first so shared mount references exist before
 	// orphan state is reacquired and released. Otherwise an orphan sorted first
@@ -431,20 +434,27 @@ func (m *fsManager) Restore(sandboxExists func(string) bool) error {
 	// one too early would remove the second one's only recovery identity.
 	for _, sandboxID := range ids {
 		state := cloneFSState(stored.Items[sandboxID])
+		state.Releasing = orphaned[sandboxID]
 		if err := m.restoreSandbox(sandboxID, state, orphaned[sandboxID]); err != nil {
 			return fmt.Errorf("sandbox %s: %w", sandboxID, err)
 		}
 	}
-	var releaseErrors []error
+	if recoverManaged != nil {
+		if err := recoverManaged(); err != nil {
+			return fmt.Errorf("recover managed image leases: %w", err)
+		}
+	}
 	for _, sandboxID := range ids {
 		if orphaned[sandboxID] {
 			if err := m.release(sandboxID, false); err != nil {
-				releaseErrors = append(releaseErrors, err)
+				// All live owners are registered. A busy unowned overlay is
+				// cleanup work, not a reason to repeatedly abort startup.
+				logrus.WithError(err).WithField("sandbox_id", sandboxID).Warn("orphan filesystem cleanup deferred")
 			}
 		}
 	}
-	if len(releaseErrors) > 0 {
-		return errors.Join(releaseErrors...)
+	if len(stored.Items) == 0 {
+		return nil
 	}
 	return m.persistState()
 }
@@ -463,31 +473,38 @@ func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState, orpha
 	prepared := &preparedFS{manager: m, source: rootfs}
 	ctx := context.Background()
 	var err error
+	recoverRef := imageapi.RecoveryReference
+	if orphan {
+		// Never create an OSS daemon or pull an orphan image. Unclaimed
+		// distill-fs daemons are reconciled after all live owners are known.
+		recoverRef = imageapi.OrphanRecoveryReference
+	}
 	if rootfs.Type == runtime.RootfsSrcType_IMAGE {
 		var ref string
-		ctx, ref, err = imageapi.RecoveryReference(ctx, m.oci.svc, rootfs.GetImageUrl())
+		ctx, ref, err = recoverRef(ctx, m.oci.svc, rootfs.GetImageUrl())
 		if err == nil {
 			rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: ref}
 		}
 	}
-	if err == nil {
+	if err == nil && (!orphan || rootfs.Type == runtime.RootfsSrcType_IMAGE) {
 		prepared.rootfs, err = m.rootfs.AddLangRuntimeWithContext(ctx, &runtime.StartRequest{SandboxID: sandboxID, Rootfs: rootfs}, true)
 	}
-	if err != nil {
-		if !orphan || !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("restore rootfs: %w", err)
-		}
-	} else {
+	if err != nil && (!orphan || !errors.Is(err, os.ErrNotExist)) {
+		return fmt.Errorf("restore rootfs: %w", err)
+	}
+	if prepared.rootfs != nil {
 		prepared.rootfs.IncRef()
 	}
-	for _, cfg := range state.S3 {
-		if _, err := m.s3.mountS3(cfg); err != nil {
-			return fmt.Errorf("restore S3 mount: %w", err)
+	if !orphan {
+		for _, cfg := range state.S3 {
+			if _, err := m.s3.mountS3(cfg); err != nil {
+				return fmt.Errorf("restore S3 mount: %w", err)
+			}
+			prepared.s3 = append(prepared.s3, cfg)
 		}
-		prepared.s3 = append(prepared.s3, cfg)
 	}
 	for _, imageURL := range state.OCI {
-		volumeCtx, ref, err := imageapi.RecoveryReference(context.Background(), m.oci.svc, imageURL)
+		volumeCtx, ref, err := recoverRef(context.Background(), m.oci.svc, imageURL)
 		if err == nil {
 			_, err = m.oci.mountOCIWithContext(volumeCtx, ref)
 		}
@@ -500,6 +517,14 @@ func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState, orpha
 		prepared.oci = append(prepared.oci, ref)
 	}
 
+	if !orphan {
+		// Persist the physical root and volume keys before accepting starts.
+		// A later OCI start can legitimately reuse a recovered legacy tag.
+		state, err = stateFromPrepared(prepared)
+		if err != nil {
+			return fmt.Errorf("encode recovered filesystem state: %w", err)
+		}
+	}
 	m.mu.Lock()
 	m.sandboxRootfs[sandboxID] = prepared.rootfs
 	m.sandboxS3Mount[sandboxID] = cloneS3Configs(prepared.s3)
@@ -509,80 +534,150 @@ func (m *fsManager) restoreSandbox(sandboxID string, state sandboxFSState, orpha
 	return nil
 }
 
+// markReleasing writes intent before dropping any references. A crash after
+// detach can leave the runtime's metadata until Delete is retried. Recovery
+// must treat the ledger entry as cleanup-only even if that metadata survives.
+func (m *fsManager) markReleasing(id string) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.Lock()
+	state, exists := m.sandboxState[id]
+	if !exists || state.Releasing {
+		m.mu.Unlock()
+		return nil
+	}
+	state.Releasing = true
+	m.sandboxState[id] = state
+	m.mu.Unlock()
+	if err := m.persistCurrentState(); err != nil {
+		m.mu.Lock()
+		state.Releasing = false
+		m.sandboxState[id] = state
+		m.mu.Unlock()
+		return fmt.Errorf("persist filesystem release intent for sandbox %s: %w", id, err)
+	}
+	return nil
+}
+
+func (m *fsManager) finishRelease(id string, persist bool) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.Lock()
+	state, exists := m.sandboxState[id]
+	delete(m.sandboxState, id)
+	delete(m.pendingCleanup, id)
+	m.mu.Unlock()
+	if !persist || !exists {
+		return nil
+	}
+	if err := m.persistCurrentState(); err != nil {
+		// Only retry the ledger update. The references are already gone.
+		m.mu.Lock()
+		m.sandboxState[id] = state
+		m.mu.Unlock()
+		return fmt.Errorf("persist released filesystem state for sandbox %s: %w", id, err)
+	}
+	return nil
+}
+
 func (m *fsManager) release(sandboxID string, persist bool) error {
 	if sandboxID == "" {
 		return nil
 	}
-
 	unlock, _ := m.releaseLocks.Acquire(context.Background(), sandboxID)
 	defer unlock()
-	m.persistMu.Lock()
+	return m.releaseLocked(context.Background(), sandboxID, persist)
+}
+
+// retryReleases only processes recorded cleanup work. The same ID may have
+// been reused after the snapshot, so recheck intent under its lifecycle lock.
+func (m *fsManager) retryReleases(ctx context.Context) {
 	m.mu.Lock()
-	pending := m.pendingVolumeCleanup[sandboxID]
+	var ids []string
+	for id, state := range m.sandboxState {
+		if state.Releasing {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		unlock, err := m.releaseLocks.Acquire(ctx, id)
+		if err != nil {
+			return
+		}
+		m.mu.Lock()
+		releasing := m.sandboxState[id].Releasing
+		m.mu.Unlock()
+		if releasing {
+			if err := m.releaseLocked(ctx, id, true); err != nil {
+				logrus.WithError(err).WithField("sandbox_id", id).Warn("filesystem cleanup deferred")
+			}
+		}
+		unlock()
+	}
+	// Canceled prepares and failed commits have no durable sandbox ID.
+	// The lower service retains their unowned mounts until cleanup succeeds.
+	if err := m.oci.retryUnowned(ctx); err != nil {
+		logrus.WithError(err).Warn("uncommitted image cleanup deferred")
+	}
+}
+
+func (m *fsManager) releaseLocked(ctx context.Context, sandboxID string, persist bool) error {
+	if persist {
+		if err := m.markReleasing(sandboxID); err != nil {
+			return err
+		}
+	}
+
+	m.mu.Lock()
+	pending := m.pendingCleanup[sandboxID]
 	rootfs := m.sandboxRootfs[sandboxID]
-	s3Configs := append([]*runtime.S3Config(nil), m.sandboxS3Mount[sandboxID]...)
-	ociURLs := append([]string(nil), m.sandboxOCIMount[sandboxID]...)
-	state, stateExists := m.sandboxState[sandboxID]
+	s3Configs := m.sandboxS3Mount[sandboxID]
+	ociURLs := m.sandboxOCIMount[sandboxID]
 	delete(m.sandboxRootfs, sandboxID)
 	delete(m.sandboxS3Mount, sandboxID)
 	delete(m.sandboxOCIMount, sandboxID)
-	delete(m.sandboxState, sandboxID)
 	m.mu.Unlock()
-	if persist {
-		if err := m.persistCurrentState(); err != nil {
-			m.mu.Lock()
-			if rootfs != nil {
-				m.sandboxRootfs[sandboxID] = rootfs
-			}
-			if len(s3Configs) > 0 {
-				m.sandboxS3Mount[sandboxID] = s3Configs
-			}
-			if len(ociURLs) > 0 {
-				m.sandboxOCIMount[sandboxID] = ociURLs
-			}
-			if stateExists {
-				m.sandboxState[sandboxID] = state
-			}
-			m.mu.Unlock()
-			m.persistMu.Unlock()
-			return fmt.Errorf("persist released filesystem state for sandbox %s: %w", sandboxID, err)
-		}
-	}
-	m.persistMu.Unlock()
 
+	var failed fsCleanup
+	var failures []error
 	if rootfs != nil {
-		rootfs.DecRef()
+		if err := rootfs.DecRef(); err != nil {
+			if image := rootfs.RootFS.Config().ImageUrl; image != "" {
+				failed.root = image
+				failures = append(failures, fmt.Errorf("release rootfs %s: %w", image, err))
+			}
+		}
+	} else if pending.root != "" {
+		if err := m.oci.cleanupPending(ctx, pending.root); err != nil {
+			failed.root = pending.root
+			failures = append(failures, fmt.Errorf("retry rootfs release %s: %w", pending.root, err))
+		}
 	}
 	for _, cfg := range s3Configs {
 		if err := m.s3.unmountS3(cfg); err != nil {
 			logrus.Warnf("failed to unmount S3 for sandbox %s: %v", sandboxID, err)
 		}
 	}
-	var failed []string
-	var failures []error
 	release := func(image string, retryOnly bool) {
-		if err := m.oci.releaseOCI(image, retryOnly); err != nil {
-			failed = append(failed, image)
+		if err := m.oci.releaseOCI(ctx, image, retryOnly); err != nil {
+			failed.volumes = append(failed.volumes, image)
 			failures = append(failures, fmt.Errorf("release volume %s: %w", image, err))
 		}
 	}
-	for _, image := range pending {
+	for _, image := range pending.volumes {
 		release(image, true)
 	}
 	for _, image := range ociURLs {
 		release(image, false)
 	}
-	m.mu.Lock()
-	if len(failed) > 0 {
-		if m.pendingVolumeCleanup == nil {
-			m.pendingVolumeCleanup = make(map[string][]string)
-		}
-		m.pendingVolumeCleanup[sandboxID] = failed
-	} else {
-		delete(m.pendingVolumeCleanup, sandboxID)
+	if len(failures) > 0 {
+		m.mu.Lock()
+		m.pendingCleanup[sandboxID] = failed
+		m.mu.Unlock()
+		return errors.Join(failures...)
 	}
-	m.mu.Unlock()
-	return errors.Join(failures...)
+	return m.finishRelease(sandboxID, persist)
 }
 
 func (p *preparedFS) RootfsPath() string {

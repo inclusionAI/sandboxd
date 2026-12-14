@@ -94,9 +94,12 @@ func TestLookupDoesNotTreatAmbiguityAsAbsence(t *testing.T) {
 func TestPushDenied(t *testing.T) {
 	for _, message := range []string{
 		"failed to push registry/app:v1: 403 Forbidden",
+		"failed to push registry.example/team/app:denied: denied: write access denied",
+		"failed to push registry.example/team/forbidden:v1: authorization failed.",
 		"push access denied, repository does not exist or may require authorization",
 		"failed to push: insufficient_scope: authorization failed",
 		"unauthorized: action: push",
+		`{"action":"push","error":"insufficient_scope"}`,
 		"unexpected status from PUT request to https://reg/v2/team/app/manifests/v1: 403 Forbidden",
 		"POST https://reg/v2/team/app/blobs/uploads/: 401 Unauthorized",
 	} {
@@ -107,7 +110,39 @@ func TestPushDenied(t *testing.T) {
 		"pull access denied for registry/push:v1", "failed to authorize: 401 Unauthorized",
 		"failed to push: 500 Internal Server Error",
 		"unexpected status from GET request to https://reg/v2/team/app/manifests/v1: 403 Forbidden",
+		"failed to resolve source metadata for reg/team/base:push: unexpected status from GET request to https://reg/v2/auth: 403 Forbidden",
+		"reg/team/action:push: failed to authorize: 403 Forbidden",
+		"failed to resolve source metadata for action:push: unexpected status from GET request to https://reg/v2/auth: 403 Forbidden",
+		"failed to push registry.example/team/app:denied: 503 Service Unavailable",
+		"failed to push registry.example/team/forbidden:v1: connection reset by peer",
+		"error pushing forbidden.example/team/runtime:unauthorized: connection reset by peer",
+		"POST https://reg/v2/team/denied/blobs/uploads/: 503 Service Unavailable",
+		"failed to push registry.example/team/image: insufficient_scope_mismatch",
 	} {
 		require.False(t, pushDenied(message), message)
 	}
+}
+
+func TestOversizedTaskFallbackRequiresExactIdentity(t *testing.T) {
+	known := buildTask{ID: "known", Image: testJob.target, Target: jobStage(testJob), ImageType: "nydus", Status: "failed"}
+	other := known
+	other.ID = "other"
+	other.Status = "running"
+	wrongStage := known
+	wrongStage.Target = "different"
+	routed := known
+	routed.RoutedTarget = "other.example/team/runtime:v1"
+	for _, list := range [][]buildTask{{other}, {known, known}, {wrongStage}, {routed}} {
+		raw, err := json.Marshal(list)
+		require.NoError(t, err)
+		_, err = lookupQueue(t, 200, string(raw)).lookupTasks(testJob, known.ID)
+		require.Error(t, err)
+	}
+	raw, err := json.Marshal([]buildTask{other, known})
+	require.NoError(t, err)
+	got, err := lookupQueue(t, 200, string(raw)).lookupTasks(testJob, known.ID)
+	require.NoError(t, err)
+	require.Equal(t, known, got)
+	_, err = lookupQueue(t, 200, string(raw)+" trailing").lookupTasks(testJob, known.ID)
+	require.Error(t, err)
 }

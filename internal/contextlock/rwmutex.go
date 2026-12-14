@@ -42,6 +42,10 @@ func (m *RWMutex) Lock() {
 	_ = m.LockContext(context.Background())
 }
 
+func (m *RWMutex) TryLock() bool {
+	return m.semaphore().TryAcquire(math.MaxInt64)
+}
+
 func (m *RWMutex) LockContext(ctx context.Context) error {
 	return m.semaphore().Acquire(ctx, math.MaxInt64)
 }

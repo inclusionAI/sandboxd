@@ -65,15 +65,16 @@ type Config struct {
 //	... use svc ...
 //	mod.Stop()
 type Module struct {
-	cfg        Config
-	mgr        distillfs.Manager
-	ociMgr     *oci.Manager
-	worker     *api.HttpWorker
-	conversion *conversion.Queue
-	service    api.Service
-	management *api.ManagementServer
-	closedOnce sync.Once
-	healthy    atomic.Bool
+	cfg           Config
+	mgr           distillfs.Manager
+	ociMgr        *oci.Manager
+	worker        *api.HttpWorker
+	conversion    *conversion.Queue
+	service       api.Service
+	management    *api.ManagementServer
+	cancelDaemons context.CancelFunc
+	closedOnce    sync.Once
+	healthy       atomic.Bool
 }
 
 // NewModule mirrors the standalone main.go setup: registry/nydus client
@@ -119,8 +120,10 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("imagemanager: %w", err)
 	}
+	daemonCtx, cancelDaemons := context.WithCancel(context.Background())
 	defer func() {
 		if retErr != nil {
+			cancelDaemons()
 			queue.Close()
 		}
 	}()
@@ -128,7 +131,7 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 	mgr, err := distillfs.NewManager(&distillfs.ManagerConfig{
 		ChunkDBSize:       cfg.ChunkDBSize,
 		StageNydusBlobs:   cfg.StageNydusBlobs,
-		Context:           context.Background(),
+		Context:           daemonCtx,
 		Root:              cfg.Root,
 		OSSCfgPath:        cfg.OSSTemplate,
 		NydusCfgPath:      cfg.NydusTemplate,
@@ -160,22 +163,19 @@ func NewModule(cfg Config) (_ *Module, retErr error) {
 		DBPath:      dbPath,
 	})
 	if err != nil {
-		ociMgr.Close()
+		ociMgr.ClosePreservingMounts()
 		return nil, fmt.Errorf("imagemanager: http worker: %w", err)
 	}
 
-	var shared api.Service = worker
-	// Converted roots are acquired by digest and can share the same physical
-	// image with a volume or a managed collection. Release only the last user.
-	if cfg.ManagementSocket != "" || (nydusClient != nil && cfg.NydusSuffix == conversion.NydusSuffix) {
-		shared = api.NewSharedOCIService(worker)
-	}
-	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, conversion: queue, service: shared}
+	// An old digest or suffixed tag may still be mounted even if the current
+	// deployment disabled conversion. Always share physical image ownership.
+	shared := api.NewSharedOCIService(worker)
+	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, conversion: queue, service: shared, cancelDaemons: cancelDaemons}
 	if cfg.ManagementSocket != "" {
-		management, err := api.ListenManagement(cfg.ManagementSocket, shared, sharedRegistryClient)
+		management, err := api.ListenRecoveringManagement(cfg.ManagementSocket, shared, sharedRegistryClient)
 		if err != nil {
 			worker.Close()
-			ociMgr.Close()
+			ociMgr.ClosePreservingMounts()
 			return nil, fmt.Errorf("image management socket: %w", err)
 		}
 		m.management = management
@@ -199,6 +199,20 @@ func parseOCIZeroRefTTL(value string) (time.Duration, error) {
 // 4-call-site sandboxd contract previously fronted by api.NewHttpClient().
 func (m *Module) Service() api.Service { return m.service }
 
+// RecoverManagedImage verifies the saved provider before acquiring a live
+// collection's immutable reference. A retained checkpoint without a live
+// export can still use AcquireManagedImage to rebuild from the digest.
+func (m *Module) RecoverManagedImage(ctx context.Context, owner, image string) (*api.OCIMountResponse, error) {
+	ctx, ref, err := api.RecoveryReference(ctx, m.service, image)
+	if err != nil {
+		return nil, err
+	}
+	if ref != image {
+		return nil, fmt.Errorf("managed image reference changed during recovery")
+	}
+	return m.AcquireManagedImage(ctx, owner, image)
+}
+
 // Managed-image ownership shares ordinary rootfs reference counting.
 func (m *Module) AcquireManagedImage(ctx context.Context, owner, image string) (*api.OCIMountResponse, error) {
 	if m.management == nil {
@@ -221,24 +235,53 @@ func (m *Module) Start() error { return nil }
 // ReconcileRecoveredDaemons removes distillfs daemons that were not claimed
 // while sandbox filesystem state was restored.
 func (m *Module) ReconcileRecoveredDaemons() error {
-	return m.mgr.ReconcileRecoveredDaemons()
+	if err := m.mgr.ReconcileRecoveredDaemons(); err != nil {
+		return err
+	}
+	if m.management != nil {
+		m.management.Ready()
+	}
+	return nil
 }
 
 // Stop closes the worker (drains in-flight requests, persists mount state
 // to mount_records.db) and the OCI manager (releases overlay mounts). It
 // is safe to call multiple times; only the first call performs work.
 func (m *Module) Stop() {
+	m.close(true)
+}
+
+// Abort closes process-local resources after failed initialization. A failed
+// restore does not mean any of the adopted sandbox or managed mounts are idle.
+func (m *Module) Abort() {
+	m.close(false)
+}
+
+func (m *Module) close(release bool) {
 	m.closedOnce.Do(func() {
 		m.healthy.Store(false)
 		if m.management != nil {
-			m.management.Close()
+			if release {
+				m.management.Close()
+			} else {
+				m.management.Abort()
+			}
+		}
+		// Stop the previous process's watchers and GC without asking them
+		// to unmount adopted filesystems or restart a replacement daemon.
+		if m.cancelDaemons != nil {
+			m.cancelDaemons()
 		}
 		if m.worker != nil {
 			m.worker.Close()
 		}
 		m.conversion.Close()
 		if m.ociMgr != nil {
-			m.ociMgr.Close()
+			if release {
+				m.ociMgr.Close()
+			} else {
+				m.ociMgr.ClosePreservingMounts()
+			}
 		}
 	})
 }

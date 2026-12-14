@@ -313,6 +313,29 @@ func TestInterfaceShutdownCleansSNATAndOwnedBridge(t *testing.T) {
 	assert.Len(t, nat.cleanedRanges, 1)
 }
 
+func TestAbortRecoveryLeavesNetworkInPlace(t *testing.T) {
+	const backend = "abort-recovery-test"
+	nat := &cleanupNetworkManager{}
+	NetworkManagers[backend] = nat
+	t.Cleanup(func() { delete(NetworkManagers, backend) })
+	bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: BridgeName, Index: 42}}
+	links := &fakeLinkOperations{link: bridge}
+	m := &InterfaceManager{
+		interfaces: util.New(""), usingInterfaces: cmap.New[struct{}](), idleIp: util.New(""),
+		createReqs: make(chan *createRequest, 1), bridgeLink: bridge, linkOps: links, natBackend: backend,
+		stopCh: make(chan struct{}), runDoneCh: make(chan struct{}), storeDoneCh: make(chan struct{}),
+	}
+	m.usingInterfaces.Set("live", struct{}{})
+	m.keepStoring()
+	go m.run()
+	assert.NoError(t, m.AbortRecovery())
+	assert.NoError(t, m.ShutDown())
+	assert.True(t, m.closed)
+	assert.True(t, m.usingInterfaces.Has("live"))
+	assert.Empty(t, nat.cleanedRanges)
+	assert.Nil(t, links.deleted)
+}
+
 func TestInterfaceShutdownWaitsForAllocationHandoff(t *testing.T) {
 	const backend = "shutdown-allocation-test"
 	nat := &cleanupNetworkManager{}

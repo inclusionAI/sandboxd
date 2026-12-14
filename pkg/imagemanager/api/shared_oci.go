@@ -45,10 +45,11 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 		}
 		// Check the actual provider while this image's operation lock still
 		// protects it. A direct digest mount may have raced the tag probe.
-		if err := CheckMountPolicy(ctx, s.Service, request.ImageURL); err != nil {
-			s.mu.Unlock()
+		s.mu.Unlock()
+		if err := CheckMountPolicy(ctx, s.Service, request.ImageURL, image.response.MountPath); err != nil {
 			return nil, err
 		}
+		s.mu.Lock()
 		image.refs++
 		copy := image.response
 		s.mu.Unlock()
@@ -72,6 +73,9 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 	// A backend that completed concurrently with cancellation must not publish
 	// an unowned mount. Preserve cleanup failure together with cancellation.
 	if err := ctx.Err(); err != nil {
+		if IsMountRecovery(ctx) {
+			return nil, err
+		}
 		cleanupErr := s.Service.UmountOCI(&OCIUmountRequest{ImageURL: request.ImageURL})
 		if cleanupErr != nil {
 			s.mu.Lock()
@@ -147,4 +151,28 @@ func (s *SharedOCIService) CleanupUnowned(ctx context.Context, image string) err
 	delete(s.images, image)
 	s.mu.Unlock()
 	return nil
+}
+
+// RetryUnowned covers failed rollback before a sandbox has committed its
+// filesystem state. Recheck each entry under its operation lock, as another
+// owner may have acquired a replacement since this snapshot.
+func (s *SharedOCIService) RetryUnowned(ctx context.Context) error {
+	s.mu.Lock()
+	var pending []string
+	for image, entry := range s.images {
+		if entry.refs == 0 {
+			pending = append(pending, image)
+		}
+	}
+	s.mu.Unlock()
+	var failures []error
+	for _, image := range pending {
+		if err := s.CleanupUnowned(ctx, image); err != nil {
+			failures = append(failures, err)
+			if ctx.Err() != nil {
+				break
+			}
+		}
+	}
+	return errors.Join(failures...)
 }

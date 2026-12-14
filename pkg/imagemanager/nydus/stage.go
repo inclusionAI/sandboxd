@@ -45,7 +45,7 @@ func (c *RegistryClient) StageNydusBlobs(ctx context.Context, imageURL, daemonDi
 	if err != nil || !info.IsDir() || !filepath.IsAbs(daemonDir) {
 		return errors.New("invalid Nydus daemon directory")
 	}
-	blobs, err := bootstrapBlobIDs(bootstrapOutputPath(daemonDir))
+	blobs, err := c.stageBootstrap(ctx, imageURL, daemonDir, proxyURL)
 	if err != nil {
 		return err
 	}
@@ -115,6 +115,40 @@ func (c *RegistryClient) StageNydusBlobs(ctx context.Context, imageURL, daemonDi
 	return publishBlobs(ctx, tmp, dest, repair)
 }
 
+// Only inactive, digest-pinned mounts enter this path. Recovery can reuse a
+// verified local bootstrap offline, even after daemon metadata was restored.
+// Retry a missing or malformed table once; never retry arbitrary I/O errors.
+func (c *RegistryClient) stageBootstrap(ctx context.Context, imageURL, dir, proxy string) (map[v1.Hash]bool, error) {
+	path := bootstrapOutputPath(dir)
+	ids, err := bootstrapBlobIDs(path)
+	if err == nil {
+		return ids, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && !os.IsNotExist(err) {
+		return nil, err
+	}
+	cache := c.getBootstrapCache()
+	if err := cache.discardBootstrap(imageURL, dir); err != nil {
+		return nil, err
+	}
+	if _, _, _, err := c.FetchAndExtractBootstrapWithImageConfig(ctx, imageURL, dir, proxy); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Transport errors may include credentials.
+		return nil, errors.New("refresh staged Nydus bootstrap failed")
+	}
+	ids, err = bootstrapBlobIDs(path)
+	if err != nil && !errors.As(err, &pathErr) {
+		return nil, errors.Join(err, cache.discardBootstrap(imageURL, dir))
+	}
+	return ids, err
+}
+
 func publishBlobs(ctx context.Context, tmp, dest string, repair bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -136,7 +170,10 @@ func bootstrapBlobIDs(path string) (map[v1.Hash]bool, error) {
 	defer f.Close()
 	var header [68]byte
 	le := binary.LittleEndian
-	if _, err := io.ReadFull(f, header[:]); err != nil || le.Uint32(header[:]) != 0x52414653 ||
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return nil, err
+	}
+	if le.Uint32(header[:]) != 0x52414653 ||
 		le.Uint32(header[4:]) != 0x500 || le.Uint32(header[8:]) != 8192 {
 		return nil, errors.New("Nydus staging requires RAFS v5")
 	}
@@ -202,7 +239,7 @@ func (c *RegistryClient) downloadBlobs(ctx context.Context, ref name.Digest, pro
 		return errors.New("invalid Nydus manifest")
 	}
 	layers := manifest.Layers
-	if _, ok := layers[len(layers)-1].Annotations[LayerAnnotationNydusBootstrap]; !ok {
+	if layers[len(layers)-1].Annotations[LayerAnnotationNydusBootstrap] != "true" {
 		return errors.New("missing Nydus bootstrap layer")
 	}
 	sizes := make(map[v1.Hash]int64)

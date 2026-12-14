@@ -31,6 +31,13 @@ const maxListBytes = 16 << 20
 // A writer for an older digest still owns the same output tag. A finished
 // task must match the recipe unless its repository rejected writes.
 func (q *Queue) lookup(j job) (buildTask, error) {
+	return q.lookupTasks(j, "")
+}
+
+// A nonempty id requests exactly one previously accepted build, even if
+// another writer now targets the same tag. Never infer its outcome from a
+// different build or from the absence of a retained task.
+func (q *Queue) lookupTasks(j job, id string) (buildTask, error) {
 	token, err := readToken(q.tokenFile)
 	if err != nil {
 		return buildTask{}, err
@@ -56,7 +63,7 @@ func (q *Queue) lookup(j job) (buildTask, error) {
 	key := q.key(j)
 	stage := jobStage(key)
 	repo, _, _ := strings.Cut(key.source, "@")
-	var active, terminal, denied buildTask
+	var active, terminal, denied, known buildTask
 	for decoder.More() {
 		var task buildTask
 		if err := decoder.Decode(&task); err != nil {
@@ -70,6 +77,17 @@ func (q *Queue) lookup(j job) (buildTask, error) {
 			return buildTask{}, errors.New("invalid BuildKit task list entry")
 		}
 		destination = q.canonical(destination)
+		matches := (task.ImageType == "nydus" || task.ImageType == "both") && strings.TrimSuffix(destination, NydusSuffix) == key.target
+		if id != "" {
+			if task.ID != id {
+				continue
+			}
+			if !matches || task.Target != stage || known.ID != "" {
+				return buildTask{}, errors.New("ambiguous BuildKit task identity")
+			}
+			known = task
+			continue
+		}
 		// A denied push on another tag is relevant to this repository too.
 		// Check this before matching the target and conversion recipe.
 		if repo != "" && strings.HasPrefix(destination, repo+":") && !task.pushBlockedUntil().IsZero() {
@@ -77,7 +95,7 @@ func (q *Queue) lookup(j job) (buildTask, error) {
 				denied = task
 			}
 		}
-		if (task.ImageType != "nydus" && task.ImageType != "both") || strings.TrimSuffix(destination, NydusSuffix) != key.target {
+		if !matches {
 			continue
 		}
 		switch task.Status {
@@ -106,6 +124,12 @@ func (q *Queue) lookup(j job) (buildTask, error) {
 	if _, err := decoder.Token(); err != io.EOF || limited.N == 0 {
 		return buildTask{}, errors.New("invalid or oversized BuildKit task list")
 	}
+	if id != "" {
+		if known.ID == "" {
+			return buildTask{}, errors.New("known BuildKit task missing from list")
+		}
+		return known, nil
+	}
 	if active.ID != "" {
 		return active, nil
 	}
@@ -131,8 +155,12 @@ func (task buildTask) pushBlockedUntil() time.Time {
 }
 
 var (
-	pushContext   = regexp.MustCompile(`(^|[[:space:]:,"])push(ing)?($|[[:space:]:,"])`)
+	// A bare "push" can be a source tag, repository or Dockerfile stage.
+	pushContext   = regexp.MustCompile(`(^|[\s,"{}])(failed to push|error pushing|push access denied|action:\s+push)\b|"action"\s*:\s*"push"`)
 	registryWrite = regexp.MustCompile(`\b(put|patch|post) (request to )?https?://\S+/v2/\S+/(blobs/uploads|manifests)/`)
+	// Require complete words in the error clause. A registry authority,
+	// repository, URL segment or tag can itself be named "denied".
+	pushAuthFailure = regexp.MustCompile(`(^|[\s,"({])(denied|unauthori[sz]ed|insufficient[ _]scope|forbidden|authorization failed|(status code|http) 40[13])($|[\s,")}]|[.:;](\s|$))`)
 )
 
 // The daemon reports the wrapped exporter error as plain text. Only treat
@@ -142,13 +170,5 @@ func pushDenied(message string) bool {
 	if strings.Contains(msg, "pull access denied") || (!pushContext.MatchString(msg) && !registryWrite.MatchString(msg)) {
 		return false
 	}
-	for _, s := range []string{
-		"denied", "unauthorized", "unauthorised", "insufficient_scope", "insufficient scope",
-		"forbidden", "authorization failed", "status code 401", "status code 403", "http 401", "http 403",
-	} {
-		if strings.Contains(msg, s) {
-			return true
-		}
-	}
-	return false
+	return pushAuthFailure.MatchString(msg)
 }

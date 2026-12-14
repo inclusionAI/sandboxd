@@ -138,6 +138,42 @@ func (c *bootstrapCache) Link(imageURL string, outputDir string) (string, []stri
 	return outputPath, env, process, true, nil
 }
 
+// discardBootstrap removes only the damaged generation. Another daemon may
+// already have replaced the shared entry. Never truncate an inode that an
+// existing reader might still have linked or open.
+func (c *bootstrapCache) discardBootstrap(imageURL, outputDir string) error {
+	root := c.rootForOutput(outputDir)
+	key := bootstrapCacheKey(imageURL)
+	unlock := root.acquireKeyLock(key)
+	defer unlock()
+
+	path := bootstrapOutputPath(outputDir)
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("unsafe Nydus bootstrap file")
+	}
+	cached, err := os.Lstat(root.cachePath(key))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if cached != nil && os.SameFile(info, cached) {
+		if err := os.Remove(root.cachePath(key)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		removeBootstrapCacheSidecars(root.cachePath(key))
+		root.mu.Lock()
+		root.removeEntryLocked(root.entries[key])
+		root.mu.Unlock()
+	}
+	return os.Remove(path)
+}
+
 func (c *bootstrapCache) Store(imageURL string, outputDir string, bootstrapPath string, env []string, process *imageconfig.Process) error {
 	if bootstrapPath == "" {
 		return fmt.Errorf("bootstrap path is empty")

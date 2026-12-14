@@ -227,7 +227,14 @@ func TestGCDaemons_DoesNotAffectHealthyDaemons(t *testing.T) {
 func TestGCDaemons_UnmountsAliveFailed(t *testing.T) {
 	d := newTestDaemon("alive-failed")
 	d.mountFailed.Store(true)
-	d.isAliveFunc = func() bool { return true }
+	d.isAliveFunc = func() bool {
+		select {
+		case <-d.kickStop.Done():
+			return false
+		default:
+			return true
+		}
+	}
 	// Set up stopChan so unmountLocked doesn't panic
 	d.stopChan = make(chan struct{})
 	d.kickStop = NewStopper()

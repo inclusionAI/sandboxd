@@ -31,7 +31,7 @@ func registryAliases(config map[string]string) (map[string]string, error) {
 
 func registryHost(host string) bool {
 	u, err := url.Parse("https://" + host)
-	if err != nil || u.Host != host || u.Hostname() == "" || strings.HasSuffix(host, ":") {
+	if err != nil || u.Host != host || strings.ToLower(host) != host || u.Hostname() == "" || strings.HasSuffix(host, ":") {
 		return false
 	}
 	if s := u.Port(); s != "" {
@@ -48,12 +48,15 @@ func registryHost(host string) bool {
 // credentials always use the original authority.
 func (q *Queue) canonical(ref string) string {
 	host, path, ok := strings.Cut(ref, "/")
-	if ok {
-		if to := q.aliases[host]; to != "" {
-			return to + "/" + path
-		}
+	if !ok {
+		return ref
 	}
-	return ref
+	// DNS is case-insensitive, while tags are case-sensitive.
+	host = strings.ToLower(host)
+	if to := q.aliases[host]; to != "" {
+		host = to
+	}
+	return host + "/" + path
 }
 
 func (q *Queue) key(j job) job {

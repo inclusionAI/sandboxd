@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -314,6 +315,12 @@ func (h *sandboxService) recoverManagedCollections(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Verify live exports before a checkpoint-only collection can recreate
+	// the same digest and replace its saved provider identity.
+	sort.SliceStable(entries, func(i, j int) bool {
+		return liveCollections[strings.TrimSuffix(entries[i].Name(), ".json")] &&
+			!liveCollections[strings.TrimSuffix(entries[j].Name(), ".json")]
+	})
 	for _, entry := range entries {
 		id := strings.TrimSuffix(entry.Name(), ".json")
 		if !managedID.MatchString(id) {
@@ -346,8 +353,12 @@ func (h *sandboxService) recoverManagedCollections(ctx context.Context) error {
 			lease.Close()
 			return err
 		}
+		acquire := h.imageMod.AcquireManagedImage
+		if liveCollections[id] {
+			acquire = h.imageMod.RecoverManagedImage
+		}
 		for _, image := range plan.Images {
-			mount, err := h.imageMod.AcquireManagedImage(ctx, id, image.Reference)
+			mount, err := acquire(ctx, id, image.Reference)
 			if err != nil {
 				lease.Close()
 				return err
@@ -451,6 +462,11 @@ func (h *sandboxService) startDeferredCleanup() {
 				return
 			case <-ticker.C:
 				h.reapFailedXPUStarts()
+				if h.fsMgr != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					h.fsMgr.retryReleases(ctx)
+					cancel()
+				}
 				if h.config.ManagedRuntimeRoot == "" {
 					continue
 				}

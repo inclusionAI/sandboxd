@@ -634,9 +634,6 @@ func (h *sandboxService) ListAvailableRuntimes(
 
 func (h *sandboxService) Run() error {
 	logrus.Infof("sandbox service run at %s", h.config.RootDir)
-	if err := h.recoverManagedCollections(context.Background()); err != nil {
-		return fmt.Errorf("recover managed image leases: %w", err)
-	}
 	for {
 		if err := h.imageMod.ReconcileRecoveredDaemons(); err != nil {
 			logrus.WithError(err).Warn("distillfs recovery is incomplete; retrying")
@@ -991,15 +988,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	if err != nil {
 		return nil, fmt.Errorf("imagemanager: %w", err)
 	}
-	// On any subsequent init failure, roll infrastructure modules back in
-	// reverse construction order. defer-LIFO gives the reverse-order
-	// Clean up initialized modules if construction fails.
-	// Without these, Restart=always would loop with leaked distillfs
-	// goroutines / bbolt handles, an XFS mount still attached, and
-	// resource-manager's OTel collector still pushing metrics.
+	// Infrastructure teardown after failed initialization must preserve any
+	// live mounts already adopted from the previous process.
 	defer func() {
 		if retErr != nil {
-			imgMod.Stop()
+			imgMod.Abort()
 		}
 	}()
 	imgSvc := imgMod.Service()
@@ -1038,8 +1031,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	if vErr := s.volumeMgr.Start(); vErr != nil {
 		return nil, fmt.Errorf("volumemanager: %w", vErr)
 	}
+	// A failed recovery does not authorize deleting an adopted writable
+	// filestore or the network leases of the recovered sandboxes.
+	var preserveLiveResources bool
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && !preserveLiveResources {
 			if vErr := s.volumeMgr.Stop(); vErr != nil {
 				logrus.Warnf("init rollback: volumemanager Stop failed: %v", vErr)
 			}
@@ -1133,7 +1129,13 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		metrics.RecordResourceGauge("interface", float64(interfaceMgr.CacheSizeLimit()))
 		defer func() {
 			if retErr != nil {
-				_ = interfaceMgr.ShutDown()
+				if preserveLiveResources {
+					if err := interfaceMgr.AbortRecovery(); err != nil {
+						logrus.WithError(err).Warn("preserving network leases on failed recovery")
+					}
+				} else {
+					_ = interfaceMgr.ShutDown()
+				}
 			}
 		}()
 	}
@@ -1189,9 +1191,12 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		nodeResMod.SetSandboxMetricsSource(s.sandboxManager)
 		s.sandboxManager.SetSandboxStoppedCallback(nodeResMod.MarkSandboxStopped)
 	}
-	if err := s.fsMgr.Restore(func(sandboxID string) bool {
+	preserveLiveResources = len(s.sandboxManager.List()) != 0
+	if err := s.fsMgr.restoreWithManaged(func(sandboxID string) bool {
 		_, getErr := s.sandboxManager.Get(sandboxID)
 		return getErr == nil
+	}, func() error {
+		return s.recoverManagedCollections(context.Background())
 	}); err != nil {
 		return nil, fmt.Errorf("restore sandbox filesystem state: %w", err)
 	}

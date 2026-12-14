@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -99,6 +100,11 @@ func (s *MountStore) deleteReleased(record *MountRecord, suffix string) error {
 		b := tx.Bucket(mountRecordsBucket)
 		if err := b.Delete([]byte(record.ImageURL)); err != nil {
 			return err
+		}
+		// A configuration rollback may have disabled sibling selection
+		// after we adopted a legacy _nydus_v3 mount.
+		if strings.HasSuffix(record.ImageURL, conversion.NydusSuffix) {
+			suffix = conversion.NydusSuffix
 		}
 		if record.MountType != "nydus" || suffix == "" || !strings.HasSuffix(record.ImageURL, suffix) {
 			return nil

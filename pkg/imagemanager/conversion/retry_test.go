@@ -5,12 +5,14 @@ package conversion
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -69,6 +71,40 @@ func TestQueueReconcilesLostResponseAfterOutage(t *testing.T) {
 	require.Empty(t, done.id)
 	require.Nil(t, done.check)
 	require.EqualValues(t, 1, posts.Load())
+}
+
+func TestQueueRecoversOversizedFailureWithoutBlindRetry(t *testing.T) {
+	var posts, lists atomic.Int32
+	known := buildTask{ID: "known", Status: "failed", Image: testJob.target, ImageType: "nydus", Target: jobStage(testJob), Error: strings.Repeat("x", 64<<10)}
+	q := newTestQueueWithList(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"id":"known","status":"queued"}`)
+			return
+		}
+		if r.URL.Path == "/api/v1/builds" {
+			if lists.Add(1) <= 2 {
+				io.WriteString(w, "[]")
+				return
+			}
+			json.NewEncoder(w).Encode([]buildTask{known})
+			return
+		}
+		assert.Equal(t, "/api/v1/builds/known", r.URL.Path)
+		json.NewEncoder(w).Encode(known)
+	})
+	require.NoError(t, os.WriteFile(q.tokenFile, []byte("token"), 0600))
+	q.Enqueue(testJob.source, testJob.target, needed)
+	require.Equal(t, "known", nextAttempt(t, q).id) // Missing from list, retain ID.
+	failed := nextAttempt(t, q)
+	require.Empty(t, failed.id) // Confirmed terminal, back off before a new submission.
+	require.Equal(t, 2, failed.failures)
+	require.EqualValues(t, 1, posts.Load())
+	require.EqualValues(t, 3, lists.Load())
+	nextAttempt(t, q)
+	require.EqualValues(t, 2, posts.Load())
+	require.EqualValues(t, 4, lists.Load())
 }
 
 func TestQueueStaleJobAndOtherWriters(t *testing.T) {

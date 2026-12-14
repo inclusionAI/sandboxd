@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	api "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	imageapi "github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
 	"github.com/sirupsen/logrus"
 )
 
@@ -210,7 +211,11 @@ func (lm *LangRTManager) AddLangRuntimeWithContext(ctx context.Context, request 
 	}
 
 	if err := rootfs.checkMountPolicy(ctx); err != nil {
-		rootfs.DecRef()
+		// A failed adoption aborts startup. The original mount may still be
+		// in use by a live sandbox even if this is our first reference.
+		if !imageapi.IsMountRecovery(ctx) {
+			rootfs.DecRef()
+		}
 		return nil, err
 	}
 

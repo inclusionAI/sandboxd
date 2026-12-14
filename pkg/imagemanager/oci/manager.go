@@ -239,7 +239,11 @@ func NewManagerWithZeroRefTTL(rootWorkDir string, cfgTempPath string, zeroRefTTL
 		logrus.Warnf("failed to reconcile OCI metadata at startup: %v", err)
 	}
 
-	go mgr.pruneImagesLoop()
+	mgr.layerPoolWG.Add(1)
+	go func() {
+		defer mgr.layerPoolWG.Done()
+		mgr.pruneImagesLoop()
+	}()
 	return mgr, nil
 }
 
@@ -869,12 +873,25 @@ func (m *Manager) UnmountImageWithContext(ctx context.Context, imageURL string) 
 
 // Close stops background workers and releases resources.
 func (m *Manager) Close() error {
+	return m.close(true)
+}
+
+// ClosePreservingMounts stops workers and closes the database after a failed
+// same-Pod recovery. Any overlay adopted during recovery can still be live.
+func (m *Manager) ClosePreservingMounts() error {
+	return m.close(false)
+}
+
+func (m *Manager) close(release bool) error {
 	m.layerPoolMu.Lock()
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
 	})
 	m.layerPoolWG.Wait()
 	m.layerPoolMu.Unlock()
+	if !release {
+		return m.store.close()
+	}
 
 	m.mutex.Lock()
 	images := make([]string, 0, len(m.containers))

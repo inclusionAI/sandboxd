@@ -64,6 +64,8 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 	converted := manifest(nydusAnnotation, fmt.Sprintf(`{"config":{"Labels":{%q:%q}}}`, conversion.SourceLabel, reference(ordinary)))
 	refreshed := manifest(nydusAnnotation, fmt.Sprintf(`{"config":{"Labels":{%q:%q}}}`, conversion.SourceLabel, reference(moved)))
 	invalid := manifest(nydusAnnotation, fmt.Sprintf(`{"config":{"Labels":{%q:"sha256:invalid"}}}`, conversion.SourceLabel))
+	artifact := strings.Replace(converted, `"schemaVersion":2`, `"schemaVersion":2,"artifactType":"application/vnd.test.v1"`, 1)
+	falseMarker := strings.Replace(converted, `"true"`, `"false"`, 1)
 	legacy := manifest(nydusAnnotation, `{}`)
 	var movedReady atomic.Bool
 	var racingReads atomic.Int32
@@ -120,12 +122,20 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 		case "racing_nydus_v3":
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`)
-		case "direct", "ready_nydus_v3", "burst_nydus_v3":
+		case "direct", "ready_nydus_v3", "burst_nydus_v3", "ready_custom":
 			io.WriteString(w, converted)
 		case "legacy_nydus_v3":
 			io.WriteString(w, legacy)
-		case "moved":
+		case "moved", "artifact", "false", "malformed", "proxy":
 			io.WriteString(w, moved)
+		case "artifact_nydus_v3":
+			io.WriteString(w, artifact)
+		case "malformed_nydus_v3":
+			io.WriteString(w, strings.Replace(converted, `"mediaType":"application/vnd.oci.image.config.v1+json",`, "", 1))
+		case "false_nydus_v3":
+			io.WriteString(w, falseMarker)
+		case "proxy_nydus_v3":
+			io.WriteString(w, converted)
 		case "onbuild":
 			io.WriteString(w, onBuild)
 		case "ambiguous_nydus_v3":
@@ -196,6 +206,61 @@ func TestResolveRootfsLazyConversion(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
+	t.Run("do not overwrite an artifact or a false bootstrap marker", func(t *testing.T) {
+		for _, key := range []string{"artifact", "false", "malformed"} {
+			tag, err := name.NewTag(repo + ":" + key)
+			require.NoError(t, err)
+			result, err := worker.resolveTag(t.Context(), tag)
+			require.NoError(t, err)
+			require.Equal(t, RootfsPlan{ImageURL: repo + "@" + reference(moved)}, result.plan)
+			require.False(t, result.convert)
+			allowed, err := conversionStillNeeded(t.Context(), worker.nydusClient, tag, result.plan.ImageURL)
+			require.NoError(t, err)
+			require.False(t, allowed)
+		}
+	})
+	t.Run("proxy with matching stale pair cannot select the old source", func(t *testing.T) {
+		var requests atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if data, ok := blobs[r.URL.Path]; ok {
+				io.WriteString(w, data)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			if strings.HasSuffix(r.URL.Path, "/proxy") {
+				io.WriteString(w, ordinary)
+			} else if strings.HasSuffix(r.URL.Path, conversion.NydusSuffix) {
+				io.WriteString(w, converted)
+			}
+		}))
+		defer proxy.Close()
+		cfg := filepath.Join(t.TempDir(), "proxy.json")
+		require.NoError(t, os.WriteFile(cfg, []byte(fmt.Sprintf(`{"registry":{"proxy":{"url":%q}}}`, proxy.URL)), 0600))
+		overlay, err := oci.NewManager(t.TempDir(), cfg, client)
+		require.NoError(t, err)
+		defer overlay.Close()
+		require.Equal(t, proxy.URL, overlay.RegistryProxyURL())
+		reader, err := NewHttpWorker(&HttpWorkerConfig{OCIManager: overlay, NydusClient: worker.nydusClient, NydusSuffix: conversion.NydusSuffix})
+		require.NoError(t, err)
+		defer reader.Close()
+		plan, err := reader.ResolveReadOnly(t.Context(), repo+":proxy")
+		require.NoError(t, err)
+		require.Equal(t, RootfsPlan{ImageURL: repo + "@" + reference(moved)}, plan)
+		require.Zero(t, requests.Load())
+	})
+	t.Run("custom suffix resolves to a physical key without enabling writes", func(t *testing.T) {
+		reader, err := NewHttpWorker(&HttpWorkerConfig{OCIManager: mgr, NydusClient: worker.nydusClient, NydusSuffix: "_custom"})
+		require.NoError(t, err)
+		defer reader.Close()
+		root, err := reader.ResolveRootfs(t.Context(), repo+":ready")
+		require.NoError(t, err)
+		require.Equal(t, RootfsPlan{ImageURL: nydusRef, FallbackOCI: originalRef}, root)
+		volume, err := reader.ResolveReadOnly(t.Context(), repo+":ready_custom")
+		require.NoError(t, err)
+		require.Equal(t, root.ImageURL, volume.ImageURL)
+		require.Empty(t, volume.FallbackOCI)
+	})
 	t.Run("submission disabled still validates siblings", func(t *testing.T) {
 		reader, err := NewHttpWorker(&HttpWorkerConfig{
 			OCIManager: mgr, NydusClient: nydus.NewRegistryClientFromShared(client),

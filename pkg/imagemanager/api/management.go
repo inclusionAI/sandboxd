@@ -36,6 +36,7 @@ type ManagementServer struct {
 	active  sync.WaitGroup
 	closing sync.Mutex
 	closed  bool
+	ready   bool
 	once    sync.Once
 	mounts  *managedMounts
 	ctx     context.Context
@@ -76,6 +77,24 @@ func (s *ManagementServer) ReleaseOwner(ctx context.Context, owner string) error
 // ListenManagement is opt-in and only accepts immutable image references.
 // Its private parent prevents a permission window before socket chmod.
 func ListenManagement(path string, service ManagedImageMounter, readers ...RegistryMetadataReader) (*ManagementServer, error) {
+	s, err := ListenRecoveringManagement(path, service, readers...)
+	if err == nil {
+		s.Ready()
+	}
+	return s, err
+}
+
+// Ready admits broker mounts only after all old owners have been registered
+// and unclaimed daemons have been reconciled.
+func (s *ManagementServer) Ready() {
+	s.closing.Lock()
+	defer s.closing.Unlock()
+	s.ready = true
+}
+
+// ListenRecoveringManagement allows native adoption while fencing external
+// mount requests that could overwrite a provider being recovered.
+func ListenRecoveringManagement(path string, service ManagedImageMounter, readers ...RegistryMetadataReader) (*ManagementServer, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("image management socket must be an absolute clean path")
 	}
@@ -138,8 +157,17 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 		})
 	}
 	mounts := newManagedMounts(service)
+	serverCtx, cancel := context.WithCancel(context.Background())
+	result := &ManagementServer{done: make(chan struct{}), cancel: cancel, mounts: mounts, ctx: serverCtx}
 	ownerPattern := regexp.MustCompile(`^[a-f0-9]{32}$`)
 	mux.HandleFunc("/oci_mount", func(w http.ResponseWriter, r *http.Request) {
+		result.closing.Lock()
+		ready := result.ready
+		result.closing.Unlock()
+		if !ready {
+			http.Error(w, "image service recovering", http.StatusServiceUnavailable)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
 			return
@@ -176,8 +204,6 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(response)
 	})
-	serverCtx, cancel := context.WithCancel(context.Background())
-	result := &ManagementServer{done: make(chan struct{}), cancel: cancel, mounts: mounts, ctx: serverCtx}
 	result.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		result.closing.Lock()
 		if result.closed {
@@ -195,7 +221,13 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 	return result, nil
 }
 
-func (s *ManagementServer) Close() {
+func (s *ManagementServer) Close() { s.shutdown(true) }
+
+// Abort drains the listener on a failed restart. Recovered owners may still
+// be serving live collections, so leave their mounts for the next process.
+func (s *ManagementServer) Abort() { s.shutdown(false) }
+
+func (s *ManagementServer) shutdown(release bool) {
 	s.once.Do(func() {
 		s.closing.Lock()
 		s.closed = true
@@ -210,6 +242,8 @@ func (s *ManagementServer) Close() {
 		// Closing sockets alone does not join handlers. Their preparation/rollback
 		// must finish before releasing service-owned image leases.
 		s.active.Wait()
-		s.release()
+		if release {
+			s.release()
+		}
 	})
 }

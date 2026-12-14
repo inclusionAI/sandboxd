@@ -24,10 +24,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/moby/sys/mountinfo"
 	"github.com/sirupsen/logrus"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/diskusage"
@@ -573,6 +576,41 @@ func SupportsDerivedNydus(mgr Manager, id string) bool {
 	return d == nil || d.SupportsDerivedNydus()
 }
 
+// HealthyNydusMount validates a cached mount without touching the FUSE
+// filesystem. A filesystem operation could hang indefinitely on a dead server.
+// External Manager implementations own their own mount validation.
+func HealthyNydusMount(mgr Manager, id, path string) bool {
+	m, ok := mgr.(*manager)
+	if !ok {
+		return true
+	}
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	d := m.daemons[id]
+	m.mu.RUnlock()
+	return d.healthyNydusMount(path, mountinfo.GetMounts)
+}
+
+func (d *Daemon) healthyNydusMount(path string, readMounts func(mountinfo.FilterFunc) ([]*mountinfo.Info, error)) bool {
+	if d == nil || !d.mu.TryRLock() {
+		return false
+	}
+	defer d.mu.RUnlock()
+	if d.retired || d.meta.SourceType != "nydus" || d.getState() != DaemonStateRunning ||
+		d.userStopped.Load() || d.mountFailed.Load() || d.MountPoint() == "" ||
+		(path != "" && path != d.MountPoint()) || !d.IsAlive() {
+		return false
+	}
+	mounts, err := readMounts(func(info *mountinfo.Info) (skip, stop bool) {
+		return info.Mountpoint != d.MountPoint(), false
+	})
+	// Ambiguous stacked mounts cannot prove the cached export is visible.
+	return err == nil && len(mounts) == 1 && mounts[0].Root == "/" &&
+		(mounts[0].FSType == "fuse" || strings.HasPrefix(mounts[0].FSType, "fuse."))
+}
+
 func (mgr *manager) GetDaemon(id string) *Daemon {
 	mgr.mu.RLock()
 	defer mgr.mu.RUnlock()
@@ -589,14 +627,33 @@ func (mgr *manager) GetDaemon(id string) *Daemon {
 	return nil
 }
 
-// cleanupDaemonResources removes all daemon resources from disk
-// Caller must hold mgr.mu lock
-func (mgr *manager) cleanupDaemonResources(d *Daemon) {
+// removeStoppedDaemon holds mgr.mu for generation identity and takes the
+// same lock as mount, including the time before a new mount publishes its
+// state. Never stall unrelated images behind a busy daemon.
+func (mgr *manager) removeStoppedDaemon(d *Daemon) error {
+	if mgr.daemons[d.meta.ID] != d || !d.mu.TryLock() {
+		return fmt.Errorf("daemon %s is busy or replaced", d.meta.ID)
+	}
+	defer d.mu.Unlock()
+	if d.getState() != DaemonStateStopped || d.IsAlive() {
+		return fmt.Errorf("daemon %s is not stopped, unmount it first", d.meta.ID)
+	}
+	if err := mgr.cleanupDaemonResources(d); err != nil {
+		return err
+	}
+	d.retired = true
+	delete(mgr.daemons, d.meta.ID)
+	delete(mgr.recovered, d.meta.ID)
+	return nil
+}
+
+// cleanupDaemonResources removes daemon resources under mgr.mu and d.mu.
+func (mgr *manager) cleanupDaemonResources(d *Daemon) error {
 	logrus.WithFields(d.daemonLogFields()).Info("cleaning daemon resources")
 
 	// Clean mount point to ensure FUSE filesystem is unmounted
 	if err := d.cleanMountPoint(); err != nil {
-		logrus.WithFields(d.daemonLogFields()).WithError(err).Warn("failed to clean mount point")
+		return fmt.Errorf("clean daemon mount point: %w", err)
 	}
 
 	// Remove mount point directory if it's using the default path
@@ -632,6 +689,7 @@ func (mgr *manager) cleanupDaemonResources(d *Daemon) {
 			logrus.WithFields(d.daemonLogFields()).WithError(err).Warn("failed to remove daemon config")
 		}
 	}
+	return nil
 }
 
 // getDiskUsage returns the disk usage percentage for the given path
@@ -669,22 +727,22 @@ func (mgr *manager) gcDaemons() {
 			if !d.mountFailed.Load() {
 				continue
 			}
-			logrus.WithFields(d.daemonLogFields()).Info("gc: cleaning daemon with failed mount")
-			mgr.cleanupDaemonResources(d)
-			delete(mgr.daemons, d.meta.ID)
+			if err := mgr.removeStoppedDaemon(d); err != nil {
+				logrus.WithFields(d.daemonLogFields()).WithError(err).Debug("gc: retaining failed daemon")
+			}
 		}
 	}
 
 	// Second pass: normal expiry-based GC.
 	nrToDelete := 4
 	for _, d := range mgr.daemons {
-		if d.getState() != DaemonStateStopped || d.IsAlive() || time.Now().UnixNano() < d.expiredAt {
+		if d.getState() != DaemonStateStopped || d.IsAlive() || time.Now().UnixNano() < atomic.LoadInt64(&d.expiredAt) {
 			continue
 		}
-		logrus.WithFields(d.daemonLogFields()).Info("delete daemon")
-
-		mgr.cleanupDaemonResources(d)
-		delete(mgr.daemons, d.meta.ID)
+		if err := mgr.removeStoppedDaemon(d); err != nil {
+			logrus.WithFields(d.daemonLogFields()).WithError(err).Debug("gc: retaining expired daemon")
+			continue
+		}
 
 		nrToDelete--
 		if nrToDelete <= 0 {
@@ -710,7 +768,10 @@ func (mgr *manager) gcDaemonsByDiskPressure() {
 	}
 
 	logrus.Warnf("disk usage %.2f%% exceeds threshold, triggering daemon GC", usagePercent)
+	mgr.cleanupUnderDiskPressure()
+}
 
+func (mgr *manager) cleanupUnderDiskPressure() {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
 
@@ -726,7 +787,7 @@ func (mgr *manager) gcDaemonsByDiskPressure() {
 		if d.getState() == DaemonStateStopped && !d.IsAlive() {
 			inactiveDaemons = append(inactiveDaemons, daemonWithExpiry{
 				daemon:    d,
-				expiredAt: d.expiredAt,
+				expiredAt: atomic.LoadInt64(&d.expiredAt),
 			})
 		}
 	}
@@ -748,14 +809,14 @@ func (mgr *manager) gcDaemonsByDiskPressure() {
 		if d.getState() != DaemonStateStopped || d.IsAlive() {
 			continue
 		}
-		logrus.WithFields(d.daemonLogFields()).WithField("expired_at", d.expiredAt).Info("cleaning up inactive daemon due to disk pressure")
-
-		mgr.cleanupDaemonResources(d)
-		delete(mgr.daemons, d.meta.ID)
+		if err := mgr.removeStoppedDaemon(d); err != nil {
+			logrus.WithFields(d.daemonLogFields()).WithError(err).Debug("gc: retaining daemon under disk pressure")
+			continue
+		}
 		cleaned++
 
 		// Re-check disk usage after each cleanup
-		usagePercent, err = mgr.getDiskUsage(mgr.root)
+		usagePercent, err := mgr.getDiskUsage(mgr.root)
 		if err != nil {
 			logrus.Errorf("failed to re-check disk usage: %v", err)
 			break
@@ -777,7 +838,12 @@ func (mgr *manager) gcWorker() {
 	gcTicker := time.NewTicker(2 * time.Minute)
 	defer gcTicker.Stop()
 
-	for range gcTicker.C {
+	for {
+		select {
+		case <-mgr.ctx.Done():
+			return
+		case <-gcTicker.C:
+		}
 		mgr.mu.RLock()
 		total := len(mgr.daemons)
 		recovering := mgr.recovered != nil
@@ -806,18 +872,7 @@ func (mgr *manager) CleanupDaemon(daemonID string) error {
 		return fmt.Errorf("daemon not found: %s", daemonID)
 	}
 
-	// Only allow cleanup when daemon is stopped
-	state := d.getState()
-	if state != DaemonStateStopped {
-		return fmt.Errorf("daemon %s is not stopped (state=%d), unmount it first", daemonID, state)
-	}
-
-	mgr.cleanupDaemonResources(d)
-	delete(mgr.daemons, d.meta.ID)
-	delete(mgr.recovered, daemonID)
-	logrus.WithFields(d.daemonLogFields()).Info("successfully cleaned daemon")
-
-	return nil
+	return mgr.removeStoppedDaemon(d)
 }
 
 // SetDaemonReferenced updates whether restored sandbox filesystem state uses a
@@ -991,7 +1046,12 @@ func (mgr *manager) chunkDBCleanupWorker() {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	for {
+		select {
+		case <-mgr.ctx.Done():
+			return
+		case <-ticker.C:
+		}
 		stats, err := mgr.checkChunkDBStats()
 		if err != nil {
 			logrus.Errorf("failed to check ChunkDB stats: %v", err)

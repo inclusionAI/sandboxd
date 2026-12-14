@@ -80,7 +80,10 @@ type tagResolution struct {
 
 func (w *HttpWorker) resolve(ctx context.Context, image string, allowConversion bool) (RootfsPlan, error) {
 	original := RootfsPlan{ImageURL: image}
-	if w.nydusClient == nil || w.nydusSuffix != conversion.NydusSuffix || strings.Contains(image, "@") {
+	// A configured read-only suffix also needs a physical key. Otherwise
+	// a new base tag and an adopted suffixed tag could own one daemon
+	// through independent reference counters.
+	if w.nydusClient == nil || w.nydusSuffix == "" || strings.Contains(image, "@") {
 		return original, nil
 	}
 	tag, err := name.NewTag(imageregistry.NormalizeImageRef(image))
@@ -115,7 +118,7 @@ func (w *HttpWorker) resolve(ctx context.Context, image string, allowConversion 
 				return RootfsPlan{}, err
 			}
 			resolved := r.Val.(tagResolution)
-			if allowConversion && resolved.convert && w.conversion != nil {
+			if allowConversion && resolved.convert && w.conversion != nil && w.nydusSuffix == conversion.NydusSuffix {
 				w.enqueueConversion(resolved.plan.ImageURL, tag)
 			}
 			return resolved.plan, nil
@@ -129,9 +132,10 @@ var errProbeCanceled = errors.New("rootfs probe owner canceled")
 func (w *HttpWorker) resolveTag(ctx context.Context, tag name.Tag) (tagResolution, error) {
 	// Resolve the tag once. Both FROM and the OCI fallback must use exactly
 	// the source manifest whose format was checked, even if the tag moves.
-	proxy := w.ociMgr.RegistryProxyURL()
+	// A proxy can serve a consistent but stale pair of tags. Resolve
+	// both at the origin. Digest-addressed downloads can use the proxy.
 	sourceCtx, cancelSource := context.WithTimeout(ctx, 30*time.Second)
-	source, err := w.nydusClient.InspectImage(sourceCtx, tag.Name(), proxy)
+	source, err := w.nydusClient.InspectImage(sourceCtx, tag.Name(), "")
 	cancelSource()
 	if err != nil {
 		return tagResolution{}, err
@@ -140,7 +144,7 @@ func (w *HttpWorker) resolveTag(ctx context.Context, tag name.Tag) (tagResolutio
 	w.nydusCache.Set(ref, source.Nydus)
 	selected := tagResolution{plan: RootfsPlan{ImageURL: ref}}
 	// FROM would execute ONBUILD instructions, changing the filesystem.
-	if source.Nydus || len(source.Config.OnBuild) > 0 || strings.HasSuffix(tag.TagStr(), w.nydusSuffix) ||
+	if source.Artifact || source.Nydus || len(source.Config.OnBuild) > 0 || strings.HasSuffix(tag.TagStr(), w.nydusSuffix) ||
 		len(tag.TagStr())+len(w.nydusSuffix) > 128 {
 		return selected, nil
 	}
@@ -155,7 +159,7 @@ func (w *HttpWorker) resolveTag(ctx context.Context, tag name.Tag) (tagResolutio
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	converted, err := w.nydusClient.InspectImage(probeCtx, candidate, proxy)
+	converted, err := w.nydusClient.InspectImage(probeCtx, candidate, "")
 	if ctx.Err() != nil {
 		return tagResolution{}, ctx.Err()
 	}
@@ -165,7 +169,7 @@ func (w *HttpWorker) resolveTag(ctx context.Context, tag name.Tag) (tagResolutio
 	}
 	// Older, independently published siblings follow the existing naming
 	// convention. Never run a marked derivative after its source tag moved.
-	if !converted.Nydus || !source.Platform.Equals(converted.Platform) {
+	if converted.Artifact || !converted.Nydus || !source.Platform.Equals(converted.Platform) {
 		return selected, nil
 	}
 	if origin, marked := converted.Config.Labels[conversion.SourceLabel]; marked && origin != source.Digest.String() {

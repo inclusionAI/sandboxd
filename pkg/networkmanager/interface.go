@@ -214,6 +214,16 @@ type storedInterfaceIDs struct {
 func (m *InterfaceManager) CacheSizeLimit() int { return m.cacheSize }
 
 func (m *InterfaceManager) ShutDown() error {
+	return m.stop(true)
+}
+
+// AbortRecovery joins the maintenance workers without revoking existing
+// leases or tearing down networking under running sandboxes.
+func (m *InterfaceManager) AbortRecovery() error {
+	return m.stop(false)
+}
+
+func (m *InterfaceManager) stop(cleanup bool) error {
 	m.shutdownOnce.Do(func() {
 		// Wait for allocations and recycles that already entered the manager to
 		// finish before stopping the worker and taking the cleanup snapshot.
@@ -229,6 +239,12 @@ func (m *InterfaceManager) ShutDown() error {
 		}
 		if m.storeDoneCh != nil {
 			<-m.storeDoneCh
+		}
+		if !cleanup {
+			if m.storeMark.Load() {
+				m.shutdownError = m.store()
+			}
+			return
 		}
 		cleanupErr := m.cleanup()
 		m.usingInterfaces.Clear()

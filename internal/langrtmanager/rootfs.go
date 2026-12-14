@@ -79,7 +79,7 @@ func (cfg RootfsConfig) key() string {
 // Check compatibility after acquiring a reference so the mount is stable.
 func (rf *RootFS) checkMountPolicy(ctx context.Context) error {
 	if m, ok := rf.mounter.(*defaultMounter); ok && rf.cfg.SrcType == runtime_api.RootfsSrcType_IMAGE {
-		return api.CheckMountPolicy(ctx, m.svc, rf.cfg.ImageUrl)
+		return api.CheckMountPolicy(ctx, m.svc, rf.cfg.ImageUrl, rf.path)
 	}
 	return nil
 }
@@ -234,7 +234,7 @@ func (rf *RootFS) IncRef() error {
 	return nil
 }
 
-func (rf *RootFS) DecRef() {
+func (rf *RootFS) DecRef() error {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
@@ -242,13 +242,18 @@ func (rf *RootFS) DecRef() {
 	if rf.refcnt == 0 {
 		logrus.Infof("No one refers rootfs %v, try to release it", rf.cfg)
 		rf.deleted = true
-		if err := rf.UmountImage(); err != nil {
-			logrus.Warningf("Failed to umount image %v: %v, just ignore", rf.path, err)
-		}
+		// Even on error the cached path may already be detached. The image
+		// service retains cleanup ownership independently of this reference.
+		err := rf.UmountImage()
 		rf.cleanupFunc()
+		if err != nil {
+			logrus.WithError(err).Warnf("Failed to unmount rootfs at %s", rf.path)
+		}
+		return err
 	} else if rf.refcnt < 0 {
 		logrus.Warningf("Refcount %v < 0, leak happens.", rf.refcnt)
 	}
+	return nil
 }
 
 func NewRootFS(cfg RootfsConfig, mounter ImageMounter, cleanup func()) (*RootFS, error) {

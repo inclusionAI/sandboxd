@@ -16,6 +16,7 @@ package nydus
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"github.com/avast/retry-go/v4"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	remoteTransport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 
@@ -107,17 +109,19 @@ func (c *RegistryClient) FetchImageWithFallback(ctx context.Context, imageRef st
 
 // ManifestInfo identifies the platform manifest inspected by the format probe.
 type ManifestInfo struct {
-	Nydus    bool
-	Digest   v1.Hash
-	Config   v1.Config
-	Platform v1.Platform
-	TopLevel v1.Descriptor
+	Nydus           bool
+	Artifact        bool
+	invalidManifest bool
+	Digest          v1.Hash
+	Config          v1.Config
+	Platform        v1.Platform
+	TopLevel        v1.Descriptor
 }
 
 // SingleManifest limits automatic publication to known single-image tags.
 // An index, an artifact or an unknown descriptor is never safe to replace.
 func (m ManifestInfo) SingleManifest() bool {
-	return m.TopLevel.MediaType.IsImage() && m.TopLevel.Digest == m.Digest && m.TopLevel.ArtifactType == ""
+	return !m.Artifact && !m.invalidManifest && m.TopLevel.MediaType.IsImage() && m.TopLevel.Digest == m.Digest && m.TopLevel.ArtifactType == ""
 }
 
 func (c *RegistryClient) ProbeImageFormat(ctx context.Context, imageRef, proxyURL string) (bool, error) {
@@ -150,6 +154,26 @@ func (c *RegistryClient) probeManifest(ctx context.Context, imageRef, proxyURL s
 		if !readConfig {
 			return info, nil
 		}
+		// go-containerregistry derives Descriptor.ArtifactType from the
+		// config media type. A manifest with an ordinary image config can
+		// still declare an OCI artifact or a referrer in its own body.
+		raw, err := img.RawManifest()
+		if err != nil {
+			return ManifestInfo{}, err
+		}
+		var meta struct {
+			SchemaVersion int
+			MediaType     types.MediaType
+			Config        struct{ MediaType types.MediaType }
+			ArtifactType  json.RawMessage
+			Subject       json.RawMessage
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			return ManifestInfo{}, err
+		}
+		info.Artifact = top.ArtifactType != "" || len(meta.ArtifactType) != 0 || len(meta.Subject) != 0
+		info.invalidManifest = meta.SchemaVersion != 2 || !meta.Config.MediaType.IsConfig() ||
+			(meta.MediaType != "" && meta.MediaType != top.MediaType)
 		info.Digest, err = img.Digest()
 		if err != nil {
 			return ManifestInfo{}, err

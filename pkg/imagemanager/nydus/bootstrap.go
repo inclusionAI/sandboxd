@@ -59,13 +59,7 @@ func IsNydusImage(img v1.Image) (bool, error) {
 
 	// In Nydus images, the bootstrap layer is always the last layer
 	lastLayer := layers[len(layers)-1]
-	if lastLayer.Annotations != nil {
-		if _, ok := lastLayer.Annotations[LayerAnnotationNydusBootstrap]; ok {
-			return true, nil
-		}
-	}
-
-	return false, nil
+	return lastLayer.Annotations[LayerAnnotationNydusBootstrap] == "true", nil
 }
 
 // ExtractBootstrap extracts the Nydus bootstrap from the image
