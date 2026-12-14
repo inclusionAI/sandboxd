@@ -24,3 +24,20 @@ This setting does not change checkpoint retention, Nydus or distill-fs cache pol
 ## Nydus format probe
 
 When sandboxd initializes the Registry client from a credentials file or a managed Registry transport policy, it probes the image manifest on a format cache miss before choosing OCI or Nydus. The probe uses the `registry.proxy.url` from the `[plugin.image].nydus_template` file. With an empty Registry proxy address, the probe queries the registry directly. The proxy attempt has a 15-second limit and uses at most half of the caller's remaining time when a deadline is set. If the proxy attempt fails while the caller is still active, sandboxd tries the origin with the caller's context. Both attempts use the configured Registry transport policy.
+
+## Optional asynchronous Nydus conversion
+
+Keep `nydus_suffix = "_nydus_v3"` in `[plugin.image]`. To enable submissions, configure the BuildKit Service root URL and mount its raw bearer token as a read-only file.
+
+```toml
+[plugin.image.conversion]
+enabled = true
+buildkit_endpoint = "https://buildctl.example.com"
+buildkit_token_file = "/etc/sandboxd/buildkit/token"
+```
+
+The default is disabled. Enabling submission leaves the existing mount and cache order intact. A fresh sandbox image root using an explicit tag can enqueue a build when the source probes as OCI and the registry reports `MANIFEST_UNKNOWN` for the exact sibling tag. The sandbox continues with OCI. Volumes, checkpoint starts, recovery and managed requests cannot enqueue builds. A live shared mount stays in use until released. The next fresh mount can discover the published image.
+
+The worker rechecks both tags at the origin and pins the source digest in `FROM` before submitting `POST /v1/builds`. Use immutable version tags because a tag can move between the original pull and the build. Indexes, artifacts, images with `ONBUILD` instructions and existing destinations are skipped. BuildKit must have pull and push access to the original repository and append `_nydus_v3` in `default_mode`.
+
+Each process has one worker and 64 queue slots. Duplicate tags are suppressed while pending and for one minute after an attempt, subject to a 1,024-entry cache. A full queue drops new work. A later miss can retry. Workers do not coordinate across nodes or poll build history.

@@ -41,9 +41,59 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	remoteTransport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/stretchr/testify/require"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 )
+
+func TestConversionSourceRequiresConfirmedMiss(t *testing.T) {
+	const suffix = "_nydus_v3"
+	reg := registry.New()
+	var status atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if code := status.Load(); code != 0 && strings.HasSuffix(r.URL.Path, suffix) {
+			http.Error(w, "not a manifest response", int(code))
+			return
+		}
+		reg.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	client, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
+	require.NoError(t, err)
+	probe := NewRegistryClientFromShared(client)
+	tag, err := name.NewTag(host+"/team/app:v1", name.Insecure)
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(tag, empty.Image))
+	want, err := empty.Image.Digest()
+	require.NoError(t, err)
+	got, err := probe.ConversionSource(t.Context(), tag, suffix)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	for _, code := range []int32{401, 403, 404} {
+		status.Store(code)
+		got, err = probe.ConversionSource(t.Context(), tag, suffix)
+		require.Error(t, err)
+		require.Zero(t, got)
+	}
+	status.Store(0)
+	onbuild, err := mutate.Config(empty.Image, v1.Config{OnBuild: []string{"ENV FOO=bar"}})
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(tag, onbuild))
+	got, err = probe.ConversionSource(t.Context(), tag, suffix)
+	require.NoError(t, err)
+	require.Zero(t, got)
+	seedNydusRegistry(t, server, tag.Name())
+	got, err = probe.ConversionSource(t.Context(), tag, suffix)
+	require.NoError(t, err)
+	require.Zero(t, got)
+	// The destination appeared while the task was queued. Never overwrite it.
+	require.NoError(t, remote.Write(tag, empty.Image))
+	require.NoError(t, remote.Write(tag.Context().Tag("v1"+suffix), empty.Image))
+	got, err = probe.ConversionSource(t.Context(), tag, suffix)
+	require.NoError(t, err)
+	require.Zero(t, got)
+}
 
 func TestFetchAndExtractBootstrapFallsBackToDirectFetchAfterProxyRetries(t *testing.T) {
 	prevDelay := nydusFetchRetryDelay

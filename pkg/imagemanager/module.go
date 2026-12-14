@@ -29,6 +29,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
@@ -37,6 +38,7 @@ import (
 
 // Config corresponds to the [plugin.image] sandboxd configuration section.
 type Config struct {
+	Conversion        conversion.Config
 	RegistrySchemes   map[string]string // Trusted exact-authority policy derived from managed profiles.
 	ManagementSocket  string            // Optional private Unix API for trusted runtime image preparation.
 	OCIZeroRefTTL     string            // Empty uses 30m; zero disables OCI TTL GC only.
@@ -99,7 +101,7 @@ func NewModule(cfg Config) (*Module, error) {
 		var rerr error
 		sharedRegistryClient, rerr = imageregistry.NewClientWithRegistrySchemes(cfg.RegistryAuthsPath, cfg.RegistrySchemes)
 		if rerr != nil {
-			if len(cfg.RegistrySchemes) > 0 {
+			if len(cfg.RegistrySchemes) > 0 || cfg.Conversion.Enabled {
 				return nil, fmt.Errorf("managed Registry client: %w", rerr)
 			}
 			logrus.Warnf("imagemanager: registry client init failed (%v); proceeding without registry auth", rerr)
@@ -138,6 +140,7 @@ func NewModule(cfg Config) (*Module, error) {
 		OCIManager:  ociMgr,
 		NydusClient: nydusClient,
 		NydusSuffix: cfg.NydusSuffix,
+		Conversion:  cfg.Conversion,
 		DBPath:      dbPath,
 	})
 	if err != nil {

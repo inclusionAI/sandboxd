@@ -16,6 +16,7 @@ package nydus
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/avast/retry-go/v4"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	remoteTransport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/sirupsen/logrus"
@@ -129,6 +131,47 @@ func (c *RegistryClient) ProbeImageFormat(ctx context.Context, imageRef, proxyUR
 	}
 
 	return probe(ctx, "")
+}
+
+// ConversionSource runs only in the background. A zero digest skips a build
+// if the source is unsuitable or another worker already published the sibling.
+func (c *RegistryClient) ConversionSource(ctx context.Context, tag name.Tag, suffix string) (v1.Hash, error) {
+	if c == nil || c.shared == nil {
+		return v1.Hash{}, errors.New("registry client is not initialized")
+	}
+	desc, err := c.shared.OriginManifest(ctx, tag)
+	if err != nil || !desc.MediaType.IsImage() || desc.ArtifactType != "" {
+		return v1.Hash{}, err
+	}
+	var manifest struct {
+		v1.Manifest
+		ArtifactType json.RawMessage `json:"artifactType"`
+	}
+	if err := json.Unmarshal(desc.Manifest, &manifest); err != nil {
+		return v1.Hash{}, err
+	}
+	if manifest.SchemaVersion != 2 || !manifest.Config.MediaType.IsConfig() ||
+		(manifest.MediaType != "" && manifest.MediaType != desc.MediaType) || len(manifest.ArtifactType) != 0 || manifest.Subject != nil {
+		return v1.Hash{}, nil
+	}
+	img, err := desc.Image()
+	if err != nil {
+		return v1.Hash{}, err
+	}
+	if nydus, err := IsNydusImage(img); err != nil || nydus {
+		return v1.Hash{}, err
+	}
+	// FROM would execute ONBUILD instructions and change the filesystem.
+	cfg, err := img.ConfigFile()
+	if err != nil || len(cfg.Config.OnBuild) > 0 {
+		return v1.Hash{}, err
+	}
+	sibling := tag.Context().Tag(tag.TagStr() + suffix)
+	_, err = c.shared.OriginManifest(ctx, sibling)
+	if !imageregistry.MissingManifest(err, sibling) {
+		return v1.Hash{}, err
+	}
+	return desc.Digest, nil
 }
 
 // bootstrapResult holds the output of a fetch+check+extract pipeline.
