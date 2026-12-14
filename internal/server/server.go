@@ -972,6 +972,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		return nil, err
 	}
 	imgMod, err := imagemanager.NewModule(imagemanager.Config{
+		Conversion:        cfg.Conversion,
 		RegistrySchemes:   registrySchemes,
 		ManagementSocket:  cfg.ManagementSocket,
 		OCIZeroRefTTL:     cfg.OCIZeroRefTTL,

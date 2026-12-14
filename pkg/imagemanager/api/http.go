@@ -32,6 +32,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
@@ -59,6 +60,7 @@ func generateNydusID(imageURL string) string {
 
 // HttpWorkerConfig holds the configuration for creating an HttpWorker.
 type HttpWorkerConfig struct {
+	Conversion  *conversion.Queue
 	Manager     distillfs.Manager
 	OCIManager  *oci.Manager
 	NydusClient *nydus.RegistryClient
@@ -81,12 +83,14 @@ func NewHttpWorker(cfg *HttpWorkerConfig) (*HttpWorker, error) {
 		ociMgr:      cfg.OCIManager,
 		nydusClient: cfg.NydusClient,
 		nydusSuffix: cfg.NydusSuffix,
+		conversion:  cfg.Conversion,
 		nydusCache:  NewNydusImageCache(),
 		mountStore:  mountStore,
 	}, nil
 }
 
 type HttpWorker struct {
+	conversion  *conversion.Queue
 	ctx         context.Context
 	mgr         distillfs.Manager
 	ociMgr      *oci.Manager
@@ -521,23 +525,25 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		}
 
 		// Try with suffix if configured
-		if w.nydusSuffix != "" {
+		if w.nydusSuffix != "" && !strings.Contains(req.ImageURL, "@") && !strings.HasSuffix(req.ImageURL, w.nydusSuffix) {
 			imageWithSuffix := req.ImageURL + w.nydusSuffix
 			logrus.Infof("trying Nydus detection with suffix: %s", imageWithSuffix)
-			if attempt, err := w.tryMountNydus(ctx, imageWithSuffix); err == nil {
+			attemptCtx, cancel := OptionalNydusContext(ctx)
+			attempt, err := w.tryMountNydus(attemptCtx, imageWithSuffix)
+			cancel()
+			if err == nil {
 				w.recordMount(req.ImageURL, "nydus", imageWithSuffix, attempt.mountPoint)
 				return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
 			} else if ctx.Err() != nil {
 				return nil, ctx.Err()
 			} else if attempt.detected {
-				logrus.WithError(err).Warnf("detected Nydus image for %s via suffix %s but Nydus mount failed, skip OCI fallback", req.ImageURL, imageWithSuffix)
-				return nil, err
+				logrus.WithError(err).Warnf("optional Nydus mount %s failed, falling back to OCI %s", imageWithSuffix, req.ImageURL)
 			}
 		}
 	}
 
 	// Fallback to regular OCI mount flow.
-	logrus.Infof("no Nydus image detected, using OCI overlay mount for %s", req.ImageURL)
+	logrus.Infof("using OCI overlay mount for %s", req.ImageURL)
 	mountPoint, envVars, imageProcess, err := w.ociMgr.MountImageConfigWithContext(ctx, req.ImageURL)
 	if err != nil {
 		return nil, err

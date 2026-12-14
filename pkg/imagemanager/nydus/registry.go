@@ -94,19 +94,53 @@ func (c *RegistryClient) FetchImageWithFallback(ctx context.Context, imageRef st
 	return c.shared.FetchImageWithFallback(ctx, imageRef, proxyURL)
 }
 
-// ProbeImageFormat checks the manifest through the configured proxy, with a
-// bounded proxy attempt and one origin fallback while the caller is active.
+// ManifestInfo identifies the platform manifest inspected by the format probe.
+type ManifestInfo struct {
+	Nydus  bool
+	Digest v1.Hash
+	Config v1.Config
+}
+
 func (c *RegistryClient) ProbeImageFormat(ctx context.Context, imageRef, proxyURL string) (bool, error) {
+	info, err := c.probeManifest(ctx, imageRef, proxyURL, false)
+	return info.Nydus, err
+}
+
+// InspectImage returns the manifest and config needed to validate a conversion.
+func (c *RegistryClient) InspectImage(ctx context.Context, imageRef, proxyURL string) (ManifestInfo, error) {
+	return c.probeManifest(ctx, imageRef, proxyURL, true)
+}
+
+// Check the manifest through the configured proxy, with a
+// bounded proxy attempt and one origin fallback while the caller is active.
+func (c *RegistryClient) probeManifest(ctx context.Context, imageRef, proxyURL string, readConfig bool) (ManifestInfo, error) {
 	imageRef = imageregistry.NormalizeImageRef(imageRef)
-	probe := func(ctx context.Context, proxy string) (bool, error) {
+	probe := func(ctx context.Context, proxy string) (ManifestInfo, error) {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return ManifestInfo{}, err
 		}
 		img, err := c.FetchImage(ctx, imageRef, proxy, proxy != "")
 		if err != nil {
-			return false, err
+			return ManifestInfo{}, err
 		}
-		return IsNydusImage(img)
+		isNydus, err := IsNydusImage(img)
+		if err != nil {
+			return ManifestInfo{}, err
+		}
+		info := ManifestInfo{Nydus: isNydus}
+		if !readConfig {
+			return info, nil
+		}
+		info.Digest, err = img.Digest()
+		if err != nil {
+			return ManifestInfo{}, err
+		}
+		cfg, err := img.ConfigFile()
+		if err != nil {
+			return ManifestInfo{}, imageregistry.ClassifyError(err)
+		}
+		info.Config = cfg.Config
+		return info, nil
 	}
 
 	if proxyURL != "" {
@@ -117,13 +151,13 @@ func (c *RegistryClient) ProbeImageFormat(ctx context.Context, imageRef, proxyUR
 			budget = min(budget, time.Until(deadline)/2)
 		}
 		proxyCtx, cancel := context.WithTimeout(ctx, budget)
-		isNydus, err := probe(proxyCtx, proxyURL)
+		info, err := probe(proxyCtx, proxyURL)
 		cancel()
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return ManifestInfo{}, ctx.Err()
 		}
 		if err == nil {
-			return isNydus, nil
+			return info, nil
 		}
 		logrus.WithError(err).Warnf("failed to probe image %s via proxy, fallback to origin", imageRef)
 	}

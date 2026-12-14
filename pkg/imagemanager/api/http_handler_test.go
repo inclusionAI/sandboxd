@@ -477,7 +477,7 @@ func TestHttpHandler_CleanupDaemon(t *testing.T) {
 	}
 }
 
-func TestHttpWorker_MountOCI_NydusMountFailureDoesNotFallback(t *testing.T) {
+func TestHttpWorker_MountOCI_NydusFailureFallsBackOnlyForSibling(t *testing.T) {
 	t.Run("detected on original image URL", func(t *testing.T) {
 		mgr := newMockManager()
 		expectedErr := errors.New("mock nydus create failure")
@@ -566,11 +566,10 @@ func TestHttpWorker_MountOCI_NydusMountFailureDoesNotFallback(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("MountOCI() resp = %v, want nil", resp)
 		}
-		if !strings.Contains(err.Error(), "failed to mount Nydus image") {
-			t.Fatalf("MountOCI() error = %q, want Nydus mount failure", err.Error())
-		}
-		if !strings.Contains(err.Error(), expectedErr.Error()) {
-			t.Fatalf("MountOCI() error = %q, want underlying create error", err.Error())
+		// The deliberately invalid OCI source gives a deterministic error
+		// after the derived mount fails, without involving a live registry.
+		if !strings.Contains(err.Error(), "failed to fetch OCI image "+imageURL) {
+			t.Fatalf("MountOCI() error = %q, want OCI fallback error", err)
 		}
 		if gotImageURL != suffixedImageURL {
 			t.Fatalf("CreateDaemon imageURL = %q, want %q", gotImageURL, suffixedImageURL)
@@ -724,9 +723,10 @@ func TestHttpHandler_ListOCIMountDetails(t *testing.T) {
 	})
 }
 
+const manifestFormat = `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":2},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":2%s}]}`
+const nydusAnnotation = `,"annotations":{"` + nydus.LayerAnnotationNydusBootstrap + `":"true"}`
+
 func TestImageFormatProbeWithTemplateRegistryProxy(t *testing.T) {
-	const manifestFormat = `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":2},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":2%s}]}`
-	const nydusAnnotation = `,"annotations":{"` + nydus.LayerAnnotationNydusBootstrap + `":"true"}`
 	for _, tc := range []struct {
 		name         string
 		annotation   string

@@ -24,3 +24,20 @@ This setting does not change checkpoint retention, Nydus or distill-fs cache pol
 ## Nydus format probe
 
 When sandboxd initializes the Registry client from a credentials file or a managed Registry transport policy, it probes the image manifest on a format cache miss before choosing OCI or Nydus. The probe uses the `registry.proxy.url` from the `[plugin.image].nydus_template` file. With an empty Registry proxy address, the probe queries the registry directly. The proxy attempt has a 15-second limit and uses at most half of the caller's remaining time when a deadline is set. If the proxy attempt fails while the caller is still active, sandboxd tries the origin with the caller's context. Both attempts use the configured Registry transport policy.
+
+## Lazy Nydus conversion
+
+Set `[plugin.image].nydus_suffix = "_nydus_v3"` and configure the HTTP root of a BuildKit Service running in its default, same-repository routing mode. Mount a file containing just the bearer token where only sandboxd can read it. The daemon reads this file on every submission. BuildKit Service needs registry pull and push permissions for the intended repositories.
+
+```toml
+[plugin.image.conversion]
+enabled = true
+buildkit_endpoint = "https://buildctl.example.com"
+buildkit_token_file = "/etc/sandboxd/buildkit/token"
+```
+
+Automatic submission defaults to disabled. Prebuilt Nydus images and fallback from a failed suffix mount work independently of submission. With conversion enabled, new tagged sandbox roots resolve the source and sibling before sharing a mount. A confirmed missing sibling queues a digest-pinned BuildKit job while the sandbox starts on OCI. Permission errors, timeouts, ambiguous 404 responses, occupied tags and images with ONBUILD triggers skip conversion. Explicit digests, additional mounts and checkpoint restores bypass submission.
+
+The node submits one job at a time and buffers up to 64. Concurrent requests for the same source digest and tag share a submission on that node. A later miss can retry after ten minutes following acceptance or 30 seconds following a submission error. Other nodes may submit the same conversion. The registry determines readiness. A new sandbox can acquire the Nydus digest while an earlier sandbox keeps its OCI mount. Restart recovery uses the selected digest.
+
+Generated images carry the `io.akernel.nydus.source-digest` label. A mismatch selects the source OCI image and leaves the existing tag in place. Use immutable tags for externally generated siblings without this label. If an optional Nydus mount fails during preparation, sandboxd retries the original OCI root once within the caller's deadline. Explicit Nydus sources have no inferred fallback.

@@ -29,6 +29,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
@@ -37,6 +38,7 @@ import (
 
 // Config corresponds to the [plugin.image] sandboxd configuration section.
 type Config struct {
+	Conversion        conversion.Config
 	RegistrySchemes   map[string]string // Trusted exact-authority policy derived from managed profiles.
 	ManagementSocket  string            // Optional private Unix API for trusted runtime image preparation.
 	OCIZeroRefTTL     string            // Empty uses 30m; zero disables OCI TTL GC only.
@@ -66,6 +68,7 @@ type Module struct {
 	mgr        distillfs.Manager
 	ociMgr     *oci.Manager
 	worker     *api.HttpWorker
+	conversion *conversion.Queue
 	service    api.Service
 	management *api.ManagementServer
 	closedOnce sync.Once
@@ -76,9 +79,12 @@ type Module struct {
 // init, distillfs manager init, OCI manager init, then HttpWorker over the
 // shared mount_records.db. Failure of any stage is fatal — sandboxd cannot
 // run sandboxes without image-mount plumbing.
-func NewModule(cfg Config) (*Module, error) {
+func NewModule(cfg Config) (_ *Module, retErr error) {
 	if cfg.Root == "" {
 		return nil, fmt.Errorf("imagemanager: Root is required")
+	}
+	if cfg.Conversion.Enabled && cfg.NydusSuffix != conversion.NydusSuffix {
+		return nil, fmt.Errorf("imagemanager: image conversion requires nydus_suffix = %q", conversion.NydusSuffix)
 	}
 	zeroRefTTL, err := parseOCIZeroRefTTL(cfg.OCIZeroRefTTL)
 	if err != nil {
@@ -99,14 +105,24 @@ func NewModule(cfg Config) (*Module, error) {
 		var rerr error
 		sharedRegistryClient, rerr = imageregistry.NewClientWithRegistrySchemes(cfg.RegistryAuthsPath, cfg.RegistrySchemes)
 		if rerr != nil {
-			if len(cfg.RegistrySchemes) > 0 {
-				return nil, fmt.Errorf("managed Registry client: %w", rerr)
+			if len(cfg.RegistrySchemes) > 0 || cfg.Conversion.Enabled {
+				return nil, fmt.Errorf("imagemanager: registry client: %w", rerr)
 			}
 			logrus.Warnf("imagemanager: registry client init failed (%v); proceeding without registry auth", rerr)
 		} else {
 			nydusClient = nydus.NewRegistryClientFromShared(sharedRegistryClient)
 		}
 	}
+
+	queue, err := conversion.New(cfg.Conversion)
+	if err != nil {
+		return nil, fmt.Errorf("imagemanager: %w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			queue.Close()
+		}
+	}()
 
 	mgr, err := distillfs.NewManager(&distillfs.ManagerConfig{
 		ChunkDBSize:       cfg.ChunkDBSize,
@@ -138,6 +154,7 @@ func NewModule(cfg Config) (*Module, error) {
 		OCIManager:  ociMgr,
 		NydusClient: nydusClient,
 		NydusSuffix: cfg.NydusSuffix,
+		Conversion:  queue,
 		DBPath:      dbPath,
 	})
 	if err != nil {
@@ -146,10 +163,12 @@ func NewModule(cfg Config) (*Module, error) {
 	}
 
 	var shared api.Service = worker
-	if cfg.ManagementSocket != "" {
+	// Converted roots are acquired by digest and can share the same physical
+	// image with a volume or a managed collection. Release only the last user.
+	if cfg.ManagementSocket != "" || cfg.Conversion.Enabled {
 		shared = api.NewSharedOCIService(worker)
 	}
-	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, service: shared}
+	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, conversion: queue, service: shared}
 	if cfg.ManagementSocket != "" {
 		management, err := api.ListenManagement(cfg.ManagementSocket, shared, sharedRegistryClient)
 		if err != nil {
@@ -215,6 +234,7 @@ func (m *Module) Stop() {
 		if m.worker != nil {
 			m.worker.Close()
 		}
+		m.conversion.Close()
 		if m.ociMgr != nil {
 			m.ociMgr.Close()
 		}

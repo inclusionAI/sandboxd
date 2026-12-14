@@ -158,6 +158,14 @@ oss_auths_path = "/etc/sandboxd/oss_auths.json"
 registry_auths_path = "/etc/sandboxd/registry_auths.json"
 cgroup_memory_limit = "0"
 
+# Only controls background submission of missing Nydus conversions. Existing
+# Nydus images remain eligible for loading when conversion is disabled.
+# BuildKit Service appends the fixed "_nydus_v3" suffix to the original tag.
+[plugin.image.conversion]
+enabled = false
+# buildkit_endpoint = "https://buildctl.example.com"
+# buildkit_token_file = "/etc/sandboxd/buildkit/token"
+
 # The optional node-resource integration is intended for an AKernel node.
 # Kubernetes is the backward-compatible default. Standalone deployments can
 # select the read-only cgroup provider. Alibaba Cloud deployments with cgroup v1

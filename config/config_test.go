@@ -57,6 +57,29 @@ func TestDefaultConfigUsesRunscSystrap(t *testing.T) {
 	}
 }
 
+func TestImageConversionConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Conversion.Enabled {
+		t.Fatal("image conversion must be opt-in")
+	}
+	const input = `
+[plugin.image]
+nydus_suffix = "_nydus_v3"
+[plugin.image.conversion]
+enabled = true
+buildkit_endpoint = "https://buildctl.example.com"
+buildkit_token_file = "/etc/sandboxd/buildkit/token"
+`
+	if err := toml.Unmarshal([]byte(input), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Conversion
+	if !c.Enabled || c.BuildkitEndpoint != "https://buildctl.example.com" ||
+		c.BuildkitTokenFile != "/etc/sandboxd/buildkit/token" || cfg.NydusSuffix != "_nydus_v3" {
+		t.Fatalf("unexpected image configuration: %+v", cfg.ImageManagerConfig)
+	}
+}
+
 func TestRunscCheckpointMode(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
 		{"", "full"}, {"full", "full"}, {" Reflink ", "reflink"},

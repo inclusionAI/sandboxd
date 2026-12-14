@@ -33,9 +33,10 @@ import (
 )
 
 type fsManager struct {
-	rootfs *langrtmanager.LangRTManager
-	s3     *s3MountManager
-	oci    *ociMountManager
+	rootfs   *langrtmanager.LangRTManager
+	resolver imageapi.RootfsResolver
+	s3       *s3MountManager
+	oci      *ociMountManager
 
 	mu              sync.Mutex
 	sandboxRootfs   map[string]*langrtmanager.LanguageRuntime
@@ -72,7 +73,9 @@ func newFSManager(imgSvc imageapi.Service, stores ...store.DbStore) *fsManager {
 	if len(stores) > 0 {
 		stateStore = stores[0]
 	}
+	resolver, _ := imgSvc.(imageapi.RootfsResolver)
 	return &fsManager{
+		resolver:        resolver,
 		rootfs:          langrtmanager.NewLanguageRuntimeManager(langrtmanager.NewDefaultMounter(imgSvc)),
 		s3:              s3Mgr,
 		oci:             ociMgr,
@@ -104,8 +107,41 @@ func newOciMountManagerForFS(imgSvc imageapi.Service) *ociMountManager {
 	}
 }
 
+func (m *fsManager) prepareRootfs(ctx context.Context, request *runtime.StartRequest) (*langrtmanager.LanguageRuntime, error) {
+	if m.resolver == nil || request.GetRootfs().GetType() != runtime.RootfsSrcType_IMAGE || request.CheckpointInfo != nil {
+		return m.rootfs.AddLangRuntimeWithContext(ctx, request, true)
+	}
+	image := request.Rootfs.GetImageUrl()
+	plan, err := m.resolver.ResolveRootfs(ctx, image)
+	if err != nil {
+		return nil, err
+	}
+	if plan.ImageURL == image {
+		return m.rootfs.AddLangRuntimeWithContext(ctx, request, true)
+	}
+	// Keep the caller's logical image intact. Both the shared rootfs and
+	// the lower image service must acquire and release by the same digest.
+	resolved := proto.Clone(request).(*runtime.StartRequest)
+	resolved.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: plan.ImageURL}
+	if plan.FallbackOCI == "" {
+		return m.rootfs.AddLangRuntimeWithContext(ctx, resolved, true)
+	}
+	attemptCtx, cancel := imageapi.OptionalNydusContext(ctx)
+	root, err := m.rootfs.AddLangRuntimeWithContext(attemptCtx, resolved, true)
+	cancel()
+	if err == nil {
+		return root, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	logrus.WithError(err).Warnf("sandbox %s: optional Nydus root %s failed, retrying OCI %s", request.SandboxID, plan.ImageURL, plan.FallbackOCI)
+	resolved.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: plan.FallbackOCI}
+	return m.rootfs.AddLangRuntimeWithContext(ctx, resolved, true)
+}
+
 func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) (_ *preparedFS, retErr error) {
-	rootfs, err := m.rootfs.AddLangRuntimeWithContext(ctx, request, true)
+	rootfs, err := m.prepareRootfs(ctx, request)
 	if err != nil {
 		stage := "rootfs preparation"
 		if request.Rootfs != nil && request.Rootfs.Type == runtime.RootfsSrcType_IMAGE {
@@ -119,6 +155,11 @@ func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) 
 		manager: m,
 		rootfs:  rootfs,
 		source:  proto.Clone(request.Rootfs).(*runtime.RootfsConfig),
+	}
+	if prepared.source.Type == runtime.RootfsSrcType_IMAGE {
+		// Reopen the exact mount after restart, even if the sibling has
+		// been published or the original tag has changed in the meantime.
+		prepared.source.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: rootfs.RootFS.Config().ImageUrl}
 	}
 	defer func() {
 		if retErr != nil {
