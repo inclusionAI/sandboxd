@@ -27,6 +27,8 @@ When sandboxd initializes the Registry client from a credentials file or a manag
 
 ## Optional asynchronous Nydus conversion
 
+**Immutable source tags are required when conversion is enabled.** Publish each new version under a new tag, such as `app:v2`. If you repoint `app:v1` after conversion, even a fresh mount can run the previous version from `app:v1_nydus_v3`. At mount time, sandboxd selects the existing Nydus image without comparing its `io.akernel.nydus.source-digest` label with the current source digest.
+
 Keep `nydus_suffix = "_nydus_v3"` in `[plugin.image]`. To enable submissions, configure the BuildKit Service root URL and mount its raw bearer token as a read-only file.
 
 ```toml
@@ -38,6 +40,6 @@ buildkit_token_file = "/etc/sandboxd/buildkit/token"
 
 The default is disabled. Enabling submission leaves the existing mount and cache order intact. A fresh sandbox image root using an explicit tag can enqueue a build when the source probes as OCI and the registry reports `MANIFEST_UNKNOWN` for the exact sibling tag. The sandbox continues with OCI. Volumes, checkpoint starts, recovery and managed requests cannot enqueue builds. A live shared mount stays in use until released. The next fresh mount can discover the published image.
 
-The worker rechecks both tags at the origin and pins the source digest in `FROM` before submitting `POST /v1/builds`. Use immutable version tags because a tag can move between the original pull and the build. Indexes, artifacts, images with `ONBUILD` instructions and existing destinations are skipped. BuildKit must have pull and push access to the original repository and append `_nydus_v3` in `default_mode`.
+The worker rechecks both tags at the origin and pins the source digest in `FROM` before submitting `POST /v1/builds`. A tag that moves between the original pull and this check can cause the build to use a different image. Indexes, artifacts, images with `ONBUILD` instructions and existing destinations are skipped. BuildKit must have pull and push access to the original repository and append `_nydus_v3` in `default_mode`.
 
 Each process has one worker and 64 queue slots. Duplicate tags are suppressed while pending and for one minute after an attempt, subject to a 1,024-entry cache. A full queue drops new work. A later miss can retry. Workers do not coordinate across nodes or poll build history.

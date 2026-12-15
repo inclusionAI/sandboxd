@@ -161,6 +161,8 @@ cgroup_memory_limit = "0"
 # Optional background submission for missing Nydus tags on new image roots.
 # BuildKit appends the existing nydus_suffix ("_nydus_v3") to the base tag.
 [plugin.image.conversion]
+# Immutable source tags are required when conversion is enabled.
+# Publish each new image version under a new tag.
 enabled = false
 # buildkit_endpoint = "https://buildctl.example.com"
 # buildkit_token_file = "/etc/sandboxd/buildkit/token"
