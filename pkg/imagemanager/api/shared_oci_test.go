@@ -44,11 +44,11 @@ func TestManagedAndRootfsOwnersShareDaemonLifetime(t *testing.T) {
 	if err := service.UmountOCI(&OCIUmountRequest{ImageURL: "immutable"}); err == nil {
 		t.Fatal("release failure was lost")
 	}
-	if service.images["immutable"].refs != 1 {
-		t.Fatal("failed release lost ownership")
+	if entry := service.images["immutable"]; entry == nil || entry.refs != 0 {
+		t.Fatal("failed release must retain only pending cleanup")
 	}
 	backend.failRelease = false
-	if err := service.UmountOCI(&OCIUmountRequest{ImageURL: "immutable"}); err != nil {
+	if err := service.CleanupUnowned(t.Context(), "immutable"); err != nil {
 		t.Fatal(err)
 	}
 	if len(service.images) != 0 {

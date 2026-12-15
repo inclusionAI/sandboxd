@@ -626,23 +626,28 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 	if w.mountStore != nil {
 		record, err := w.mountStore.Get(req.ImageURL)
 		if err != nil {
-			logrus.Warnf("failed to query mount store for %s: %v, falling back to legacy", req.ImageURL, err)
-		} else if record != nil {
-			defer func() {
-				if delErr := w.mountStore.Delete(req.ImageURL); delErr != nil {
-					logrus.Errorf("failed to delete mount record for %s: %v", req.ImageURL, delErr)
-				}
-			}()
-
+			return fmt.Errorf("read mount record for %s: %w", req.ImageURL, err)
+		}
+		if record != nil {
+			// A retry must use the same provider even if a different sandbox
+			// has since mounted the suffixed image explicitly.
 			switch record.MountType {
 			case "nydus":
 				logrus.Infof("mount store: image %s was mounted as Nydus (url=%s), unmounting via Nydus", req.ImageURL, record.NydusImageURL)
-				_, err := w.UnmountNydus(&NydusUmountRequest{ImageURL: record.NydusImageURL})
-				return err
-			default:
+				_, err = w.UnmountNydus(&NydusUmountRequest{ImageURL: record.NydusImageURL})
+			case "oci":
 				logrus.Infof("mount store: image %s was mounted as OCI, unmounting via OCI manager", req.ImageURL)
-				return w.ociMgr.UnmountImageWithContext(w.ctx, req.ImageURL)
+				err = w.ociMgr.UnmountImageWithContext(w.ctx, req.ImageURL)
+			default:
+				return fmt.Errorf("unsupported mount type %q for image %s", record.MountType, req.ImageURL)
 			}
+			if err != nil {
+				return err
+			}
+			if err := w.mountStore.Delete(req.ImageURL); err != nil {
+				logrus.Errorf("failed to delete mount record for %s: %v", req.ImageURL, err)
+			}
+			return nil
 		}
 	}
 

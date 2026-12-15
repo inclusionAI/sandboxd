@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/oci"
@@ -181,6 +184,39 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 			if err != nil || len(mounts) != 0 {
 				t.Fatalf("mount leaked: %v %v", mounts, err)
 			}
+
+			t.Run("busy-detach-keeps-provider", func(t *testing.T) {
+				image := tag.Name()
+				mounted, err := shared.MountOCI(t.Context(), &OCIMountRequest{ImageURL: image})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Hold the overlay busy, then make any lookup of a different
+				// sandbox's suffixed daemon observable during the retry.
+				file, err := os.Open(filepath.Join(mounted.MountPath, "witness"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = shared.UmountOCI(&OCIUmountRequest{ImageURL: image})
+				file.Close()
+				if !errors.Is(err, syscall.EBUSY) {
+					t.Fatalf("expected a busy overlay, got %v", err)
+				}
+				if record, err := worker.mountStore.Get(image); err != nil || record == nil || record.MountType != "oci" {
+					t.Errorf("provider record after busy detach: %+v %v", record, err)
+				}
+				worker.nydusSuffix = "_nydus_v3"
+				worker.mgr = &mockManager{getDaemonFunc: func(id string) *distillfs.Daemon {
+					t.Errorf("unexpected Nydus lookup on OCI retry: %s", id)
+					return nil
+				}}
+				if err := shared.CleanupUnowned(t.Context(), image); err != nil {
+					t.Fatal(err)
+				}
+				if record, err := worker.mountStore.Get(image); err != nil || record != nil {
+					t.Fatalf("provider record after successful retry: %+v %v", record, err)
+				}
+			})
 		})
 	}
 	// Real Nydus manifest/config/bootstrap acquisition over the same HTTP hostname.

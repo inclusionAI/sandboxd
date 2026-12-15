@@ -185,3 +185,32 @@ func TestManagedRetirementRetriesOnlyRemainingImage(t *testing.T) {
 		t.Fatalf("retry re-released a completed image or leaked a mount: %v", calls)
 	}
 }
+
+func TestManagedReleaseRetryLeavesReplacementMounted(t *testing.T) {
+	backend := &fakeSharedService{failRelease: true}
+	shared := NewSharedOCIService(backend)
+	m := newManagedMounts(shared)
+	req := &OCIMountRequest{ImageURL: "same"}
+	if _, err := m.acquire(t.Context(), "old", req); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.releaseOwner(t.Context(), "old"); err == nil {
+		t.Fatal("expected detach error")
+	}
+	backend.failRelease = false
+	if _, err := m.acquire(t.Context(), "new", req); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.releaseOwner(t.Context(), "old"); err != nil {
+		t.Fatal(err)
+	}
+	if backend.mounts != 2 || backend.unmounts != 2 {
+		t.Fatalf("expected fresh mount and one retry, got %+v", backend)
+	}
+	if err := m.releaseOwner(t.Context(), "new"); err != nil {
+		t.Fatal(err)
+	}
+	if backend.unmounts != 3 {
+		t.Fatal("replacement did not survive until final release")
+	}
+}
