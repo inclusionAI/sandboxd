@@ -189,7 +189,11 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 		posted := make(chan string, 1)
 		release := make(chan struct{})
 		buildkit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			posted <- r.FormValue("image")
+			var payload map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode conversion request: %v", err)
+			}
+			posted <- payload["image"]
 			<-release
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}))

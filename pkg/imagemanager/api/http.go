@@ -72,7 +72,7 @@ func NewHttpWorker(cfg *HttpWorkerConfig) (*HttpWorker, error) {
 	if cfg.Conversion.Enabled && (cfg.NydusClient == nil || cfg.NydusSuffix != conversion.NydusSuffix) {
 		return nil, fmt.Errorf("image conversion requires a Registry client and nydus_suffix = %q", conversion.NydusSuffix)
 	}
-	queue, err := conversion.New(cfg.Conversion, cfg.NydusClient.ConversionSource)
+	queue, err := conversion.New(cfg.Conversion)
 	if err != nil {
 		return nil, err
 	}

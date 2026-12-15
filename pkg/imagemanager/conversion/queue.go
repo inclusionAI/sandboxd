@@ -5,13 +5,12 @@
 package conversion
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,7 +20,6 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/sirupsen/logrus"
 
@@ -30,16 +28,12 @@ import (
 
 // BuildKit appends NydusSuffix to the submitted base tag for image_type=nydus.
 const NydusSuffix = "_nydus_v3"
-const SourceLabel = "io.akernel.nydus.source-digest"
 
 type Config struct {
 	Enabled           bool   `toml:"enabled" json:"enabled"`
 	BuildkitEndpoint  string `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
 	BuildkitTokenFile string `toml:"buildkit_token_file" json:"buildkitTokenFile"`
 }
-
-// The worker confirms the miss again and resolves a safe, immutable FROM.
-type resolveSource func(context.Context, name.Tag, string) (v1.Hash, error)
 
 type Queue struct {
 	endpoint  string
@@ -48,20 +42,16 @@ type Queue struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
-	jobs      chan name.Tag
-	resolve   resolveSource
+	jobs      chan string
 
 	mu      sync.Mutex
 	pending map[string]bool
 	recent  *simplelru.LRU[string, time.Time]
 }
 
-func New(cfg Config, resolve resolveSource) (*Queue, error) {
+func New(cfg Config) (*Queue, error) {
 	if !cfg.Enabled {
 		return nil, nil
-	}
-	if resolve == nil {
-		return nil, errors.New("image conversion requires a source resolver")
 	}
 	u, err := url.Parse(cfg.BuildkitEndpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
@@ -77,7 +67,7 @@ func New(cfg Config, resolve resolveSource) (*Queue, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	q := &Queue{
-		endpoint:  u.JoinPath("v1/builds").String(),
+		endpoint:  u.JoinPath("v1/conversions").String(),
 		tokenFile: cfg.BuildkitTokenFile,
 		client: http.Client{
 			Timeout:       10 * time.Second,
@@ -86,8 +76,7 @@ func New(cfg Config, resolve resolveSource) (*Queue, error) {
 		},
 		ctx:     ctx,
 		cancel:  cancel,
-		jobs:    make(chan name.Tag, 64),
-		resolve: resolve,
+		jobs:    make(chan string, 4096),
 		pending: make(map[string]bool),
 		recent:  recent,
 	}
@@ -115,7 +104,7 @@ func (q *Queue) EnqueueMissing(image string, probeErr error) {
 		return
 	}
 	select {
-	case q.jobs <- tag:
+	case q.jobs <- key:
 		q.pending[key] = true
 	default:
 	}
@@ -126,17 +115,17 @@ func (q *Queue) run() {
 		select {
 		case <-q.ctx.Done():
 			return
-		case tag := <-q.jobs:
+		case image := <-q.jobs:
 			if q.ctx.Err() != nil {
 				return
 			}
-			if err := q.submit(tag); err != nil && q.ctx.Err() == nil {
-				logrus.WithError(err).Warnf("Nydus submission failed for %s", tag.Name())
+			if err := q.submit(image); err != nil && q.ctx.Err() == nil {
+				logrus.WithError(err).Warnf("Nydus submission failed for %s", image)
 			}
 			// An accepted build may still be running, even after a lost reply.
 			q.mu.Lock()
-			delete(q.pending, tag.Name())
-			q.recent.Add(tag.Name(), time.Now().Add(time.Minute))
+			delete(q.pending, image)
+			q.recent.Add(image, time.Now().Add(time.Minute))
 			q.mu.Unlock()
 		}
 	}
@@ -150,17 +139,12 @@ func (q *Queue) Close() {
 	}
 }
 
-func (q *Queue) submit(tag name.Tag) error {
-	ctx, cancel := context.WithTimeout(q.ctx, 15*time.Second)
-	defer cancel()
-	digest, err := q.resolve(ctx, tag, NydusSuffix)
+func (q *Queue) submit(image string) error {
+	body, err := json.Marshal(map[string]string{"image": image, "image_type": "nydus"})
 	if err != nil {
-		return errors.New("cannot verify conversion source or destination")
+		return err
 	}
-	if digest.Algorithm != "sha256" || ctx.Err() != nil {
-		return nil
-	}
-	req, err := q.buildRequest(ctx, tag, digest)
+	req, err := http.NewRequestWithContext(q.ctx, http.MethodPost, q.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -168,55 +152,19 @@ func (q *Queue) submit(tag name.Tag) error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := q.client.Do(req)
 	if err != nil {
 		return errors.New("BuildKit request failed")
 	}
+	// Drain small task responses for connection reuse. Build completion is asynchronous.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
 		return fmt.Errorf("BuildKit returned HTTP %d", resp.StatusCode)
 	}
 	return nil
-}
-
-func (q *Queue) buildRequest(ctx context.Context, tag name.Tag, digest v1.Hash) (*http.Request, error) {
-	source := tag.Context().Digest(digest.String()).Name()
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
-	for key, value := range map[string]string{
-		"image": tag.Name(), "image_type": "nydus", "sync": "false", "mode": "default_mode",
-		"retry": "0", "timeout_seconds": "1800",
-	} {
-		if err := form.WriteField(key, value); err != nil {
-			return nil, err
-		}
-	}
-	part, err := form.CreateFormFile("file", "source.zip")
-	if err != nil {
-		return nil, err
-	}
-	archive := zip.NewWriter(part)
-	dockerfile, err := archive.Create("Dockerfile")
-	if err != nil {
-		return nil, err
-	}
-	if _, err := fmt.Fprintf(dockerfile, "FROM %s\nLABEL %s=%s\n", source, SourceLabel, digest); err != nil {
-		return nil, err
-	}
-	if err := archive.Close(); err != nil {
-		return nil, err
-	}
-	if err := form.Close(); err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.endpoint, &body)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", form.FormDataContentType())
-	return req, nil
 }
 
 // Reopen the mounted secret for rotation. A FIFO must not block shutdown.

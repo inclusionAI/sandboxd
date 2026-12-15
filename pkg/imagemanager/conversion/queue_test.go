@@ -4,7 +4,6 @@
 package conversion
 
 import (
-	"archive/zip"
 	"context"
 	"io"
 	"net/http"
@@ -16,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/stretchr/testify/require"
 )
@@ -26,35 +23,41 @@ func TestAsyncConversion(t *testing.T) {
 	const repo = "registry.example/team/app"
 	digest := "sha256:" + strings.Repeat("1", 64)
 	source, target := repo+"@"+digest, repo+":v1"
-	requests, accept := make(chan *http.Request), make(chan struct{}, 1)
+	type submission struct{ method, path, auth, contentType, body string }
+	requests, accept := make(chan submission), make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseMultipartForm(1 << 20)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read conversion request: %v", err)
+			return
+		}
 		select {
-		case requests <- r:
+		case requests <- submission{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)}:
 		case <-r.Context().Done():
 			return
 		}
 		select {
 		case <-accept:
 			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"id":"task-1","status":"queued"}`)
 		case <-r.Context().Done():
 		}
 	}))
 	t.Cleanup(srv.Close)
-	next := func() *http.Request {
+	next := func() submission {
 		select {
 		case r := <-requests:
 			return r
 		case <-time.After(2 * time.Second):
 			t.Fatal("missing BuildKit submission")
-			return nil
+			return submission{}
 		}
 	}
 	path := filepath.Join(t.TempDir(), "token")
 	require.NoError(t, os.WriteFile(path, []byte("first\n"), 0600))
-	resolve := func(context.Context, name.Tag, string) (v1.Hash, error) { return v1.NewHash(digest) }
-	q, err := New(Config{Enabled: true, BuildkitEndpoint: srv.URL, BuildkitTokenFile: path}, resolve)
+	q, err := New(Config{Enabled: true, BuildkitEndpoint: srv.URL + "/prefix", BuildkitTokenFile: path})
 	require.NoError(t, err)
+	q.client.Timeout = 0 // Keep the second request blocked until Close, even on slow builders.
 	t.Cleanup(q.Close)
 	miss := func(tag string) *transport.Error {
 		req := httptest.NewRequest(http.MethodGet, "https://registry.example/v2/team/app/manifests/"+tag+NydusSuffix, nil)
@@ -63,6 +66,12 @@ func TestAsyncConversion(t *testing.T) {
 	foreign := miss("v1")
 	foreign.Request.URL.Host = "another.example"
 	q.EnqueueMissing(target, foreign)
+	ambiguous := miss("v1")
+	ambiguous.Errors = nil
+	q.EnqueueMissing(target, ambiguous)
+	mixed := miss("v1")
+	mixed.Errors = append(mixed.Errors, transport.Diagnostic{Code: transport.DeniedErrorCode})
+	q.EnqueueMissing(target, mixed)
 	q.EnqueueMissing(source, miss("v1"))
 	q.EnqueueMissing(target, miss("v2"))
 	q.EnqueueMissing(target, context.DeadlineExceeded)
@@ -72,23 +81,10 @@ func TestAsyncConversion(t *testing.T) {
 	require.Zero(t, unexpected)
 	q.EnqueueMissing(target, miss("v1"))
 	r := next()
-	require.Equal(t, "POST /v1/builds", r.Method+" "+r.URL.Path)
-	require.Equal(t, "Bearer first", r.Header.Get("Authorization"))
-	require.Equal(t, "nydus", r.FormValue("image_type"))
-	require.Equal(t, "false", r.FormValue("sync"))
-	require.Equal(t, "default_mode", r.FormValue("mode"))
-	require.Equal(t, target, r.FormValue("image"))
-	f, info, err := r.FormFile("file")
-	require.NoError(t, err)
-	defer f.Close()
-	z, err := zip.NewReader(f, info.Size)
-	require.NoError(t, err)
-	in, err := z.Open("Dockerfile")
-	require.NoError(t, err)
-	defer in.Close()
-	data, err := io.ReadAll(in)
-	require.NoError(t, err)
-	require.Equal(t, "FROM "+source+"\nLABEL "+SourceLabel+"="+digest+"\n", string(data))
+	require.Equal(t, "POST /prefix/v1/conversions", r.method+" "+r.path)
+	require.Equal(t, "Bearer first", r.auth)
+	require.Equal(t, "application/json", r.contentType)
+	require.JSONEq(t, `{"image":"registry.example/team/app:v1","image_type":"nydus"}`, r.body)
 	for range 100 {
 		q.EnqueueMissing(target, miss("v1"))
 	}
@@ -96,15 +92,36 @@ func TestAsyncConversion(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("rotated"), 0600))
 	q.EnqueueMissing(repo+":v2", miss("v2"))
 	accept <- struct{}{}
-	require.Equal(t, "Bearer rotated", next().Header.Get("Authorization"))
+	require.Equal(t, "Bearer rotated", next().auth)
 	q.EnqueueMissing(target, miss("v1"))
 	require.Empty(t, q.jobs)
 
 	// The second request is still blocked. Overflow must not stall startup.
-	for i := range 65 {
+	require.Equal(t, 4096, cap(q.jobs))
+	for i := range cap(q.jobs) + 1 {
 		version := "queued-" + strconv.Itoa(i)
 		q.EnqueueMissing(repo+":"+version, miss(version))
 	}
-	require.Len(t, q.jobs, 64)
+	require.Len(t, q.jobs, 4096)
+	q.mu.Lock()
+	dropped := q.pending[repo+":queued-4096"]
+	q.mu.Unlock()
+	require.False(t, dropped, "a full queue must not prevent a later retry")
 	q.Close()
+}
+
+func TestConversionSubmissionFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(path, []byte("secret"), 0600))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/conversions" {
+			t.Errorf("unexpected fallback request to %s", r.URL.Path)
+		}
+		http.Error(w, "busy", http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	q, err := New(Config{Enabled: true, BuildkitEndpoint: srv.URL, BuildkitTokenFile: path})
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+	require.ErrorContains(t, q.submit("registry.example/team/app:v1"), "HTTP 429")
 }

@@ -126,13 +126,6 @@ func NormalizeImageRef(imageRef string) string {
 	return ref
 }
 
-// OriginManifest reads the top-level descriptor without silently selecting a
-// platform from an index. Background publication must check the origin tag.
-func (c *Client) OriginManifest(ctx context.Context, tag name.Tag) (*remote.Descriptor, error) {
-	return remote.Get(tag, remote.WithContext(ctx), remote.WithAuthFromKeychain(c.keychain),
-		remote.WithTransport(c.getOrCreateTransport("")))
-}
-
 // MissingManifest excludes auth errors, ambiguous 404s and missing child manifests.
 func MissingManifest(err error, tag name.Tag) bool {
 	var resp *registrytransport.Error
