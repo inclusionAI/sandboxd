@@ -59,6 +59,7 @@ func (opts *DaemonCreateOpt) overwriteOSSConfig() bool {
 type Manager interface {
 	CreateDaemon(opts *DaemonCreateOpt) error
 	GetDaemon(id string) *Daemon
+	HasRunningDaemon(id string) bool
 	CleanupDaemon(daemonID string) error
 	ListDaemons() []DaemonInfo
 	SetDaemonReferenced(daemonID string, referenced bool)
@@ -544,6 +545,15 @@ func (mgr *manager) CreateDaemon(opts *DaemonCreateOpt) error {
 	}
 	mgr.daemons[d.meta.ID] = d
 	return nil
+}
+
+// HasRunningDaemon checks a candidate without extending its lifetime or
+// clearing a failed mount's GC flag as GetDaemon would.
+func (mgr *manager) HasRunningDaemon(id string) bool {
+	mgr.mu.RLock()
+	d := mgr.daemons[id]
+	mgr.mu.RUnlock()
+	return d != nil && d.getState() == DaemonStateRunning && d.IsAlive()
 }
 
 func (mgr *manager) GetDaemon(id string) *Daemon {

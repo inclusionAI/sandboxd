@@ -98,7 +98,14 @@ type HttpWorker struct {
 
 	nydusOperations keyedlock.Locks
 	imageOperations keyedlock.Locks
-	ociRefs         sync.Map // image URL -> int, serialized per URL by imageOperations
+	imageRefs       sync.Map // requested URL -> imageRef, serialized by imageOperations
+}
+
+// Keep the selected provider until the last release. A Nydus URL may
+// include the configured suffix even when the requested URL does not.
+type imageRef struct {
+	refs     int
+	nydusURL string
 }
 
 // Close releases resources held by the HttpWorker (e.g., mount store DB).
@@ -447,39 +454,58 @@ type nydusMountAttempt struct {
 	detected     bool
 }
 
-// tryMountNydus attempts to mount an image as Nydus format.
-// Returns mount point on success, or error if image is not Nydus or mount fails.
-func (w *HttpWorker) tryMountNydus(ctx context.Context, imageURL string) (nydusMountAttempt, error) {
-	return w.mountNydusOnceContext(ctx, imageURL, func() (nydusMountAttempt, error) {
-		// Recheck the cache under this image's cancelable operation lock.
-		if isNydus, found := w.nydusCache.Get(imageURL); found {
-			if !isNydus {
-				return nydusMountAttempt{}, fmt.Errorf("not a Nydus image (cached)")
-			}
-			info, err := w.mountNydusContext(ctx, &NydusMountRequest{ImageURL: imageURL})
-			if err != nil {
-				return nydusMountAttempt{detected: true}, fmt.Errorf("failed to mount Nydus image: %w", err)
-			}
-			return nydusMountAttempt{mountPoint: info.MountPoint, env: info.Env, imageProcess: info.ImageProcess, detected: true}, nil
-		}
+func (w *HttpWorker) nydusCandidates(image string) []string {
+	if w.nydusSuffix == "" {
+		return []string{image}
+	}
+	return []string{image, image + w.nydusSuffix}
+}
 
-		// Cache miss, fetch and check.
-		logrus.Debugf("cache miss for %s, fetching from registry", imageURL)
-		isNydus, err := w.nydusClient.ProbeImageFormat(ctx, imageURL, w.ociMgr.RegistryProxyURL())
+// Check both local names before probing even the original tag. The format
+// cache may expire while a recovered or explicitly mounted daemon is live.
+func (w *HttpWorker) localNydusURL(candidates []string) string {
+	if w.mgr == nil {
+		return ""
+	}
+	for _, candidate := range candidates {
+		if w.mgr.HasRunningDaemon(generateNydusID(candidate)) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func (w *HttpWorker) checkNydusFormat(ctx context.Context, image string) error {
+	isNydus, found := w.nydusCache.Get(image)
+	if !found {
+		var err error
+		isNydus, err = w.nydusClient.ProbeImageFormat(ctx, image, w.ociMgr.RegistryProxyURL())
 		if err != nil {
-			return nydusMountAttempt{}, fmt.Errorf("failed to check image format: %w", err)
+			return fmt.Errorf("failed to check image format: %w", err)
 		}
-		w.nydusCache.Set(imageURL, isNydus)
+		w.nydusCache.Set(image, isNydus)
+	}
+	if !isNydus {
+		return fmt.Errorf("not a Nydus image")
+	}
+	return nil
+}
 
-		if !isNydus {
-			return nydusMountAttempt{}, fmt.Errorf("not a Nydus image")
+// Serialize by the resolved URL so an explicit tag and a fallback cannot
+// race the last release of their shared daemon.
+func (w *HttpWorker) tryMountNydus(ctx context.Context, image, target string, ref imageRef) (nydusMountAttempt, error) {
+	return w.mountNydusOnceContext(ctx, target, func() (nydusMountAttempt, error) {
+		if ref.nydusURL == "" {
+			if err := w.checkNydusFormat(ctx, target); err != nil {
+				return nydusMountAttempt{}, err
+			}
 		}
-
-		logrus.Infof("detected Nydus image at %s, routing to Nydus mount", imageURL)
-		info, err := w.mountNydusContext(ctx, &NydusMountRequest{ImageURL: imageURL})
+		// MountContext still checks daemon health on every acquisition.
+		info, err := w.mountNydusContext(ctx, &NydusMountRequest{ImageURL: target})
 		if err != nil {
 			return nydusMountAttempt{detected: true}, fmt.Errorf("failed to mount Nydus image: %w", err)
 		}
+		w.imageRefs.Store(image, imageRef{refs: ref.refs + 1, nydusURL: target})
 		return nydusMountAttempt{mountPoint: info.MountPoint, env: info.Env, imageProcess: info.ImageProcess, detected: true}, nil
 	})
 }
@@ -516,41 +542,33 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 	}
 	defer unlock()
 
-	// Keep using a live OCI mount even if a Nydus sibling appears.
-	// A zero count means the last physical detach needs to finish first.
-	var refs int
-	if count, ok := w.ociRefs.Load(req.ImageURL); ok {
-		refs = count.(int)
-		if refs == 0 {
-			if err := w.detachOCI(req.ImageURL); err != nil {
-				return nil, err
-			}
+	// Only a failed OCI detach leaves an entry with zero references.
+	value, found := w.imageRefs.Load(req.ImageURL)
+	ref, _ := value.(imageRef)
+	if found && ref.refs == 0 {
+		if err := w.detachOCI(req.ImageURL); err != nil {
+			return nil, err
 		}
 	}
 
-	if refs == 0 && w.nydusClient != nil {
-		// Try original URL
-		if attempt, err := w.tryMountNydus(ctx, req.ImageURL); err == nil {
-			w.recordMount(req.ImageURL, "nydus", req.ImageURL, attempt.mountPoint)
-			return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
-		} else if ctx.Err() != nil {
-			return nil, ctx.Err()
-		} else if attempt.detected {
-			logrus.WithError(err).Warnf("detected Nydus image for %s but Nydus mount failed, skip OCI fallback", req.ImageURL)
-			return nil, err
+	if w.nydusClient != nil && (ref.refs == 0 || ref.nydusURL != "") {
+		candidates := w.nydusCandidates(req.ImageURL)
+		if ref.nydusURL == "" {
+			ref.nydusURL = w.localNydusURL(candidates)
 		}
-
-		// Try with suffix if configured
-		if w.nydusSuffix != "" {
-			imageWithSuffix := req.ImageURL + w.nydusSuffix
-			logrus.Infof("trying Nydus detection with suffix: %s", imageWithSuffix)
-			if attempt, err := w.tryMountNydus(ctx, imageWithSuffix); err == nil {
-				w.recordMount(req.ImageURL, "nydus", imageWithSuffix, attempt.mountPoint)
+		if ref.nydusURL != "" {
+			candidates = []string{ref.nydusURL}
+		}
+		for _, candidate := range candidates {
+			attempt, err := w.tryMountNydus(ctx, req.ImageURL, candidate, ref)
+			if err == nil {
+				w.recordMount(req.ImageURL, "nydus", candidate, attempt.mountPoint)
 				return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
-			} else if ctx.Err() != nil {
+			}
+			if ctx.Err() != nil {
 				return nil, ctx.Err()
-			} else if attempt.detected {
-				logrus.WithError(err).Warnf("detected Nydus image for %s via suffix %s but Nydus mount failed, skip OCI fallback", req.ImageURL, imageWithSuffix)
+			}
+			if attempt.detected {
 				return nil, err
 			}
 		}
@@ -560,10 +578,11 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 	if err != nil {
 		return nil, err
 	}
-	if refs == 0 {
+	if ref.refs == 0 {
 		w.recordMount(req.ImageURL, "oci", "", mountPoint)
 	}
-	w.ociRefs.Store(req.ImageURL, refs+1)
+	ref.refs++
+	w.imageRefs.Store(req.ImageURL, ref)
 	return &OCIMountResponse{MountPath: mountPoint, Env: envVars, ImageProcess: imageProcess}, nil
 }
 
@@ -603,11 +622,7 @@ func (w *HttpWorker) ImageProcess(ctx context.Context, imageURL string) (*imagec
 	// The mount store is optional. When disabled, discover an active Nydus
 	// daemon using the same original/suffix candidates as MountOCI.
 	if !useOCI && w.mgr != nil {
-		candidates := []string{imageURL}
-		if w.nydusSuffix != "" {
-			candidates = append(candidates, imageURL+w.nydusSuffix)
-		}
-		for _, candidate := range candidates {
+		for _, candidate := range w.nydusCandidates(imageURL) {
 			if d := w.mgr.GetDaemon(generateNydusID(candidate)); d != nil {
 				return d.ResolveImageProcess(ctx)
 			}
@@ -646,14 +661,19 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 	unlock, _ := w.imageOperations.Acquire(context.Background(), req.ImageURL)
 	defer unlock()
 
-	if count, ok := w.ociRefs.Load(req.ImageURL); ok {
-		if refs := count.(int); refs > 1 {
-			w.ociRefs.Store(req.ImageURL, refs-1)
+	if value, ok := w.imageRefs.Load(req.ImageURL); ok {
+		ref := value.(imageRef)
+		if ref.refs > 1 {
+			ref.refs--
+			w.imageRefs.Store(req.ImageURL, ref)
 			return nil
 		}
-		// The caller has returned its reference even if physical cleanup fails.
+		if ref.nydusURL != "" {
+			w.releaseNydus(req.ImageURL, ref.nydusURL)
+			return nil
+		}
 		if err := w.detachOCI(req.ImageURL); err != nil {
-			w.ociRefs.Store(req.ImageURL, 0)
+			w.imageRefs.Store(req.ImageURL, imageRef{})
 			logrus.WithError(err).Warnf("OCI cleanup pending for %s", req.ImageURL)
 		}
 		return nil
@@ -687,19 +707,42 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 	return w.unmountOCILegacy(req)
 }
 
-// detachOCI runs under the image lock. Never resolve a failed OCI detach
-// through a Nydus alias that another sandbox may now be using.
+// A fallback tag and an explicit suffixed tag can share one daemon.
+// Serialize the last release with acquisitions of either name.
+func (w *HttpWorker) releaseNydus(image, target string) {
+	unlock, _ := w.nydusOperations.Acquire(context.Background(), target)
+	defer unlock()
+	w.forgetMount(image)
+	other := target
+	if image == target {
+		other = strings.TrimSuffix(target, w.nydusSuffix)
+	}
+	if v, ok := w.imageRefs.Load(other); ok && v.(imageRef).nydusURL == target {
+		return
+	}
+	// The reference is returned even if GC already removed the daemon.
+	// Never replay this unmount against a replacement daemon.
+	if _, err := w.UnmountNydus(&NydusUmountRequest{ImageURL: target}); err != nil {
+		logrus.WithError(err).Warnf("failed to unmount Nydus image %s", target)
+	}
+}
+
+// Never resolve a failed OCI detach through a Nydus alias.
 func (w *HttpWorker) detachOCI(image string) error {
 	if err := w.ociMgr.UnmountImageWithContext(w.ctx, image); err != nil {
 		return err
 	}
-	w.ociRefs.Delete(image)
+	w.forgetMount(image)
+	return nil
+}
+
+func (w *HttpWorker) forgetMount(image string) {
+	w.imageRefs.Delete(image)
 	if w.mountStore != nil {
 		if err := w.mountStore.Delete(image); err != nil {
 			logrus.WithError(err).Errorf("failed to delete mount record for %s", image)
 		}
 	}
-	return nil
 }
 
 // unmountOCILegacy is the original UnmountOCI logic, used when no mount store record exists.
