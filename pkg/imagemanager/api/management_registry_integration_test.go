@@ -21,9 +21,11 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/oci"
+	"github.com/stretchr/testify/require"
 )
 
 // This exercises the actual Unix management endpoint, registry clients, OCI
@@ -183,6 +185,57 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 			}
 		})
 	}
+	t.Run("only-new-roots-submit-without-waiting", func(t *testing.T) {
+		posted := make(chan string, 1)
+		release := make(chan struct{})
+		buildkit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode conversion request: %v", err)
+			}
+			posted <- payload["image"]
+			<-release
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer buildkit.Close()
+		token := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(token, []byte("test"), 0600))
+		client, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
+		require.NoError(t, err)
+		manager, err := oci.NewManager(t.TempDir(), "", client)
+		require.NoError(t, err)
+		defer manager.Close()
+		worker, err := NewHttpWorker(&HttpWorkerConfig{
+			OCIManager: manager, NydusClient: nydus.NewRegistryClientFromShared(client),
+			DBPath:      filepath.Join(t.TempDir(), "mounts.db"),
+			NydusSuffix: conversion.NydusSuffix,
+			Conversion:  conversion.Config{Enabled: true, BuildkitEndpoint: buildkit.URL, BuildkitTokenFile: token},
+		})
+		require.NoError(t, err)
+		defer worker.Close()
+		defer close(release)
+
+		volume := tag.Context().Tag("volume")
+		require.NoError(t, remote.Write(volume, img))
+		_, err = worker.MountOCI(t.Context(), &OCIMountRequest{ImageURL: volume.Name()})
+		require.NoError(t, err)
+		require.NoError(t, worker.UnmountOCI(&OCIUmountRequest{ImageURL: volume.Name()}))
+		ctx, cancel := context.WithTimeout(WithRootfsConversion(t.Context()), 5*time.Second)
+		defer cancel()
+		root, err := worker.MountOCI(ctx, &OCIMountRequest{ImageURL: tag.Name()})
+		require.NoError(t, err)
+		data, err := os.ReadFile(filepath.Join(root.MountPath, "witness"))
+		require.NoError(t, err)
+		require.Equal(t, content, string(data))
+		require.NoError(t, ctx.Err())
+		select {
+		case got := <-posted:
+			require.Equal(t, tag.Name(), got)
+		case <-ctx.Done():
+			t.Fatal("missing conversion request")
+		}
+		require.NoError(t, worker.UnmountOCI(&OCIUmountRequest{ImageURL: tag.Name()}))
+	})
 	// Real Nydus manifest/config/bootstrap acquisition over the same HTTP hostname.
 	// This fixture checks transport/extraction; real FUSE C/R is separately qualified.
 	buf.Reset()

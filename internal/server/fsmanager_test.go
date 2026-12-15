@@ -17,14 +17,24 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/stretchr/testify/require"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	imageapi "github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/oci"
 	"github.com/inclusionAI/sandboxd/pkg/store"
 )
@@ -122,6 +132,48 @@ func prepareAndCommitFS(t *testing.T, manager *fsManager, sandboxID string) {
 	if err := manager.Commit(sandboxID, prepared); err != nil {
 		t.Fatalf("Commit() error = %v", err)
 	}
+}
+
+type registryRootService struct {
+	*imageapi.HttpWorker
+	client *nydus.RegistryClient
+}
+
+func (s *registryRootService) MountOCI(ctx context.Context, req *imageapi.OCIMountRequest) (*imageapi.OCIMountResponse, error) {
+	_, err := s.client.ProbeImageFormat(ctx, req.ImageURL, "")
+	return &imageapi.OCIMountResponse{MountPath: "/mnt/root"}, err
+}
+
+func (s *registryRootService) UmountOCI(*imageapi.OCIUmountRequest) error { return nil }
+
+func TestDisabledConversionReusesRootWithoutRegistry(t *testing.T) {
+	server := httptest.NewServer(registry.New())
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	tag, err := name.NewTag(host+"/team/app:v1", name.Insecure)
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(tag, empty.Image))
+	client, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
+	require.NoError(t, err)
+	probe := nydus.NewRegistryClientFromShared(client)
+	worker, err := imageapi.NewHttpWorker(&imageapi.HttpWorkerConfig{NydusClient: probe, NydusSuffix: "_nydus_v3"})
+	require.NoError(t, err)
+	defer worker.Close()
+	manager := newFSManager(&registryRootService{worker, probe})
+	defer manager.Shutdown()
+	start := func(id string) {
+		t.Helper()
+		request := fsTestStartRequest(id)
+		request.Mounts = nil
+		request.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: tag.Name()}
+		prepared, err := manager.Prepare(t.Context(), request)
+		require.NoError(t, err)
+		require.NoError(t, manager.Commit(id, prepared))
+	}
+	start("first")
+	server.Close()
+	start("second")
+	require.Same(t, manager.sandboxRootfs["first"].RootFS, manager.sandboxRootfs["second"].RootFS)
 }
 
 func TestFSManagerCommitRollsBackFailedPersistence(t *testing.T) {

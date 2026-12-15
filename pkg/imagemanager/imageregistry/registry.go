@@ -126,6 +126,23 @@ func NormalizeImageRef(imageRef string) string {
 	return ref
 }
 
+// MissingManifest excludes auth errors, ambiguous 404s and missing child manifests.
+func MissingManifest(err error, tag name.Tag) bool {
+	var resp *registrytransport.Error
+	if !errors.As(err, &resp) || resp.StatusCode != http.StatusNotFound || len(resp.Errors) == 0 ||
+		resp.Request == nil || resp.Request.URL == nil || resp.Request.Method != http.MethodGet ||
+		!strings.EqualFold(resp.Request.URL.Host, tag.Context().RegistryStr()) ||
+		resp.Request.URL.Path != "/v2/"+tag.Context().RepositoryStr()+"/manifests/"+tag.TagStr() {
+		return false
+	}
+	for _, diagnostic := range resp.Errors {
+		if diagnostic.Code != registrytransport.ManifestUnknownErrorCode {
+			return false
+		}
+	}
+	return true
+}
+
 // FetchImageWithFallback fetches through an optional proxy, then the origin.
 // Both attempts obey explicit operator transport policy when configured.
 func (c *Client) FetchImageWithFallback(ctx context.Context, imageRef string, proxyURL string) (v1.Image, error) {
