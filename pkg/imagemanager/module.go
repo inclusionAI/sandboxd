@@ -145,9 +145,10 @@ func NewModule(cfg Config) (*Module, error) {
 		return nil, fmt.Errorf("imagemanager: http worker: %w", err)
 	}
 
-	// Rootfs and volume caches own independent references to the same
-	// image URL even when the optional management socket is disabled.
-	shared := api.NewSharedOCIService(worker)
+	var shared api.Service = worker
+	if cfg.ManagementSocket != "" {
+		shared = api.NewSharedOCIService(worker)
+	}
 	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, service: shared}
 	if cfg.ManagementSocket != "" {
 		management, err := api.ListenManagement(cfg.ManagementSocket, shared, sharedRegistryClient)

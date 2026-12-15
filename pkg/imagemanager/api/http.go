@@ -28,6 +28,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -96,6 +97,8 @@ type HttpWorker struct {
 	mountStore  *MountStore
 
 	nydusOperations keyedlock.Locks
+	imageOperations keyedlock.Locks
+	ociRefs         sync.Map // image URL -> int, serialized per URL by imageOperations
 }
 
 // Close releases resources held by the HttpWorker (e.g., mount store DB).
@@ -507,8 +510,25 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		return nil, fmt.Errorf("image_url is required")
 	}
 
-	// Try to detect Nydus image if nydusClient is available
-	if w.nydusClient != nil {
+	unlock, err := w.imageOperations.Acquire(ctx, req.ImageURL)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	// Keep using a live OCI mount even if a Nydus sibling appears.
+	// A zero count means the last physical detach needs to finish first.
+	var refs int
+	if count, ok := w.ociRefs.Load(req.ImageURL); ok {
+		refs = count.(int)
+		if refs == 0 {
+			if err := w.detachOCI(req.ImageURL); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if refs == 0 && w.nydusClient != nil {
 		// Try original URL
 		if attempt, err := w.tryMountNydus(ctx, req.ImageURL); err == nil {
 			w.recordMount(req.ImageURL, "nydus", req.ImageURL, attempt.mountPoint)
@@ -536,13 +556,14 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		}
 	}
 
-	// Fallback to regular OCI mount flow.
-	logrus.Infof("no Nydus image detected, using OCI overlay mount for %s", req.ImageURL)
 	mountPoint, envVars, imageProcess, err := w.ociMgr.MountImageConfigWithContext(ctx, req.ImageURL)
 	if err != nil {
 		return nil, err
 	}
-	w.recordMount(req.ImageURL, "oci", "", mountPoint)
+	if refs == 0 {
+		w.recordMount(req.ImageURL, "oci", "", mountPoint)
+	}
+	w.ociRefs.Store(req.ImageURL, refs+1)
 	return &OCIMountResponse{MountPath: mountPoint, Env: envVars, ImageProcess: imageProcess}, nil
 }
 
@@ -622,37 +643,63 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 		return fmt.Errorf("image_url is required")
 	}
 
+	unlock, _ := w.imageOperations.Acquire(context.Background(), req.ImageURL)
+	defer unlock()
+
+	if count, ok := w.ociRefs.Load(req.ImageURL); ok {
+		if refs := count.(int); refs > 1 {
+			w.ociRefs.Store(req.ImageURL, refs-1)
+			return nil
+		}
+		// The caller has returned its reference even if physical cleanup fails.
+		if err := w.detachOCI(req.ImageURL); err != nil {
+			w.ociRefs.Store(req.ImageURL, 0)
+			logrus.WithError(err).Warnf("OCI cleanup pending for %s", req.ImageURL)
+		}
+		return nil
+	}
+
 	// Try mount store first for accurate routing
 	if w.mountStore != nil {
 		record, err := w.mountStore.Get(req.ImageURL)
 		if err != nil {
-			return fmt.Errorf("read mount record for %s: %w", req.ImageURL, err)
-		}
-		if record != nil {
-			// A retry must use the same provider even if a different sandbox
-			// has since mounted the suffixed image explicitly.
+			logrus.Warnf("failed to query mount store for %s: %v, falling back to legacy", req.ImageURL, err)
+		} else if record != nil {
+			defer func() {
+				if delErr := w.mountStore.Delete(req.ImageURL); delErr != nil {
+					logrus.Errorf("failed to delete mount record for %s: %v", req.ImageURL, delErr)
+				}
+			}()
+
 			switch record.MountType {
 			case "nydus":
 				logrus.Infof("mount store: image %s was mounted as Nydus (url=%s), unmounting via Nydus", req.ImageURL, record.NydusImageURL)
-				_, err = w.UnmountNydus(&NydusUmountRequest{ImageURL: record.NydusImageURL})
-			case "oci":
-				logrus.Infof("mount store: image %s was mounted as OCI, unmounting via OCI manager", req.ImageURL)
-				err = w.ociMgr.UnmountImageWithContext(w.ctx, req.ImageURL)
-			default:
-				return fmt.Errorf("unsupported mount type %q for image %s", record.MountType, req.ImageURL)
-			}
-			if err != nil {
+				_, err := w.UnmountNydus(&NydusUmountRequest{ImageURL: record.NydusImageURL})
 				return err
+			default:
+				logrus.Infof("mount store: image %s was mounted as OCI, unmounting via OCI manager", req.ImageURL)
+				return w.ociMgr.UnmountImageWithContext(w.ctx, req.ImageURL)
 			}
-			if err := w.mountStore.Delete(req.ImageURL); err != nil {
-				logrus.Errorf("failed to delete mount record for %s: %v", req.ImageURL, err)
-			}
-			return nil
 		}
 	}
 
 	// Legacy fallback: no record found, use daemon lookup
 	return w.unmountOCILegacy(req)
+}
+
+// detachOCI runs under the image lock. Never resolve a failed OCI detach
+// through a Nydus alias that another sandbox may now be using.
+func (w *HttpWorker) detachOCI(image string) error {
+	if err := w.ociMgr.UnmountImageWithContext(w.ctx, image); err != nil {
+		return err
+	}
+	w.ociRefs.Delete(image)
+	if w.mountStore != nil {
+		if err := w.mountStore.Delete(image); err != nil {
+			logrus.WithError(err).Errorf("failed to delete mount record for %s", image)
+		}
+	}
+	return nil
 }
 
 // unmountOCILegacy is the original UnmountOCI logic, used when no mount store record exists.

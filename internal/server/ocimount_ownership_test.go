@@ -6,8 +6,6 @@ package server
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -254,76 +252,4 @@ func TestOCIMountShutdownRetainsFailedRelease(t *testing.T) {
 	manager.cleanupAllOciUnmounts()
 	require.Empty(t, manager.entries)
 	require.EqualValues(t, 2, backend.unmounts.Load())
-}
-
-func TestFailedRootfsDetachIsRetriedBeforeVolumeAcquire(t *testing.T) {
-	backend := &ownershipBackend{}
-	m := newFSManager(imageapi.NewSharedOCIService(backend))
-	defer m.Shutdown()
-	req := fsTestStartRequest("root")
-	req.Mounts = nil
-	root, err := m.Prepare(t.Context(), req)
-	require.NoError(t, err)
-	require.NoError(t, m.Commit(req.SandboxID, root))
-
-	// The rootfs cache drops the entry even when the backend is busy.
-	backend.failRelease.Store(true)
-	require.NoError(t, m.Release(req.SandboxID))
-	image := req.Rootfs.GetImageUrl()
-	_, err = m.oci.mountOCI(image)
-	require.ErrorContains(t, err, "busy")
-	backend.failRelease.Store(false)
-	_, err = m.oci.mountOCI(image)
-	require.NoError(t, err)
-	require.EqualValues(t, 2, backend.mounts.Load())
-	require.NoError(t, m.oci.unmountOCI(image))
-	require.EqualValues(t, 4, backend.unmounts.Load())
-}
-
-type detachedVolumeBackend struct {
-	imageapi.Service
-	dir      string
-	releases int
-}
-
-func (b *detachedVolumeBackend) MountOCI(context.Context, *imageapi.OCIMountRequest) (*imageapi.OCIMountResponse, error) {
-	err := os.WriteFile(filepath.Join(b.dir, "witness"), []byte("mounted"), 0600)
-	return &imageapi.OCIMountResponse{MountPath: b.dir}, err
-}
-
-func (b *detachedVolumeBackend) UmountOCI(*imageapi.OCIUmountRequest) error {
-	b.releases++
-	if b.releases == 2 {
-		return nil // Retry commits the pending metadata update.
-	}
-	if err := os.Remove(filepath.Join(b.dir, "witness")); err != nil {
-		return err
-	}
-	if b.releases == 1 {
-		return errors.New("metadata update failed after detach")
-	}
-	return nil
-}
-
-func TestFailedVolumeReleaseDoesNotPublishDetachedRootfs(t *testing.T) {
-	backend := &detachedVolumeBackend{dir: t.TempDir()}
-	m := newFSManager(imageapi.NewSharedOCIService(backend))
-	defer m.Shutdown()
-	req := fsTestStartRequest("new-root")
-	req.Mounts = nil
-	image := req.Rootfs.GetImageUrl()
-	_, err := m.oci.mountOCI(image)
-	require.NoError(t, err)
-	require.ErrorContains(t, m.oci.unmountOCI(image), "metadata update failed")
-
-	root, err := m.Prepare(t.Context(), req)
-	require.NoError(t, err)
-	require.NoError(t, m.Commit(req.SandboxID, root))
-	witness := filepath.Join(root.RootfsPath(), "witness")
-	require.FileExists(t, witness)
-	require.NoError(t, m.oci.unmountOCI(image), "retry old volume release")
-	require.FileExists(t, witness)
-	require.Equal(t, 2, backend.releases)
-	require.NoError(t, m.Release(req.SandboxID))
-	require.NoFileExists(t, witness)
 }

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -23,10 +22,10 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
-	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/oci"
+	"github.com/stretchr/testify/require"
 )
 
 // This exercises the actual Unix management endpoint, registry clients, OCI
@@ -62,6 +61,11 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg, err := img.ConfigFile()
+	require.NoError(t, err)
+	cfg.Config.Env = []string{"SHARED=1"}
+	img, err = mutate.Config(img, cfg.Config)
+	require.NoError(t, err)
 	tag, err := name.NewTag(host+"/managed/probe:latest", name.Insecure)
 	if err != nil {
 		t.Fatal(err)
@@ -185,37 +189,42 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 				t.Fatalf("mount leaked: %v %v", mounts, err)
 			}
 
-			t.Run("busy-detach-keeps-provider", func(t *testing.T) {
-				image := tag.Name()
-				mounted, err := shared.MountOCI(t.Context(), &OCIMountRequest{ImageURL: image})
-				if err != nil {
-					t.Fatal(err)
-				}
-				// Hold the overlay busy, then make any lookup of a different
-				// sandbox's suffixed daemon observable during the retry.
-				file, err := os.Open(filepath.Join(mounted.MountPath, "witness"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				err = shared.UmountOCI(&OCIUmountRequest{ImageURL: image})
-				file.Close()
-				if !errors.Is(err, syscall.EBUSY) {
-					t.Fatalf("expected a busy overlay, got %v", err)
-				}
-				if record, err := worker.mountStore.Get(image); err != nil || record == nil || record.MountType != "oci" {
-					t.Errorf("provider record after busy detach: %+v %v", record, err)
-				}
+			// Without a management socket, rootfs and volume caches both call
+			// the worker directly. A later Nydus publication must not switch
+			// the provider while the first owner still holds the OCI mount.
+			t.Run("shared-oci", func(t *testing.T) {
+				req := &OCIMountRequest{ImageURL: tag.Name()}
+				release := &OCIUmountRequest{ImageURL: req.ImageURL}
+				volume, err := worker.MountOCI(t.Context(), req)
+				require.NoError(t, err)
+				worker.mgr = newMockManager()
 				worker.nydusSuffix = "_nydus_v3"
-				worker.mgr = &mockManager{getDaemonFunc: func(id string) *distillfs.Daemon {
-					t.Errorf("unexpected Nydus lookup on OCI retry: %s", id)
-					return nil
-				}}
-				if err := shared.CleanupUnowned(t.Context(), image); err != nil {
-					t.Fatal(err)
-				}
-				if record, err := worker.mountStore.Get(image); err != nil || record != nil {
-					t.Fatalf("provider record after successful retry: %+v %v", record, err)
-				}
+				sibling := req.ImageURL + worker.nydusSuffix
+				worker.nydusCache.Set(sibling, true)
+				root, err := worker.MountOCI(t.Context(), req)
+				require.NoError(t, err)
+				require.Equal(t, volume, root)
+				require.Equal(t, cfg.Config.Env, root.Env)
+				require.NoError(t, worker.UmountOCI(release))
+				witness := filepath.Join(root.MountPath, "witness")
+				data, err := os.ReadFile(witness)
+				require.NoError(t, err)
+				require.Equal(t, content, string(data))
+
+				// A busy final release returns the reference. The image
+				// manager owns cleanup, including any retry before reuse.
+				file, err := os.Open(witness)
+				require.NoError(t, err)
+				err = worker.UmountOCI(release)
+				_, busy := worker.MountOCI(t.Context(), req)
+				file.Close()
+				require.NoError(t, err)
+				require.ErrorIs(t, busy, syscall.EBUSY)
+				worker.nydusCache.Invalidate(sibling)
+				_, err = worker.MountOCI(t.Context(), req)
+				require.NoError(t, err)
+				require.NoError(t, worker.UmountOCI(release))
+				require.NoFileExists(t, witness)
 			})
 		})
 	}

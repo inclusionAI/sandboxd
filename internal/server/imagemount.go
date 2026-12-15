@@ -263,9 +263,14 @@ func (m *ociMountManager) mountOCIWithContext(ctx context.Context, imageURL stri
 	}
 	m.mu.Unlock()
 	if entry != nil {
-		if err := m.releaseEntry(ctx, imageURL, entry); err != nil {
+		// A canceled first acquire could not roll back its lower ownership.
+		// Retain it and finish release before acquiring a new lower reference.
+		if err := m.unmountF(imageURL); err != nil {
 			return "", err
 		}
+		m.mu.Lock()
+		delete(m.entries, imageURL)
+		m.mu.Unlock()
 	}
 	resp, err := m.svc.MountOCI(ctx, &imgApi.OCIMountRequest{ImageURL: imageURL})
 	if err != nil {
@@ -307,27 +312,12 @@ func (m *ociMountManager) unmountOCI(imageURL string) error {
 		return nil
 	}
 	m.mu.Unlock()
-	return m.releaseEntry(context.Background(), imageURL, entry)
-}
-
-// releaseEntry runs under the per-image lock. A zero-count entry only
-// needs cleanup. A rootfs may already have replaced its detached mount.
-func (m *ociMountManager) releaseEntry(ctx context.Context, imageURL string, entry *imageMountEntry) error {
-	var err error
-	if cleaner, ok := m.svc.(interface {
-		CleanupUnowned(context.Context, string) error
-	}); ok && entry.refcount == 0 {
-		err = cleaner.CleanupUnowned(ctx, imageURL)
-	} else {
-		err = m.unmountF(imageURL)
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err != nil {
-		entry.refcount = 0
+	if err := m.unmountF(imageURL); err != nil {
 		return err
 	}
+	m.mu.Lock()
 	delete(m.entries, imageURL)
+	m.mu.Unlock()
 	return nil
 }
 
@@ -346,8 +336,12 @@ func (m *ociMountManager) cleanupAllOciUnmounts() {
 		entry := m.entries[key]
 		m.mu.Unlock()
 		if entry != nil {
-			if err := m.releaseEntry(context.Background(), key, entry); err != nil {
+			if err := m.unmountF(key); err != nil {
 				logrus.Warnf("ocimount: cleanup failed for %s: %v", key, err)
+			} else {
+				m.mu.Lock()
+				delete(m.entries, key)
+				m.mu.Unlock()
 			}
 		}
 		unlock()
