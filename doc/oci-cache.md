@@ -23,7 +23,7 @@ This setting does not change checkpoint retention, Nydus or distill-fs cache pol
 
 ## Nydus format probe
 
-When sandboxd initializes the Registry client from a credentials file or a managed Registry transport policy, it probes the image manifest on a format cache miss before choosing OCI or Nydus. The probe uses the `registry.proxy.url` from the `[plugin.image].nydus_template` file. With an empty Registry proxy address, the probe queries the registry directly. The proxy attempt has a 15-second limit and uses at most half of the caller's remaining time when a deadline is set. If the proxy attempt fails while the caller is still active, sandboxd tries the origin with the caller's context. Both attempts use the configured Registry transport policy.
+While a mount is shared, sandboxd keeps its current provider. For a fresh mount, it checks for a running Nydus daemon under the original and suffixed names before consulting the format cache. If neither name has a running daemon and the format cache misses, sandboxd probes the image manifest using the Registry client configured by the credentials file or managed Registry transport policy. The probe uses the `registry.proxy.url` from the `[plugin.image].nydus_template` file. With an empty Registry proxy address, the probe queries the registry directly. The proxy attempt has a 15-second limit and uses at most half of the caller's remaining time when a deadline is set. If the proxy attempt fails while the caller is still active, sandboxd tries the origin with the caller's context. Both attempts use the configured Registry transport policy.
 
 ## Optional asynchronous Nydus conversion
 
