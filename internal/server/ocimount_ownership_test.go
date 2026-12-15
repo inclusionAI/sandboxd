@@ -253,3 +253,27 @@ func TestOCIMountShutdownRetainsFailedRelease(t *testing.T) {
 	require.Empty(t, manager.entries)
 	require.EqualValues(t, 2, backend.unmounts.Load())
 }
+
+func TestFailedRootfsDetachIsRetriedBeforeVolumeAcquire(t *testing.T) {
+	backend := &ownershipBackend{}
+	m := newFSManager(imageapi.NewSharedOCIService(backend))
+	defer m.Shutdown()
+	req := fsTestStartRequest("root")
+	req.Mounts = nil
+	root, err := m.Prepare(t.Context(), req)
+	require.NoError(t, err)
+	require.NoError(t, m.Commit(req.SandboxID, root))
+
+	// The rootfs cache drops the entry even when the backend is busy.
+	backend.failRelease.Store(true)
+	require.NoError(t, m.Release(req.SandboxID))
+	image := req.Rootfs.GetImageUrl()
+	_, err = m.oci.mountOCI(image)
+	require.ErrorContains(t, err, "busy")
+	backend.failRelease.Store(false)
+	_, err = m.oci.mountOCI(image)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, backend.mounts.Load())
+	require.NoError(t, m.oci.unmountOCI(image))
+	require.EqualValues(t, 4, backend.unmounts.Load())
+}

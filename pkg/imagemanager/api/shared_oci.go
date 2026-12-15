@@ -45,8 +45,7 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 	}
 	s.mu.Unlock()
 	if image != nil {
-		// A previous canceled acquire reported a rollback failure. Keep that
-		// ownership visible and finish cleanup before publishing another acquire.
+		// Finish a failed rollback or rootfs detach before reusing the URL.
 		if err := s.Service.UmountOCI(&OCIUmountRequest{ImageURL: request.ImageURL}); err != nil {
 			return nil, err
 		}
@@ -77,6 +76,17 @@ func (s *SharedOCIService) MountOCI(ctx context.Context, request *OCIMountReques
 }
 
 func (s *SharedOCIService) UmountOCI(request *OCIUmountRequest) error {
+	return s.release(request, true)
+}
+
+// ReleaseRootfs drops a rootfs reference even if the last detach fails.
+// The rootfs cache forgets the entry on failure, while volume and managed
+// owners keep their reference for a subsequent UmountOCI retry.
+func (s *SharedOCIService) ReleaseRootfs(request *OCIUmountRequest) error {
+	return s.release(request, false)
+}
+
+func (s *SharedOCIService) release(request *OCIUmountRequest, ownerWillRetry bool) error {
 	unlock, _ := s.operations.Acquire(context.Background(), request.ImageURL)
 	defer unlock()
 	s.mu.Lock()
@@ -85,6 +95,9 @@ func (s *SharedOCIService) UmountOCI(request *OCIUmountRequest) error {
 		image.refs--
 		s.mu.Unlock()
 		return nil
+	}
+	if image != nil && !ownerWillRetry {
+		image.refs = 0
 	}
 	s.mu.Unlock()
 	if err := s.Service.UmountOCI(request); err != nil {
@@ -96,7 +109,7 @@ func (s *SharedOCIService) UmountOCI(request *OCIUmountRequest) error {
 	return nil
 }
 
-// CleanupUnowned retries only rollback state left by a failed acquire. A new
+// CleanupUnowned retries only failed cleanup without a live owner. A new
 // ordinary rootfs/collection reference must never be decremented by this path.
 func (s *SharedOCIService) CleanupUnowned(ctx context.Context, image string) error {
 	unlock, err := s.operations.Acquire(ctx, image)

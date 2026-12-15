@@ -204,9 +204,11 @@ func (d *defaultMounter) Umount(cfg RootfsConfig) error {
 			Object:   cfg.Object,
 		})
 	case runtime_api.RootfsSrcType_IMAGE:
-		return d.client().UmountOCI(&api.OCIUmountRequest{
-			ImageURL: cfg.ImageUrl,
-		})
+		req := &api.OCIUmountRequest{ImageURL: cfg.ImageUrl}
+		if shared, ok := d.client().(*api.SharedOCIService); ok {
+			return shared.ReleaseRootfs(req)
+		}
+		return d.client().UmountOCI(req)
 	case runtime_api.RootfsSrcType_LOCAL:
 		return nil
 	default:

@@ -279,9 +279,12 @@ help: ## show this help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / {printf "%-30s %s\n", $$1, $$2}' $(MAKEFILE_LIST) | sort
 
 .PHONY: managed-registry-test
-managed-registry-test: ## test managed HTTP hostname preparation with a real Registry and overlay mount
+managed-registry-test: ## test managed HTTP preparation and shared image mounts with a real Registry
 	@mkdir -p output
 	@$(GO) test ${GO_TAGS} -c -o output/managed-registry.test ./pkg/imagemanager/api
+	@$(GO) test ${GO_TAGS} -c -o output/shared-mount.test ./internal/server
+	@cd internal/server && sudo unshare --mount --propagation private env SANDBOXD_MANAGED_REGISTRY_TEST=1 \
+	  "$(ROOTDIR)output/shared-mount.test" -test.v -test.timeout 120s -test.run "^TestRootfsAndVolumeShareImageMount$$"
 	@sudo unshare --mount --propagation private bash -euc '\
 	  fixture=$$(mktemp -d); trap '\''rm -rf "$$fixture"'\'' EXIT; \
 	  cat /etc/hosts > "$$fixture/hosts"; \
