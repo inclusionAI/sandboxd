@@ -33,6 +33,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
@@ -60,6 +61,7 @@ func generateNydusID(imageURL string) string {
 
 // HttpWorkerConfig holds the configuration for creating an HttpWorker.
 type HttpWorkerConfig struct {
+	Conversion  conversion.Config
 	Manager     distillfs.Manager
 	OCIManager  *oci.Manager
 	NydusClient *nydus.RegistryClient
@@ -68,11 +70,18 @@ type HttpWorkerConfig struct {
 }
 
 func NewHttpWorker(cfg *HttpWorkerConfig) (*HttpWorker, error) {
+	if cfg.Conversion.Enabled && (cfg.NydusClient == nil || cfg.NydusSuffix != conversion.NydusSuffix) {
+		return nil, fmt.Errorf("image conversion requires a Registry client and nydus_suffix = %q", conversion.NydusSuffix)
+	}
+	queue, err := conversion.New(cfg.Conversion)
+	if err != nil {
+		return nil, err
+	}
 	var mountStore *MountStore
 	if cfg.DBPath != "" {
-		var err error
 		mountStore, err = OpenMountStore(cfg.DBPath)
 		if err != nil {
+			queue.Close()
 			return nil, fmt.Errorf("failed to open mount store: %w", err)
 		}
 	}
@@ -82,12 +91,14 @@ func NewHttpWorker(cfg *HttpWorkerConfig) (*HttpWorker, error) {
 		ociMgr:      cfg.OCIManager,
 		nydusClient: cfg.NydusClient,
 		nydusSuffix: cfg.NydusSuffix,
+		conversion:  queue,
 		nydusCache:  NewNydusImageCache(),
 		mountStore:  mountStore,
 	}, nil
 }
 
 type HttpWorker struct {
+	conversion  *conversion.Queue
 	ctx         context.Context
 	mgr         distillfs.Manager
 	ociMgr      *oci.Manager
@@ -110,6 +121,7 @@ type imageRef struct {
 
 // Close releases resources held by the HttpWorker (e.g., mount store DB).
 func (w *HttpWorker) Close() {
+	w.conversion.Close()
 	if w.mountStore != nil {
 		w.mountStore.Close()
 	}
@@ -448,6 +460,7 @@ func (w *HttpWorker) UnmountNydus(req *NydusUmountRequest) (*MountInfo, error) {
 }
 
 type nydusMountAttempt struct {
+	oci          bool // Only a successful negative format probe (or its cache entry).
 	mountPoint   string
 	env          []string
 	imageProcess *imageconfig.Process
@@ -475,20 +488,16 @@ func (w *HttpWorker) localNydusURL(candidates []string) string {
 	return ""
 }
 
-func (w *HttpWorker) checkNydusFormat(ctx context.Context, image string) error {
-	isNydus, found := w.nydusCache.Get(image)
-	if !found {
-		var err error
-		isNydus, err = w.nydusClient.ProbeImageFormat(ctx, image, w.ociMgr.RegistryProxyURL())
-		if err != nil {
-			return fmt.Errorf("failed to check image format: %w", err)
-		}
-		w.nydusCache.Set(image, isNydus)
+func (w *HttpWorker) isNydusImage(ctx context.Context, image string) (bool, error) {
+	if isNydus, found := w.nydusCache.Get(image); found {
+		return isNydus, nil
 	}
-	if !isNydus {
-		return fmt.Errorf("not a Nydus image")
+	isNydus, err := w.nydusClient.ProbeImageFormat(ctx, image, w.ociMgr.RegistryProxyURL())
+	if err != nil {
+		return false, fmt.Errorf("failed to check image format: %w", err)
 	}
-	return nil
+	w.nydusCache.Set(image, isNydus)
+	return isNydus, nil
 }
 
 // Serialize by the resolved URL so an explicit tag and a fallback cannot
@@ -496,8 +505,12 @@ func (w *HttpWorker) checkNydusFormat(ctx context.Context, image string) error {
 func (w *HttpWorker) tryMountNydus(ctx context.Context, image, target string, ref imageRef) (nydusMountAttempt, error) {
 	return w.mountNydusOnceContext(ctx, target, func() (nydusMountAttempt, error) {
 		if ref.nydusURL == "" {
-			if err := w.checkNydusFormat(ctx, target); err != nil {
+			isNydus, err := w.isNydusImage(ctx, target)
+			if err != nil {
 				return nydusMountAttempt{}, err
+			}
+			if !isNydus {
+				return nydusMountAttempt{oci: true}, fmt.Errorf("not a Nydus image")
 			}
 		}
 		// MountContext still checks daemon health on every acquisition.
@@ -523,6 +536,14 @@ func (w *HttpWorker) mountNydusOnceContext(ctx context.Context, imageURL string,
 	// The callback rechecks the format cache. Canceled leaders finish rollback
 	// before releasing this image; a live follower can then retry independently.
 	return fn()
+}
+
+type rootfsConversionKey struct{}
+
+// WithRootfsConversion marks only a fresh sandbox root. Volumes, checkpoints,
+// managed requests and recovery must never submit builds.
+func WithRootfsConversion(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rootfsConversionKey{}, true)
 }
 
 func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMountResponse, error) {
@@ -559,6 +580,7 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		if ref.nydusURL != "" {
 			candidates = []string{ref.nydusURL}
 		}
+		var sourceOCI bool
 		for _, candidate := range candidates {
 			attempt, err := w.tryMountNydus(ctx, req.ImageURL, candidate, ref)
 			if err == nil {
@@ -570,6 +592,11 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 			}
 			if attempt.detected {
 				return nil, err
+			}
+			if candidate == req.ImageURL {
+				sourceOCI = attempt.oci
+			} else if sourceOCI && w.conversion != nil && ctx.Value(rootfsConversionKey{}) == true {
+				w.conversion.EnqueueMissing(req.ImageURL, err)
 			}
 		}
 	}

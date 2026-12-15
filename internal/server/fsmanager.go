@@ -105,7 +105,11 @@ func newOciMountManagerForFS(imgSvc imageapi.Service) *ociMountManager {
 }
 
 func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) (_ *preparedFS, retErr error) {
-	rootfs, err := m.rootfs.AddLangRuntimeWithContext(ctx, request, true)
+	rootCtx := ctx
+	if request.GetRootfs().GetType() == runtime.RootfsSrcType_IMAGE && request.GetCheckpointInfo() == nil {
+		rootCtx = imageapi.WithRootfsConversion(ctx)
+	}
+	rootfs, err := m.rootfs.AddLangRuntimeWithContext(rootCtx, request, true)
 	if err != nil {
 		stage := "rootfs preparation"
 		if request.Rootfs != nil && request.Rootfs.Type == runtime.RootfsSrcType_IMAGE {

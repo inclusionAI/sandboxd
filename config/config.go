@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 )
 
 const (
@@ -108,6 +110,8 @@ type AscendConfig struct {
 
 // ImageManagerConfig configures image and mount lifecycle management.
 type ImageManagerConfig struct {
+	Conversion conversion.Config `toml:"conversion" json:"conversion"`
+
 	// OCIZeroRefTTL controls time-based GC of unreferenced OCI layers and lowerdirs.
 	// Empty uses 30m; zero disables TTL GC without disabling disk-pressure GC.
 	OCIZeroRefTTL     string `toml:"oci_zero_ref_ttl" json:"ociZeroRefTTL"`

@@ -22,6 +22,26 @@ import (
 	"github.com/pelletier/go-toml"
 )
 
+func TestImageConversionConfig(t *testing.T) {
+	var cfg Config
+	if DefaultConfig().Conversion.Enabled {
+		t.Fatal("conversion must be opt-in")
+	}
+	const input = `[plugin.image]
+nydus_suffix="_nydus_v3"
+[plugin.image.conversion]
+enabled=true
+buildkit_endpoint="https://build.example"
+buildkit_token_file="/token"`
+	if err := toml.Unmarshal([]byte(input), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Conversion
+	if !c.Enabled || cfg.NydusSuffix != "_nydus_v3" || c.BuildkitEndpoint != "https://build.example" || c.BuildkitTokenFile != "/token" {
+		t.Fatal("image conversion settings not decoded")
+	}
+}
+
 func TestNormalizeRunscPlatform(t *testing.T) {
 	for _, test := range []struct {
 		input   string
