@@ -20,6 +20,8 @@ The mount details API reports the original ordered OCI blob digests and chain ID
 
 After an upgrade, requests for an image with an existing verified mount keep sharing it until the last user releases it, including after a service restart. To use the corrected layout immediately, drain that image's users before remounting. New mounts never reuse older layer trees. The first new mount may need registry access and space for both versions until GC can remove the old data. No database reset is required.
 
+Before switching writers, deploy a rollback version that reads the optional `oci_identity` field and preserves the full pending transaction. An older manager can expose storage keys through the mount details API and drop process settings when recovering an unpublished mount. To roll back to such a version, stop new admissions, finish any pending mount transactions and drain all mounts created with the new layout first. Keep the registry accessible for cold mounts.
+
 Run `make oci-mount-test` on Linux with sudo, loop devices, OverlayFS, ext4 and XFS tools to test real mounts on both filesystems in a private mount namespace.
 
 ## Retention

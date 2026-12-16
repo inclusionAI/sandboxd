@@ -2246,8 +2246,6 @@ func newTestManager(t *testing.T) *Manager {
 		diskUsage:    func(string) (float64, error) { return 0, nil },
 		layerWorkers: defaultGlobalLayerWorkers,
 		layerTTL:     DefaultLayerZeroRefTTL,
-
-		directoryPlans: newDirectoryPlanCache(),
 	}
 	t.Cleanup(func() {
 		mgr.layerPoolMu.Lock()

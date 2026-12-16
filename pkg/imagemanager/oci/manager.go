@@ -34,7 +34,6 @@ import (
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/hashicorp/golang-lru/v2"
 	"github.com/moby/sys/mountinfo"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
@@ -115,8 +114,6 @@ type Manager struct {
 	imageLocks map[string]*imageLockEntry
 	layerLocks map[string]*imageLockEntry
 	chainLocks map[string]*imageLockEntry
-	// Cache only layout decisions for immutable stacks, never paths or references.
-	directoryPlans *lru.Cache[string, directoryPlan]
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -165,12 +162,6 @@ func (rec *OciMountRecord) containerInfo() *ContainerInfo {
 		ImageProcess:  imageconfig.Clone(rec.ImageProcess),
 		CreatedAtUnix: rec.CreatedAtUnix,
 	}
-}
-
-func newDirectoryPlanCache() *lru.Cache[string, directoryPlan] {
-	// New only rejects non-positive capacities.
-	cache, _ := lru.New[string, directoryPlan](1024)
-	return cache
 }
 
 // NewManager creates a new OCI manager.
@@ -256,8 +247,6 @@ func NewManagerWithZeroRefTTL(rootWorkDir string, cfgTempPath string, zeroRefTTL
 		readMnts: func() (map[string]*mountinfo.Info, bool, error) {
 			return readManagedMounts(mountsDir)
 		},
-		directoryPlans: newDirectoryPlanCache(),
-
 		layerWorkers: defaultGlobalLayerWorkers,
 		layerTTL:     zeroRefTTL,
 	}
@@ -466,7 +455,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 	lowerDirs := reverseCopy(chainPaths)
 	mountPath = filepath.Join(m.mountsDir, mountID, "merged")
 	preparedTxn := &OciMountTxnRecord{
-		Identity:      &mountIdentity{LayerDigests: resolved.LayerDigests, ChainIDs: resolved.ChainIDs},
+		Identity:      &mountIdentity{LayerDigests: identifierStrings(resolved.LayerDigests), ChainIDs: identifierStrings(resolved.ChainIDs)},
 		Env:           append([]string(nil), envVars...),
 		ImageProcess:  imageconfig.Clone(imageProcess),
 		ImageURL:      imageURL,
@@ -541,41 +530,47 @@ func (m *Manager) ImageProcessWithContext(ctx context.Context, imageURL string) 
 	defer unlockImage()
 
 	info := m.getContainer(imageURL)
-	if info != nil && info.ImageProcess != nil {
-		return info.ImageProcess, nil // getContainer returns a private copy.
+	if info == nil {
+		rec, err := m.readVerifiedMount(imageURL)
+		if err != nil {
+			return nil, err
+		}
+		if rec == nil {
+			return nil, fmt.Errorf("OCI image %s is not mounted", imageURL)
+		}
+		info = rec.containerInfo()
+		m.setContainer(imageURL, info)
+	}
+	if info.ImageProcess != nil {
+		return imageconfig.Clone(info.ImageProcess), nil
 	}
 
-	var rec *OciMountRecord
-	if info == nil {
-		rec, err = m.readVerifiedMount(imageURL)
-	} else {
-		rec, err = m.store.getMount(imageURL)
+	img, err := m.fetchImage(ctx, imageURL)
+	if err != nil {
+		return nil, err
 	}
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read image config for %s: %w", imageURL, err)
+	}
+	// A mount can carry identifiers that do not appear in ContainerInfo.
+	// Backfill only the process fields on the record we already own.
+	rec, err := m.store.getMount(imageURL)
 	if err != nil {
 		return nil, err
 	}
 	if rec == nil {
 		return nil, fmt.Errorf("OCI image %s is not mounted", imageURL)
 	}
-	if rec.ImageProcess == nil {
-		img, err := m.fetchImage(ctx, imageURL)
-		if err != nil {
-			return nil, err
-		}
-		cfg, err := img.ConfigFile()
-		if err != nil {
-			return nil, fmt.Errorf("failed to read image config for %s: %w", imageURL, err)
-		}
-		// Upgrade the existing record without changing its identity or references.
-		rec.ImageProcess = imageconfig.FromOCI(cfg.Config)
-		if rec.CreatedAtUnix == 0 {
-			rec.CreatedAtUnix = m.now().Unix()
-		}
-		if err := m.store.putMount(rec); err != nil {
-			return nil, fmt.Errorf("persist image process config for %s: %w", imageURL, err)
-		}
+	rec.ImageProcess = imageconfig.FromOCI(cfg.Config)
+	if rec.CreatedAtUnix == 0 {
+		rec.CreatedAtUnix = m.now().Unix()
 	}
-	m.setContainer(imageURL, rec.containerInfo())
+	if err := m.store.putMount(rec); err != nil {
+		return nil, fmt.Errorf("persist image process config for %s: %w", imageURL, err)
+	}
+	info.ImageProcess = imageconfig.Clone(rec.ImageProcess)
+	m.setContainer(imageURL, info)
 	return rec.ImageProcess, nil
 }
 
@@ -722,16 +717,22 @@ func (m *Manager) ListMountedDetails() ([]OciMountRecord, error) {
 		if rec == nil || rec.ImageURL == "" {
 			continue
 		}
-		layers, chains := m.mountedIdentifiers(rec)
+		digests, chains := rec.LayerDigests, rec.ChainIDs
+		if rec.Identity != nil {
+			digests, chains = rec.Identity.LayerDigests, rec.Identity.ChainIDs
+		}
 		details = append(details, OciMountRecord{
 			ImageURL:      rec.ImageURL,
 			MountID:       rec.MountID,
 			MountPath:     rec.MountPath,
-			LayerDigests:  layers,
-			ChainIDs:      chains,
+			LayerDigests:  append([]string(nil), digests...),
+			ChainIDs:      append([]string(nil), chains...),
 			LowerDirs:     append([]string(nil), rec.LowerDirs...),
 			CreatedAtUnix: rec.CreatedAtUnix,
 		})
+		if rec.Identity == nil {
+			m.decodeLegacyMountDetails(&details[len(details)-1])
+		}
 	}
 	sort.Slice(details, func(i, j int) bool {
 		return details[i].ImageURL < details[j].ImageURL
@@ -2267,7 +2268,7 @@ func (m *Manager) cleanupStaleLayerTempDirs() {
 			if entry.IsDir() && strings.HasPrefix(entry.Name(), "tmp-") {
 				_ = os.RemoveAll(filepath.Join(rootPath, entry.Name()))
 			}
-			// GC may have retired fs before it could remove the index.
+			// An index can outlive its tree after interrupted cache cleanup.
 			// Keep complete trees even before their database publication.
 			if entry.Name() == directoryIndexName && entry.Type().IsRegular() {
 				if _, err := os.Lstat(filepath.Join(rootPath, "fs")); os.IsNotExist(err) {
@@ -2316,9 +2317,7 @@ func (m *Manager) cleanupOrphanChainDirs(validChainPaths map[string]struct{}) {
 		if _, ok := validChainPaths[filepath.Clean(chainPath)]; ok {
 			continue
 		}
-		if err := removeCachedTree(chainPath); err != nil {
-			logrus.WithError(err).Warnf("failed to remove orphan lowerdir %s", chainPath)
-		}
+		_ = os.RemoveAll(filepath.Join(m.chainsDir, chainRoot.Name()))
 	}
 }
 
@@ -2671,21 +2670,6 @@ func (m *Manager) snapshotExpiredChainCandidates(now time.Time, ttl time.Duratio
 	return candidates, nil
 }
 
-// The caller holds the corresponding layer or lowerdir lock. Unpublish the
-// tree in one rename so a crash during recursive removal cannot turn a
-// partially deleted tree into a cache hit. Startup removes stale tmp-* trees.
-func removeCachedTree(path string) error {
-	if path == "" {
-		return nil
-	}
-	parent := filepath.Dir(path)
-	retired := filepath.Join(parent, fmt.Sprintf("tmp-gc-%d", time.Now().UnixNano()))
-	if err := os.Rename(path, retired); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return os.RemoveAll(parent)
-}
-
 func (m *Manager) tryDeleteLayerCandidate(candidate *LayerRecord, now time.Time, ttl time.Duration, requireExpiry bool, warningContext string) (bool, error) {
 	unlock := m.acquireLayerLock(candidate.Digest)
 	defer unlock()
@@ -2703,9 +2687,8 @@ func (m *Manager) tryDeleteLayerCandidate(candidate *LayerRecord, now time.Time,
 		}
 	}
 
-	if err := removeCachedTree(layer.Path); err != nil {
-		logrus.WithError(err).Warnf("failed to remove cached tree %s %s", layer.Path, warningContext)
-		return false, nil
+	if layer.Path != "" {
+		_ = os.RemoveAll(filepath.Dir(layer.Path))
 	}
 	if err := m.store.deleteLayer(candidate.Digest); err != nil {
 		logrus.Warnf("failed to delete layer metadata %s %s: %v", candidate.Digest, warningContext, err)
@@ -2731,9 +2714,8 @@ func (m *Manager) tryDeleteChainCandidate(candidate *ChainRecord, now time.Time,
 		}
 	}
 
-	if err := removeCachedTree(chain.Path); err != nil {
-		logrus.WithError(err).Warnf("failed to remove cached tree %s %s", chain.Path, warningContext)
-		return false, nil
+	if chain.Path != "" {
+		_ = os.RemoveAll(filepath.Dir(chain.Path))
 	}
 	if err := m.store.deleteChain(candidate.ChainID); err != nil {
 		logrus.Warnf("failed to delete chain metadata %s %s: %v", candidate.ChainID, warningContext, err)

@@ -138,21 +138,21 @@ type directoryView struct {
 }
 
 type directoryPlan struct {
-	first     int  // bottommost visible layer
-	view      bool // inherited metadata needs a separate or folded tree
-	emptyBase bool // a single visible layer contains whiteout nodes
+	first     int               // bottommost visible layer
+	dirs      map[string]string // inherited directory paths and their metadata sources
+	emptyBase bool              // a single visible layer contains whiteout nodes
 }
 
-func planDirectories(ctx context.Context, layers []string) (directoryPlan, map[string]string, error) {
+func planDirectories(ctx context.Context, layers []string) (directoryPlan, error) {
 	var plan directoryPlan
 	indexes := make([]*directoryIndex, len(layers))
 	for i, layer := range layers {
 		if err := ctx.Err(); err != nil {
-			return plan, nil, err
+			return plan, err
 		}
 		idx, err := readDirectoryIndex(layer)
 		if err != nil {
-			return plan, nil, err
+			return plan, err
 		}
 		indexes[i] = idx
 		// OverlayFS merges the supplied roots even when a root is opaque.
@@ -163,11 +163,11 @@ func planDirectories(ctx context.Context, layers []string) (directoryPlan, map[s
 	}
 	plan.emptyBase = plan.first == len(layers)-1 && indexes[plan.first].hasWhiteout
 	if len(layers) == 1 {
-		return plan, nil, nil
+		return plan, nil
 	}
-	dirs, err := inheritedDirectories(ctx, layers, indexes, plan.first)
-	plan.view = len(dirs) > 0
-	return plan, dirs, err
+	var err error
+	plan.dirs, err = inheritedDirectories(ctx, layers, indexes, plan.first)
+	return plan, err
 }
 
 func inheritedDirectories(ctx context.Context, layers []string, indexes []*directoryIndex, first int) (map[string]string, error) {

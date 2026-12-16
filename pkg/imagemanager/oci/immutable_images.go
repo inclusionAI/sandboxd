@@ -65,15 +65,11 @@ func identifierStrings[T ~string](ids []T) []string {
 	return out
 }
 
-// ListMountedDetails exposes OCI identifiers in image order. Never resolve a
-// mutable tag again or report the keys of repeat copies and directory views.
-func (m *Manager) mountedIdentifiers(rec *OciMountRecord) ([]string, []string) {
-	if id := rec.Identity; id != nil {
-		return identifierStrings(id.LayerDigests), identifierStrings(id.ChainIDs)
-	}
+// Only older records lack an explicit OCI identity. Decode them on a
+// private copy for display. Storage keys must remain intact for release.
+func (m *Manager) decodeLegacyMountDetails(rec *OciMountRecord) {
 	// Original records used raw digests. The v2 layout prefixed both lists.
-	layers := slices.Clone(rec.LayerDigests)
-	chains := slices.Clone(rec.ChainIDs)
+	layers, chains := rec.LayerDigests, rec.ChainIDs
 	for i, key := range layers {
 		version, digest, _ := strings.Cut(key, ":")
 		switch version {
@@ -95,7 +91,7 @@ func (m *Manager) mountedIdentifiers(rec *OciMountRecord) ([]string, []string) {
 			chains = identifierStrings(cached.ChainIDs)
 		}
 	}
-	return layers, chains
+	rec.ChainIDs = chains
 }
 
 func immutableReference(value string) bool {

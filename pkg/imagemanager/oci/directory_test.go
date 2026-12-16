@@ -145,46 +145,27 @@ func TestRepeatSharesCopyAcrossParentChains(t *testing.T) {
 	}
 }
 
-func TestInterruptedCollectionDoesNotReusePartialTrees(t *testing.T) {
+func TestStartupRemovesOnlyOrphanDirectoryIndexes(t *testing.T) {
 	m := newTestManager(t)
 	defer m.store.close()
-	layer := archiveLayer(t, dirHeader("tmp/", 01777))
-	reserve := func() (string, string) {
-		t.Helper()
-		ids, paths, err := m.extractLayersWithWorkers(t.Context(), []v1.Layer{layer, layer})
-		if err != nil {
-			t.Fatal(err)
-		}
-		paths, refs, err := m.ensureChainLowerDirs(t.Context(), ids, paths)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.rollbackReservedChainRefs(refs)
-		m.rollbackReservedLayerRefs(layerStorageKeys(ids))
-		return paths[0], paths[1]
-	}
-	first, repeat := reserve()
-	for _, path := range []string{first, repeat} {
-		retired := filepath.Join(filepath.Dir(path), "tmp-gc-1")
-		if err := os.Rename(path, retired); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(filepath.Join(retired, "tmp")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := m.reconcileState(); err != nil {
+	root := filepath.Join(m.layersDir, "fixture")
+	tree := filepath.Join(root, "fs")
+	if err := os.MkdirAll(tree, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(first), directoryIndexName)); !os.IsNotExist(err) {
-		t.Fatalf("orphan index left behind after GC: %v", err)
+	if err := newDirectoryIndex().save(root); err != nil {
+		t.Fatal(err)
 	}
-	first, repeat = reserve()
-	for _, path := range []string{first, repeat} {
-		assertDir(t, filepath.Join(path, "tmp"), 01777, os.Getgid(), archiveTime)
-		if _, err := os.Stat(filepath.Join(filepath.Dir(path), "tmp-gc-1")); !os.IsNotExist(err) {
-			t.Fatalf("retired tree left behind: %v", err)
-		}
+	m.cleanupStaleLayerTempDirs()
+	if !layerReady(tree) {
+		t.Fatal("cleanup removed an unpublished layer index")
+	}
+	if err := os.Remove(tree); err != nil {
+		t.Fatal(err)
+	}
+	m.cleanupStaleLayerTempDirs()
+	if _, err := os.Stat(filepath.Join(root, directoryIndexName)); !os.IsNotExist(err) {
+		t.Fatalf("orphan index remained: %v", err)
 	}
 }
 

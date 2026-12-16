@@ -163,19 +163,37 @@ func TestMountedIdentifiersOfEarlierLayouts(t *testing.T) {
 	original := seedImmutable(t, m, image, 1)
 	digest := string(original.LayerDigests[0])
 	chain := string(original.ChainIDs[0])
+	list := func(rec *OciMountRecord) ([]string, []string) {
+		t.Helper()
+		if err := m.store.putMount(rec); err != nil {
+			t.Fatal(err)
+		}
+		details, err := m.ListMountedDetails()
+		if err != nil || len(details) != 1 {
+			t.Fatalf("list: %v %v", details, err)
+		}
+		stored, err := m.store.getMount(rec.ImageURL)
+		if err != nil || stored == nil || !slices.Equal(stored.LayerDigests, rec.LayerDigests) || !slices.Equal(stored.ChainIDs, rec.ChainIDs) {
+			t.Fatalf("storage keys changed: %v %v", stored, err)
+		}
+		if err := m.store.deleteMount(rec.ImageURL); err != nil {
+			t.Fatal(err)
+		}
+		return details[0].LayerDigests, details[0].ChainIDs
+	}
 	for _, prefix := range []string{"", "v2:", "v3:", "v4:", "v5:", "v6:", materializedCachePrefix} {
 		rec := &OciMountRecord{ImageURL: image, LayerDigests: []string{prefix + digest}, ChainIDs: []string{prefix + chain}}
 		direct := prefix != "" && prefix != "v2:"
 		if direct {
 			rec.ChainIDs = []string{prefix + "dirs:false:local"}
 		}
-		layers, chains := m.mountedIdentifiers(rec)
+		layers, chains := list(rec)
 		if !slices.Equal(layers, []string{digest}) || !slices.Equal(chains, []string{chain}) {
 			t.Fatalf("layout %q: %v %v", prefix, layers, chains)
 		}
 		if direct {
 			rec.ImageURL = "registry.example/base:latest"
-			layers, chains = m.mountedIdentifiers(rec)
+			layers, chains = list(rec)
 			if !slices.Equal(layers, []string{digest}) || len(chains) != 0 {
 				t.Fatalf("invented tag ancestry for %q: %v %v", prefix, layers, chains)
 			}

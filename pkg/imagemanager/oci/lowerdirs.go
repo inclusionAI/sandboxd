@@ -19,23 +19,14 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	hash := sha256.New()
 	for i, digest := range ids {
 		if digest == "" || layers[i] == "" {
 			return nil, nil, fmt.Errorf("empty layer at index %d", i)
 		}
-		fmt.Fprintf(hash, "%s\x00", digest)
 	}
-	stack := fmt.Sprintf("%x", hash.Sum(nil))
-	var dirs map[string]string
-	plan, known := m.directoryPlans.Get(stack)
-	if !known {
-		var err error
-		plan, dirs, err = planDirectories(ctx, layers)
-		if err != nil {
-			return nil, nil, err
-		}
-		m.directoryPlans.Add(stack, plan)
+	plan, err := planDirectories(ctx, layers)
+	if err != nil {
+		return nil, nil, err
 	}
 	visible := layers[plan.first:]
 	paths = append([]string(nil), visible...)
@@ -67,8 +58,7 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 	for i, id := range ids[plan.first:] {
 		counts[id]++
 		// A folded metadata view already provides a distinct top copy.
-		if i == top && plan.view {
-			var err error
+		if i == top && len(plan.dirs) > 0 {
 			fold, err = m.foldDirectoryView(paths, counts[id] > 1)
 			if err != nil {
 				return nil, nil, err
@@ -83,25 +73,21 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 		}
 		paths[i] = path
 	}
-	if !plan.view {
+	if len(plan.dirs) == 0 {
 		return paths, reserved, nil
 	}
-	key := lowerdirKey(fmt.Sprintf("%sdirs:%t:%s", materializedCachePrefix, fold, stack))
+	hash := sha256.New()
+	for _, digest := range ids {
+		fmt.Fprintf(hash, "%s\x00", digest)
+	}
+	key := lowerdirKey(fmt.Sprintf("%sdirs:%t:%x", materializedCachePrefix, fold, hash.Sum(nil)))
 	path, err := reserve(key, func(tmp string) error {
-		if dirs == nil {
-			// GC evicted this view. Recompute its source paths under the lock.
-			var err error
-			_, dirs, err = planDirectories(ctx, layers)
-			if err != nil {
-				return err
-			}
-		}
 		if fold {
 			if err := copyLayerTree(ctx, visible[top], tmp); err != nil {
 				return err
 			}
 		}
-		return writeDirectoryView(ctx, tmp, dirs)
+		return writeDirectoryView(ctx, tmp, plan.dirs)
 	})
 	if err != nil {
 		return nil, nil, err
