@@ -101,6 +101,7 @@ func TestDirectoryInheritanceKernelMount(t *testing.T) {
 	}{
 		{"whiteout", []v1.Layer{a, deletion}, 01777, 1234, "tmp/sub", "tmp/orig"},
 		{"opaque", []v1.Layer{a, opaque}, 01777, 1234, "tmp/kept", "tmp/orig"},
+		{"opaque with implicit child", []v1.Layer{a, archiveLayer(t, tar.Header{Name: "tmp/.wh..wh..opq"}, tar.Header{Name: "tmp/sub/.wh.old"})}, 01777, 1234, "tmp/sub", "tmp/orig"},
 		{"explicit wins", []v1.Layer{a, added, archiveLayer(t, dirHeader("tmp", 0700))}, 0700, 0, "tmp/new", ""},
 		{"opaque barrier", []v1.Layer{a, opaque, archiveLayer(t, tar.Header{Name: "tmp/sub/file", Mode: 0644})}, 01777, 1234, "tmp/sub/file", "tmp/orig"},
 		{"whiteout barrier", []v1.Layer{a, archiveLayer(t, tar.Header{Name: ".wh.tmp", Mode: 0600}), added}, 0755, 0, "tmp/new", "tmp/orig"},
@@ -111,7 +112,7 @@ func TestDirectoryInheritanceKernelMount(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, m.UnmountImage(ref)) }()
 			assertDir(t, filepath.Join(path, "tmp"), tc.mode, tc.gid, 0)
-			if tc.name == "opaque barrier" {
+			if tc.name == "opaque barrier" || tc.name == "opaque with implicit child" {
 				assertDir(t, filepath.Join(path, "tmp/sub"), 0755, 0, 0)
 			}
 			_, err = os.Stat(filepath.Join(path, tc.present))
@@ -120,6 +121,195 @@ func TestDirectoryInheritanceKernelMount(t *testing.T) {
 				_, err = os.Stat(filepath.Join(path, tc.absent))
 				require.ErrorIs(t, err, os.ErrNotExist)
 			}
+		})
+	}
+}
+
+func TestDirectoryViewAfterGCKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	base := archiveLayer(t, dirHeader("tmp", 01777))
+	added := archiveLayer(t, tar.Header{Name: "tmp/added", Mode: 0600})
+	forward, reverse := push(base, added), push(added, base)
+	m.diskUsage = func(string) (float64, error) { return 0.95, nil }
+	for _, image := range []string{forward, reverse, forward} {
+		path, _, err := m.MountImage(image)
+		require.NoError(t, err)
+		assertDir(t, filepath.Join(path, "tmp"), 01777, os.Getgid(), archiveTime)
+		require.FileExists(t, filepath.Join(path, "tmp/added"))
+		view := m.getContainer(image).ChainIDs
+		if image == forward {
+			require.Len(t, view, 1)
+		} else {
+			require.Empty(t, view)
+		}
+		require.NoError(t, m.UnmountImage(image))
+		require.NoError(t, m.gcLayers())
+		chains, err := m.store.listChains()
+		require.NoError(t, err)
+		require.Empty(t, chains)
+	}
+}
+
+func TestSameLayerWhiteoutKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	old := dirHeader("tmp/", 0700)
+	old.Gid = 1234
+	base := archiveLayer(t, old, tar.Header{Name: "tmp/old", Mode: 0600})
+	marker := tar.Header{Name: ".wh.tmp", Mode: 0600}
+	dir := dirHeader("tmp/", 01777)
+	child := tar.Header{Name: "tmp/new", Mode: 0644}
+	file := tar.Header{Name: "tmp", Mode: 0640}
+	for _, tc := range []struct {
+		name    string
+		entries []tar.Header
+		mode    uint32
+	}{
+		{"explicit-first", []tar.Header{marker, dir, child}, 01777},
+		{"explicit-last", []tar.Header{dir, child, marker}, 01777},
+		{"implicit-first", []tar.Header{marker, child}, 0755},
+		{"implicit-last", []tar.Header{child, marker}, 0755},
+		{"file-first", []tar.Header{marker, file}, 0},
+		{"file-last", []tar.Header{file, marker}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := push(base, archiveLayer(t, tc.entries...))
+			path, _, err := m.MountImage(ref)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, m.UnmountImage(ref)) }()
+			target := filepath.Join(path, "tmp")
+			if tc.mode == 0 {
+				info, err := os.Stat(target)
+				require.NoError(t, err)
+				require.Equal(t, os.FileMode(0640), info.Mode())
+				return
+			}
+			assertDir(t, target, tc.mode, os.Getgid(), 0)
+			require.FileExists(t, filepath.Join(target, "new"))
+			_, err = os.Stat(filepath.Join(target, "old"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+func TestRedundantWhiteoutsKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	base := archiveLayer(t, dirHeader("tmp/", 0700), tar.Header{Name: "tmp/old", Mode: 0600})
+	parent := tar.Header{Name: ".wh.tmp", Mode: 0600}
+	child := tar.Header{Name: "tmp/.wh.old", Mode: 0600}
+	opaque := tar.Header{Name: "tmp/.wh..wh..opq", Mode: 0600}
+	for _, markers := range [][]tar.Header{{parent, child}, {child, parent}, {parent, opaque}, {opaque, parent}} {
+		ref := push(base, archiveLayer(t, markers...))
+		path, _, err := m.MountImage(ref)
+		require.NoError(t, err)
+		_, statErr := os.Stat(filepath.Join(path, "tmp"))
+		require.NoError(t, m.UnmountImage(ref))
+		require.ErrorIs(t, statErr, os.ErrNotExist, "markers %v", markers)
+	}
+}
+
+func TestRootWhiteoutsKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	base := archiveLayer(t, dirHeader(".", 01755), tar.Header{Name: "old", Mode: 0600})
+	added := tar.Header{Name: "new", Mode: 0644}
+	opaque := archiveLayer(t, tar.Header{Name: ".wh..wh..opq", Mode: 0600}, added)
+	deleted := archiveLayer(t, tar.Header{Name: ".wh.old", Mode: 0600}, added)
+	for _, tc := range []struct {
+		name   string
+		layers []v1.Layer
+	}{
+		{"single whiteout", []v1.Layer{deleted}},
+		{"opaque root", []v1.Layer{base, opaque}},
+		{"hidden repeat", []v1.Layer{base, base, opaque, archiveLayer(t, tar.Header{Name: "other", Mode: 0600})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := push(tc.layers...)
+			path, _, err := m.MountImage(ref)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, m.UnmountImage(ref)) }()
+			reopenMounts(t, m)
+			mount := m.getContainer(ref)
+			require.NotNil(t, mount)
+			require.Len(t, mount.LayerDigests, len(tc.layers))
+			require.Len(t, mount.ChainIDs, 1)
+			require.FileExists(t, filepath.Join(path, "new"))
+			_, err = os.Lstat(filepath.Join(path, "old"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+			if len(tc.layers) > 1 {
+				assertDir(t, path, 01755, os.Getgid(), archiveTime)
+			}
+		})
+	}
+}
+
+func TestMountIdentifiersKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	base := archiveLayer(t, dirHeader("tmp/", 01777))
+	added := archiveLayer(t, tar.Header{Name: "tmp/added", Mode: 0644})
+	for _, tc := range []struct {
+		name   string
+		layers []v1.Layer
+	}{
+		{"single", []v1.Layer{base}},
+		{"directory view", []v1.Layer{base, added}},
+		{"repeat", []v1.Layer{base, base}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := push(tc.layers...)
+			tag := strings.Split(ref, "@")[0] + ":latest"
+			var blobs []string
+			var diffs []v1.Hash
+			for _, layer := range tc.layers {
+				blob, err := layer.Digest()
+				require.NoError(t, err)
+				diff, err := layer.DiffID()
+				require.NoError(t, err)
+				blobs = append(blobs, blob.String())
+				diffs = append(diffs, diff)
+			}
+			chains, err := buildChainIDs(diffs)
+			require.NoError(t, err)
+			verify := func() {
+				t.Helper()
+				details, err := m.ListMountedDetails()
+				require.NoError(t, err)
+				require.Len(t, details, 1)
+				require.Equal(t, blobs, details[0].LayerDigests)
+				require.Equal(t, identifierStrings(chains), details[0].ChainIDs)
+				require.Nil(t, details[0].Identity)
+			}
+
+			// Capture the real pre-publication journal while mounting.
+			var pending *OciMountTxnRecord
+			m.mountFn = func(path string, lowers []string) error {
+				pending, err = m.store.getMountTxn(tag)
+				if err != nil {
+					return err
+				}
+				return defaultOverlayMount(path, lowers)
+			}
+			_, _, err = m.MountImage(tag)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, m.UnmountImage(tag)) }()
+			require.NotNil(t, pending)
+			verify()
+			push(added)
+			reopenMounts(t, m)
+			verify()
+			require.NoError(t, m.store.deleteMount(tag))
+			require.NoError(t, m.store.putMountTxn(pending))
+			reopenMounts(t, m)
+			verify()
+			require.NotNil(t, m.getContainer(tag).ImageProcess)
+
+			// A legacy process upgrade must retain the original identity.
+			rec, err := m.store.getMount(tag)
+			require.NoError(t, err)
+			rec.ImageProcess = nil
+			require.NoError(t, m.store.putMount(rec))
+			reopenMounts(t, m)
+			_, err = m.ImageProcessWithContext(t.Context(), tag)
+			require.NoError(t, err)
+			verify()
 		})
 	}
 }

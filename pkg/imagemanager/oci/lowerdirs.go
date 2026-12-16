@@ -16,7 +16,29 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 	if len(ids) == 0 || len(ids) != len(layers) {
 		return nil, nil, fmt.Errorf("invalid layer list: ids=%d paths=%d", len(ids), len(layers))
 	}
-	paths = append([]string(nil), layers...)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	hash := sha256.New()
+	for i, digest := range ids {
+		if digest == "" || layers[i] == "" {
+			return nil, nil, fmt.Errorf("empty layer at index %d", i)
+		}
+		fmt.Fprintf(hash, "%s\x00", digest)
+	}
+	stack := fmt.Sprintf("%x", hash.Sum(nil))
+	var dirs map[string]string
+	plan, known := m.directoryPlans.Get(stack)
+	if !known {
+		var err error
+		plan, dirs, err = planDirectories(ctx, layers)
+		if err != nil {
+			return nil, nil, err
+		}
+		m.directoryPlans.Add(stack, plan)
+	}
+	visible := layers[plan.first:]
+	paths = append([]string(nil), visible...)
 	counts := make(map[layerDigest]int, len(ids))
 	var reserved []string
 	defer func() {
@@ -31,49 +53,51 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 		}
 		return path, err
 	}
-	top := len(paths) - 1
-	var dirs map[string]string
-	var fold bool
-	for i, id := range ids {
-		if id == "" || layers[i] == "" {
-			return nil, nil, fmt.Errorf("empty layer at index %d", i)
+	if plan.emptyBase {
+		// A bind mount would expose the whiteout device itself. Let
+		// OverlayFS interpret it against a shared empty bottom layer.
+		empty, err := reserve(materializedCachePrefix+"empty", func(tmp string) error { return os.Mkdir(tmp, 0755) })
+		if err != nil {
+			return nil, nil, err
 		}
+		return []string{empty, visible[0]}, reserved, nil
+	}
+	top := len(paths) - 1
+	var fold bool
+	for i, id := range ids[plan.first:] {
 		counts[id]++
-		// Decide the top tree's role before reserving a repeat. A folded
-		// metadata view already provides a distinct copy of that layer.
-		if i == top && top > 0 {
+		// A folded metadata view already provides a distinct top copy.
+		if i == top && plan.view {
 			var err error
-			dirs, err = inheritedDirectories(ctx, layers)
+			fold, err = m.foldDirectoryView(paths, counts[id] > 1)
 			if err != nil {
 				return nil, nil, err
-			}
-			if len(dirs) > 0 {
-				fold, err = m.foldDirectoryView(paths, counts[id] > 1)
-				if err != nil {
-					return nil, nil, err
-				}
 			}
 		}
 		if counts[id] == 1 || fold {
 			continue
 		}
-		path, err := reserve(id.repeatKey(counts[id]), func(tmp string) error { return copyLayerTree(ctx, layers[i], tmp) })
+		path, err := reserve(id.repeatKey(counts[id]), func(tmp string) error { return copyLayerTree(ctx, visible[i], tmp) })
 		if err != nil {
 			return nil, nil, err
 		}
 		paths[i] = path
 	}
-	if len(dirs) == 0 {
+	if !plan.view {
 		return paths, reserved, nil
 	}
-	hash := sha256.New()
-	for _, id := range ids {
-		fmt.Fprintf(hash, "%s\x00", id)
-	}
-	key := lowerdirKey(fmt.Sprintf("%sdirs:%t:%x", materializedCachePrefix, fold, hash.Sum(nil)))
+	key := lowerdirKey(fmt.Sprintf("%sdirs:%t:%s", materializedCachePrefix, fold, stack))
 	path, err := reserve(key, func(tmp string) error {
+		if dirs == nil {
+			// GC evicted this view. Recompute its source paths under the lock.
+			var err error
+			_, dirs, err = planDirectories(ctx, layers)
+			if err != nil {
+				return err
+			}
+		}
 		if fold {
-			if err := copyLayerTree(ctx, layers[top], tmp); err != nil {
+			if err := copyLayerTree(ctx, visible[top], tmp); err != nil {
 				return err
 			}
 		}

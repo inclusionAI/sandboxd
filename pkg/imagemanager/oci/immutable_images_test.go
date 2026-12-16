@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -152,6 +153,33 @@ func TestLegacyImageCacheKeepsMountsWithoutReusingOldLayers(t *testing.T) {
 	}
 	if _, err := os.Stat(layerPath); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMountedIdentifiersOfEarlierLayouts(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	image := "registry.example/base@sha256:" + strings.Repeat("1", 64)
+	original := seedImmutable(t, m, image, 1)
+	digest := string(original.LayerDigests[0])
+	chain := string(original.ChainIDs[0])
+	for _, prefix := range []string{"", "v2:", "v3:", "v4:"} {
+		rec := &OciMountRecord{ImageURL: image, LayerDigests: []string{prefix + digest}, ChainIDs: []string{prefix + chain}}
+		direct := prefix == "v3:" || prefix == "v4:"
+		if direct {
+			rec.ChainIDs = []string{prefix + "dirs:false:local"}
+		}
+		layers, chains := m.mountedIdentifiers(rec)
+		if !slices.Equal(layers, []string{digest}) || !slices.Equal(chains, []string{chain}) {
+			t.Fatalf("layout %q: %v %v", prefix, layers, chains)
+		}
+		if direct {
+			rec.ImageURL = "registry.example/base:latest"
+			layers, chains = m.mountedIdentifiers(rec)
+			if !slices.Equal(layers, []string{digest}) || len(chains) != 0 {
+				t.Fatalf("invented tag ancestry for %q: %v %v", prefix, layers, chains)
+			}
+		}
 	}
 }
 

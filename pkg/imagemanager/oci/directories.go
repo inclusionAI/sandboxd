@@ -5,7 +5,9 @@ package oci
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,12 +18,13 @@ import (
 // A tar may name a file without declaring its parent directories. Keep the
 // distinction outside fs so that no bookkeeping files appear in the image.
 type directoryIndex struct {
-	implicit map[string]bool
-	opaque   map[string]bool
+	hasWhiteout bool
+	implicit    map[string]bool
+	opaque      map[string]bool
 }
 
-func newDirectoryIndex() directoryIndex {
-	return directoryIndex{implicit: make(map[string]bool), opaque: make(map[string]bool)}
+func newDirectoryIndex() *directoryIndex {
+	return &directoryIndex{implicit: make(map[string]bool), opaque: make(map[string]bool)}
 }
 
 const directoryIndexName = "directories"
@@ -29,24 +32,49 @@ const directoryIndexName = "directories"
 // Only for new reservations. Recovery of an existing mount must honor its
 // recorded paths even if it predates the index.
 func layerReady(layer string) bool {
-	return layer != "" && pathExists(layer) && pathExists(filepath.Join(filepath.Dir(layer), directoryIndexName))
+	if layer == "" || !pathExists(layer) {
+		return false
+	}
+	_, err := directoryIndexData(layer)
+	return err == nil
 }
 
-func (idx directoryIndex) save(root string) error {
+func (idx *directoryIndex) save(root string) error {
 	// NUL framing preserves arbitrary Linux filename bytes, including non-UTF8.
 	var b strings.Builder
+	if idx.hasWhiteout {
+		b.WriteString("w.\x00")
+	}
 	for name := range idx.implicit {
 		b.WriteString("i" + name + "\x00")
 	}
 	for name := range idx.opaque {
 		b.WriteString("o" + name + "\x00")
 	}
-	return os.WriteFile(filepath.Join(root, directoryIndexName), []byte(b.String()), 0600)
+	data := []byte(b.String())
+	sum := sha256.Sum256(data)
+	return os.WriteFile(filepath.Join(root, directoryIndexName), append(data, sum[:]...), 0600)
 }
 
-func readDirectoryIndex(layer string) (directoryIndex, error) {
-	idx := newDirectoryIndex()
+// A partial write can end on a record boundary, even at byte zero. Check
+// integrity before reserving the layer so an unpinned tree can be rebuilt.
+func directoryIndexData(layer string) ([]byte, error) {
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(layer), directoryIndexName))
+	if err != nil {
+		return nil, err
+	}
+	if n := len(data) - sha256.Size; n >= 0 {
+		sum := sha256.Sum256(data[:n])
+		if bytes.Equal(data[n:], sum[:]) {
+			return data[:n], nil
+		}
+	}
+	return nil, fmt.Errorf("corrupt directory index for %s", layer)
+}
+
+func readDirectoryIndex(layer string) (*directoryIndex, error) {
+	idx := newDirectoryIndex()
+	data, err := directoryIndexData(layer)
 	if err != nil {
 		return idx, err
 	}
@@ -56,6 +84,8 @@ func readDirectoryIndex(layer string) (directoryIndex, error) {
 			return idx, fmt.Errorf("invalid directory index for %s", layer)
 		}
 		switch entry[0] {
+		case 'w':
+			idx.hasWhiteout = true
 		case 'i':
 			idx.implicit[entry[1:]] = true
 		case 'o':
@@ -107,18 +137,42 @@ type directoryView struct {
 	floor  int
 }
 
-func inheritedDirectories(ctx context.Context, layers []string) (map[string]string, error) {
-	indexes := make([]directoryIndex, len(layers))
-	candidates := map[string]bool{}
+type directoryPlan struct {
+	first     int  // bottommost visible layer
+	view      bool // inherited metadata needs a separate or folded tree
+	emptyBase bool // a single visible layer contains whiteout nodes
+}
+
+func planDirectories(ctx context.Context, layers []string) (directoryPlan, map[string]string, error) {
+	var plan directoryPlan
+	indexes := make([]*directoryIndex, len(layers))
 	for i, layer := range layers {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return plan, nil, err
 		}
 		idx, err := readDirectoryIndex(layer)
 		if err != nil {
-			return nil, err
+			return plan, nil, err
 		}
 		indexes[i] = idx
+		// OverlayFS merges the supplied roots even when a root is opaque.
+		// Keep earlier layers only for inheritance of the root's attributes.
+		if idx.opaque["."] {
+			plan.first = i
+		}
+	}
+	plan.emptyBase = plan.first == len(layers)-1 && indexes[plan.first].hasWhiteout
+	if len(layers) == 1 {
+		return plan, nil, nil
+	}
+	dirs, err := inheritedDirectories(ctx, layers, indexes, plan.first)
+	plan.view = len(dirs) > 0
+	return plan, dirs, err
+}
+
+func inheritedDirectories(ctx context.Context, layers []string, indexes []*directoryIndex, first int) (map[string]string, error) {
+	candidates := map[string]bool{}
+	for _, idx := range indexes[first:] {
 		for name := range idx.implicit {
 			for !candidates[name] {
 				candidates[name] = true

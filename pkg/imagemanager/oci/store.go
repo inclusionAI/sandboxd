@@ -57,10 +57,18 @@ type ChainRecord struct {
 	LastUsedUnix  int64  `json:"last_used_unix"`
 }
 
-// OciMountRecord stores mounted OCI image metadata. LayerDigests and
+// mountIdentity captures the resolved image even if its tag later moves.
+// Only the storage keys in the existing journal fields own references.
+type mountIdentity struct {
+	LayerDigests []layerDigest `json:"layer_digests"`
+	ChainIDs     []chainID     `json:"chain_ids"`
+}
+
+// OciMountRecord stores mounted OCI image metadata. On disk, LayerDigests and
 // ChainIDs hold the exact storage keys to release, including legacy keys.
 // Only LowerDirs describes the mount order. Direct layers have no chain ref.
 type OciMountRecord struct {
+	Identity      *mountIdentity       `json:"oci_identity,omitempty"`
 	ImageURL      string               `json:"image_url"`
 	MountID       string               `json:"mount_id"`
 	MountPath     string               `json:"mount_path"`
@@ -72,17 +80,9 @@ type OciMountRecord struct {
 	CreatedAtUnix int64                `json:"created_at_unix"`
 }
 
-// OciMountTxnRecord holds the same reservations as OciMountRecord until
-// publication or rollback.
-type OciMountTxnRecord struct {
-	ImageURL      string   `json:"image_url"`
-	MountID       string   `json:"mount_id"`
-	MountPath     string   `json:"mount_path"`
-	LayerDigests  []string `json:"layer_digests"`
-	ChainIDs      []string `json:"chain_ids,omitempty"`
-	LowerDirs     []string `json:"lower_dirs"`
-	CreatedAtUnix int64    `json:"created_at_unix"`
-}
+// OciMountTxnRecord is the complete pending mount. Recovery must publish
+// the same identifiers and process settings even if the tag has moved.
+type OciMountTxnRecord OciMountRecord
 
 type metadataStore struct {
 	db *bolt.DB

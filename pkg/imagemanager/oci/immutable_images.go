@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -53,6 +55,47 @@ type resolvedImageLayers struct {
 	immutableImageRecord
 	LayerKeys  []string
 	LayerPaths []string
+}
+
+func identifierStrings[T ~string](ids []T) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = string(id)
+	}
+	return out
+}
+
+// ListMountedDetails exposes OCI identifiers in image order. Never resolve a
+// mutable tag again or report the keys of repeat copies and directory views.
+func (m *Manager) mountedIdentifiers(rec *OciMountRecord) ([]string, []string) {
+	if id := rec.Identity; id != nil {
+		return identifierStrings(id.LayerDigests), identifierStrings(id.ChainIDs)
+	}
+	// Original records used raw digests. The v2 layout prefixed both lists.
+	layers := slices.Clone(rec.LayerDigests)
+	chains := slices.Clone(rec.ChainIDs)
+	for i, key := range layers {
+		version, digest, _ := strings.Cut(key, ":")
+		switch version {
+		case "v2":
+			layers[i] = digest
+		case "v3", "v4", "v5":
+			layers[i] = digest
+			chains = nil
+		}
+	}
+	for i, key := range chains {
+		chains[i] = strings.TrimPrefix(key, "v2:")
+	}
+	// Interim direct-layer records stored only physical reservations. Use
+	// the immutable index only if it describes the same ordered blobs.
+	if len(chains) == 0 && immutableReference(rec.ImageURL) {
+		cached, err := m.store.getImmutableImage(rec.ImageURL)
+		if err == nil && validImmutableRecord(cached, rec.ImageURL) && slices.Equal(layers, identifierStrings(cached.LayerDigests)) {
+			chains = identifierStrings(cached.ChainIDs)
+		}
+	}
+	return layers, chains
 }
 
 func immutableReference(value string) bool {

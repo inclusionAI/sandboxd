@@ -44,12 +44,13 @@ func archiveLayer(t *testing.T, entries ...tar.Header) v1.Layer {
 
 func assertDir(t *testing.T, name string, mode uint32, gid int, mtime int64) {
 	t.Helper()
-	var s syscall.Stat_t
-	if err := syscall.Stat(name, &s); err != nil {
+	info, err := os.Stat(name)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if uint32(s.Mode)&07777 != mode || int(s.Gid) != gid || (mtime != 0 && int64(s.Mtim.Sec) != mtime) {
-		t.Errorf("%s mode=%#o gid=%d mtime=%d, want %#o %d %d", name, s.Mode&07777, s.Gid, s.Mtim.Sec, mode, gid, mtime)
+	s := info.Sys().(*syscall.Stat_t)
+	if uint32(s.Mode)&07777 != mode || int(s.Gid) != gid || (mtime != 0 && info.ModTime().Unix() != mtime) {
+		t.Errorf("%s mode=%#o gid=%d mtime=%d, want %#o %d %d", name, s.Mode&07777, s.Gid, info.ModTime().Unix(), mode, gid, mtime)
 	}
 }
 
@@ -97,7 +98,61 @@ func TestRepeatSharesCopyAcrossParentChains(t *testing.T) {
 	}
 }
 
-func TestMissingIndexDoesNotReplacePinnedLayer(t *testing.T) {
+func TestInterruptedCollectionDoesNotReusePartialTrees(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	layer := archiveLayer(t, dirHeader("tmp/", 01777))
+	reserve := func() (string, string) {
+		t.Helper()
+		ids, paths, err := m.extractLayersWithWorkers(t.Context(), []v1.Layer{layer, layer})
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, refs, err := m.ensureChainLowerDirs(t.Context(), ids, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.rollbackReservedChainRefs(refs)
+		m.rollbackReservedLayerRefs(layerStorageKeys(ids))
+		return paths[0], paths[1]
+	}
+	first, repeat := reserve()
+	for _, path := range []string{first, repeat} {
+		retired := filepath.Join(filepath.Dir(path), "tmp-gc-1")
+		if err := os.Rename(path, retired); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(retired, "tmp")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.reconcileState(); err != nil {
+		t.Fatal(err)
+	}
+	first, repeat = reserve()
+	for _, path := range []string{first, repeat} {
+		assertDir(t, filepath.Join(path, "tmp"), 01777, os.Getgid(), archiveTime)
+		if _, err := os.Stat(filepath.Join(filepath.Dir(path), "tmp-gc-1")); !os.IsNotExist(err) {
+			t.Fatalf("retired tree left behind: %v", err)
+		}
+	}
+}
+
+func TestIncompleteIndexDoesNotReplacePinnedLayer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(string) error
+	}{
+		{"missing", os.Remove},
+		{"empty", func(path string) error { return os.Truncate(path, 0) }},
+		{"valid prefix", func(path string) error { return os.Truncate(path, 3) }},
+		{"corrupt", func(path string) error { return os.WriteFile(path, make([]byte, 35), 0600) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkIncompleteIndex(t, tc.damage) })
+	}
+}
+
+func checkIncompleteIndex(t *testing.T, damage func(string) error) {
 	m := newTestManager(t)
 	defer m.store.close()
 	layer := archiveLayer(t, dirHeader("tmp/", 01777))
@@ -106,7 +161,7 @@ func TestMissingIndexDoesNotReplacePinnedLayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	index := filepath.Join(filepath.Dir(rec.Path), directoryIndexName)
-	if err := os.Remove(index); err != nil {
+	if err := damage(index); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.ensureLayerExtracted(layer); err == nil {

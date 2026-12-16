@@ -92,6 +92,9 @@ jobs:
       - name: Run go vet
         run: make vet
 
+      - name: Cross-compile OCI tests for macOS
+        run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/oci-darwin.test" ./pkg/imagemanager/oci
+
   storage:
     name: Storage integration
     runs-on: ubuntu-22.04

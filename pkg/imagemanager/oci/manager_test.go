@@ -295,8 +295,8 @@ func TestExtractLayerTar_HandlesOCIWhiteouts(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dst, "etc", ".wh.config")); !os.IsNotExist(err) {
 		t.Fatalf(".wh.config should not exist as plain whiteout marker, err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dst, "etc", "config")); err != nil {
-		t.Fatalf("whiteout target should exist after conversion, err=%v", err)
+	if data, err := os.ReadFile(filepath.Join(dst, "etc", "config")); err != nil || string(data) != "v1" {
+		t.Fatalf("whiteout removed same-layer file: %q, err=%v", data, err)
 	}
 	if _, err := os.Stat(filepath.Join(dst, "var", ".wh..wh..opq")); !os.IsNotExist(err) {
 		t.Fatalf(".wh..wh..opq should not exist as plain file, err=%v", err)
@@ -1352,6 +1352,16 @@ func TestEnsureChainLowerDirs_RollsBackReservedRefsOnError(t *testing.T) {
 
 	first, second := layerDigest(firstHash.String()), layerDigest(secondHash.String())
 	missing := filepath.Join(mgr.layersDir, "missing", "fs")
+	// Both indexes must be readable to reach the second copy failure
+	// after the first repeat has been reserved.
+	for _, layer := range []string{firstPath, missing} {
+		if err := os.MkdirAll(filepath.Dir(layer), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := newDirectoryIndex().save(filepath.Dir(layer)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, _, err := mgr.ensureChainLowerDirs(t.Context(), []layerDigest{first, first, second, second}, []string{firstPath, firstPath, missing, missing}); err == nil {
 		t.Fatalf("ensureChainLowerDirs() error = nil, want non-nil")
 	}
@@ -2233,6 +2243,8 @@ func newTestManager(t *testing.T) *Manager {
 		diskUsage:    func(string) (float64, error) { return 0, nil },
 		layerWorkers: defaultGlobalLayerWorkers,
 		layerTTL:     DefaultLayerZeroRefTTL,
+
+		directoryPlans: newDirectoryPlanCache(),
 	}
 	t.Cleanup(func() {
 		mgr.layerPoolMu.Lock()
