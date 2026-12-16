@@ -1930,12 +1930,15 @@ func (m *Manager) reconcileState() error {
 			}
 		}
 		m.containers[mount.ImageURL] = &ContainerInfo{
-			MountID:      mount.MountID,
-			ImageURL:     mount.ImageURL,
-			MountPath:    mount.MountPath,
-			LayerDigests: append([]string(nil), mount.LayerDigests...),
-			ChainIDs:     append([]string(nil), mount.ChainIDs...),
-			LowerDirs:    append([]string(nil), mount.LowerDirs...),
+			MountID:       mount.MountID,
+			ImageURL:      mount.ImageURL,
+			MountPath:     mount.MountPath,
+			LayerDigests:  append([]string(nil), mount.LayerDigests...),
+			ChainIDs:      append([]string(nil), mount.ChainIDs...),
+			LowerDirs:     append([]string(nil), mount.LowerDirs...),
+			Env:           append([]string(nil), mount.Env...),
+			ImageProcess:  imageconfig.Clone(mount.ImageProcess),
+			CreatedAtUnix: mount.CreatedAtUnix,
 		}
 	}
 
@@ -2314,14 +2317,13 @@ func (m *Manager) getContainer(imageURL string) *ContainerInfo {
 	if !exists {
 		return nil
 	}
-	return &ContainerInfo{
-		MountID:      info.MountID,
-		ImageURL:     info.ImageURL,
-		MountPath:    info.MountPath,
-		LayerDigests: append([]string(nil), info.LayerDigests...),
-		ChainIDs:     append([]string(nil), info.ChainIDs...),
-		LowerDirs:    append([]string(nil), info.LowerDirs...),
-	}
+	result := *info
+	result.LayerDigests = append([]string(nil), info.LayerDigests...)
+	result.ChainIDs = append([]string(nil), info.ChainIDs...)
+	result.LowerDirs = append([]string(nil), info.LowerDirs...)
+	result.Env = append([]string(nil), info.Env...)
+	result.ImageProcess = imageconfig.Clone(info.ImageProcess)
+	return &result
 }
 
 func (m *Manager) setContainer(imageURL string, info *ContainerInfo) {

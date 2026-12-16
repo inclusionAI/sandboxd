@@ -112,6 +112,11 @@ func (m *mockManager) CreateDaemon(opts *distillfs.DaemonCreateOpt) error {
 	return nil
 }
 
+func (m *mockManager) HasRunningDaemon(id string) bool {
+	d := m.GetDaemon(id)
+	return d != nil && d.IsAlive()
+}
+
 func (m *mockManager) GetDaemon(id string) *distillfs.Daemon {
 	if m.getDaemonFunc != nil {
 		return m.getDaemonFunc(id)
@@ -814,7 +819,7 @@ func TestImageFormatProbeWithTemplateRegistryProxy(t *testing.T) {
 			defer worker.Close()
 
 			image := host + "/team/image@" + digest
-			attempt, err := worker.tryMountNydus(ctx, image)
+			attempt, err := worker.tryMountNydus(ctx, image, image, imageRef{})
 			isNydus, found := worker.nydusCache.Get(image)
 			if tc.cancelCaller {
 				if !errors.Is(err, context.Canceled) || found {

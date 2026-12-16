@@ -23,4 +23,23 @@ This setting does not change checkpoint retention, Nydus or distill-fs cache pol
 
 ## Nydus format probe
 
-When sandboxd initializes the Registry client from a credentials file or a managed Registry transport policy, it probes the image manifest on a format cache miss before choosing OCI or Nydus. The probe uses the `registry.proxy.url` from the `[plugin.image].nydus_template` file. With an empty Registry proxy address, the probe queries the registry directly. The proxy attempt has a 15-second limit and uses at most half of the caller's remaining time when a deadline is set. If the proxy attempt fails while the caller is still active, sandboxd tries the origin with the caller's context. Both attempts use the configured Registry transport policy.
+While a mount is shared, sandboxd keeps its current provider. For a fresh mount, it checks for a running Nydus daemon under the original and suffixed names before consulting the format cache. If neither name has a running daemon and the format cache misses, sandboxd probes the image manifest using the Registry client configured by the credentials file or managed Registry transport policy. The probe uses the `registry.proxy.url` from the `[plugin.image].nydus_template` file. With an empty Registry proxy address, the probe queries the registry directly. The proxy attempt has a 15-second limit and uses at most half of the caller's remaining time when a deadline is set. If the proxy attempt fails while the caller is still active, sandboxd tries the origin with the caller's context. Both attempts use the configured Registry transport policy.
+
+## Optional asynchronous Nydus conversion
+
+**Immutable source tags are required when conversion is enabled.** Publish each new version under a new tag, such as `app:v2`. If you repoint `app:v1` after conversion, even a fresh mount can run the previous version from `app:v1_nydus_v3`. At mount time, sandboxd selects the existing Nydus image without comparing its `io.akernel.nydus.source-digest` label with the current source digest.
+
+Keep `nydus_suffix = "_nydus_v3"` in `[plugin.image]`. To enable submissions, configure the BuildKit Service root URL and mount its raw bearer token as a read-only file.
+
+```toml
+[plugin.image.conversion]
+enabled = true
+buildkit_endpoint = "https://buildctl.example.com"
+buildkit_token_file = "/etc/sandboxd/buildkit/token"
+```
+
+The default is disabled. Enabling submission leaves the existing mount and cache order intact. A fresh sandbox image root using an explicit tag can enqueue a build when the source probes as OCI and the registry reports `MANIFEST_UNKNOWN` for the exact sibling tag. The sandbox continues with OCI. Volumes, checkpoint starts, recovery and managed requests cannot enqueue builds. A live shared mount stays in use until released. The next fresh mount can discover the published image.
+
+Deploy a BuildKit Service with `POST /v1/conversions` before enabling this feature. The worker submits JSON such as `{"image":"registry.example.com/team/app:v1","image_type":"nydus"}`. HTTP 202 acknowledges submission. The service checks the source and destination, pins the source digest and publishes the suffixed image in the same repository. It needs pull and push access, an unrouted default mode and registry host rules covering the registry, token service and any config blob storage host.
+
+Each process has one worker and 4,096 queue slots. Duplicate tags are suppressed while pending and for one minute after an attempt, subject to a 1,024-entry cache. A full queue drops new work. A later miss can retry. Sandboxd does not poll build status or fall back to the ZIP upload API. A failed submission leaves the current OCI startup unaffected.

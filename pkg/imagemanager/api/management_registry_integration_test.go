@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,9 +22,11 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/oci"
+	"github.com/stretchr/testify/require"
 )
 
 // This exercises the actual Unix management endpoint, registry clients, OCI
@@ -59,6 +62,11 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg, err := img.ConfigFile()
+	require.NoError(t, err)
+	cfg.Config.Env = []string{"SHARED=1"}
+	img, err = mutate.Config(img, cfg.Config)
+	require.NoError(t, err)
 	tag, err := name.NewTag(host+"/managed/probe:latest", name.Insecure)
 	if err != nil {
 		t.Fatal(err)
@@ -181,8 +189,103 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 			if err != nil || len(mounts) != 0 {
 				t.Fatalf("mount leaked: %v %v", mounts, err)
 			}
+
+			// Without a management socket, rootfs and volume caches both call
+			// the worker directly. A later Nydus publication must not switch
+			// the provider while the first owner still holds the OCI mount.
+			t.Run("shared-oci", func(t *testing.T) {
+				req := &OCIMountRequest{ImageURL: tag.Name()}
+				release := &OCIUmountRequest{ImageURL: req.ImageURL}
+				volume, err := worker.MountOCI(t.Context(), req)
+				require.NoError(t, err)
+				worker.mgr = newMockManager()
+				worker.nydusSuffix = "_nydus_v3"
+				sibling := req.ImageURL + worker.nydusSuffix
+				worker.nydusCache.Set(sibling, true)
+				root, err := worker.MountOCI(t.Context(), req)
+				require.NoError(t, err)
+				require.Equal(t, volume, root)
+				require.Equal(t, cfg.Config.Env, root.Env)
+				require.NoError(t, worker.UmountOCI(release))
+				witness := filepath.Join(root.MountPath, "witness")
+				data, err := os.ReadFile(witness)
+				require.NoError(t, err)
+				require.Equal(t, content, string(data))
+
+				// A busy final release returns the reference. The image
+				// manager owns cleanup, including any retry before reuse.
+				file, err := os.Open(witness)
+				require.NoError(t, err)
+				err = worker.UmountOCI(release)
+				_, busy := worker.MountOCI(t.Context(), req)
+				file.Close()
+				require.NoError(t, err)
+				require.ErrorIs(t, busy, syscall.EBUSY)
+				worker.nydusCache.Invalidate(sibling)
+				_, err = worker.MountOCI(t.Context(), req)
+				require.NoError(t, err)
+				require.NoError(t, worker.UmountOCI(release))
+				require.NoFileExists(t, witness)
+			})
 		})
 	}
+	t.Run("only-new-roots-submit-without-waiting", func(t *testing.T) {
+		posted := make(chan string, 1)
+		release := make(chan struct{})
+		buildkit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode conversion request: %v", err)
+			}
+			posted <- payload["image"]
+			<-release
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer buildkit.Close()
+		token := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(token, []byte("test"), 0600))
+		client, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
+		require.NoError(t, err)
+		manager, err := oci.NewManager(t.TempDir(), "", client)
+		require.NoError(t, err)
+		defer manager.Close()
+		worker, err := NewHttpWorker(&HttpWorkerConfig{
+			OCIManager: manager, NydusClient: nydus.NewRegistryClientFromShared(client),
+			DBPath:      filepath.Join(t.TempDir(), "mounts.db"),
+			NydusSuffix: conversion.NydusSuffix,
+			Conversion:  conversion.Config{Enabled: true, BuildkitEndpoint: buildkit.URL, BuildkitTokenFile: token},
+		})
+		require.NoError(t, err)
+		defer worker.Close()
+		defer close(release)
+
+		volume := tag.Context().Tag("volume")
+		require.NoError(t, remote.Write(volume, img))
+		// A root sharing an active volume must not submit a conversion.
+		req := &OCIMountRequest{ImageURL: volume.Name()}
+		mounted, err := worker.MountOCI(t.Context(), req)
+		require.NoError(t, err)
+		shared, err := worker.MountOCI(WithRootfsConversion(t.Context()), req)
+		require.NoError(t, err)
+		require.Equal(t, mounted, shared)
+		require.NoError(t, worker.UnmountOCI(&OCIUmountRequest{ImageURL: volume.Name()}))
+		require.NoError(t, worker.UnmountOCI(&OCIUmountRequest{ImageURL: volume.Name()}))
+		ctx, cancel := context.WithTimeout(WithRootfsConversion(t.Context()), 5*time.Second)
+		defer cancel()
+		root, err := worker.MountOCI(ctx, &OCIMountRequest{ImageURL: tag.Name()})
+		require.NoError(t, err)
+		data, err := os.ReadFile(filepath.Join(root.MountPath, "witness"))
+		require.NoError(t, err)
+		require.Equal(t, content, string(data))
+		require.NoError(t, ctx.Err())
+		select {
+		case got := <-posted:
+			require.Equal(t, tag.Name(), got)
+		case <-ctx.Done():
+			t.Fatal("missing conversion request")
+		}
+		require.NoError(t, worker.UnmountOCI(&OCIUmountRequest{ImageURL: tag.Name()}))
+	})
 	// Real Nydus manifest/config/bootstrap acquisition over the same HTTP hostname.
 	// This fixture checks transport/extraction; real FUSE C/R is separately qualified.
 	buf.Reset()
