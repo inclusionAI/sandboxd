@@ -55,8 +55,16 @@ type ChainRecord struct {
 	LastUsedUnix  int64  `json:"last_used_unix"`
 }
 
+// mountIdentity holds public identifiers when a newer writer uses distinct
+// physical storage keys. Recovery and release always use the original keys.
+type mountIdentity struct {
+	LayerDigests []string `json:"layer_digests"`
+	ChainIDs     []string `json:"chain_ids"`
+}
+
 // OciMountRecord stores mounted OCI image metadata.
 type OciMountRecord struct {
+	Identity      *mountIdentity       `json:"oci_identity,omitempty"`
 	ImageURL      string               `json:"image_url"`
 	MountID       string               `json:"mount_id"`
 	MountPath     string               `json:"mount_path"`
@@ -68,16 +76,9 @@ type OciMountRecord struct {
 	CreatedAtUnix int64                `json:"created_at_unix"`
 }
 
-// OciMountTxnRecord stores in-progress mount transaction metadata.
-type OciMountTxnRecord struct {
-	ImageURL      string   `json:"image_url"`
-	MountID       string   `json:"mount_id"`
-	MountPath     string   `json:"mount_path"`
-	LayerDigests  []string `json:"layer_digests"`
-	ChainIDs      []string `json:"chain_ids,omitempty"`
-	LowerDirs     []string `json:"lower_dirs"`
-	CreatedAtUnix int64    `json:"created_at_unix"`
-}
+// Preserve optional identity and process metadata when a newer writer has
+// mounted the image but has not yet published the record.
+type OciMountTxnRecord OciMountRecord
 
 type metadataStore struct {
 	db *bolt.DB

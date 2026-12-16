@@ -573,29 +573,25 @@ func (m *Manager) ImageProcessWithContext(ctx context.Context, imageURL string) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to read image config for %s: %w", imageURL, err)
 	}
-	info.ImageProcess = imageconfig.FromOCI(cfg.Config)
-	if err := m.persistContainer(info); err != nil {
+	// A mount can carry identifiers that do not appear in ContainerInfo.
+	// Backfill only the process fields on the record we already own.
+	rec, err := m.store.getMount(imageURL)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, fmt.Errorf("OCI image %s is not mounted", imageURL)
+	}
+	rec.ImageProcess = imageconfig.FromOCI(cfg.Config)
+	if rec.CreatedAtUnix == 0 {
+		rec.CreatedAtUnix = m.now().Unix()
+	}
+	if err := m.store.putMount(rec); err != nil {
 		return nil, fmt.Errorf("persist image process config for %s: %w", imageURL, err)
 	}
-	return imageconfig.Clone(info.ImageProcess), nil
-}
-
-func (m *Manager) persistContainer(info *ContainerInfo) error {
-	createdAtUnix := info.CreatedAtUnix
-	if createdAtUnix == 0 {
-		createdAtUnix = m.now().Unix()
-	}
-	return m.store.putMount(&OciMountRecord{
-		ImageURL:      info.ImageURL,
-		MountID:       info.MountID,
-		MountPath:     info.MountPath,
-		LayerDigests:  append([]string(nil), info.LayerDigests...),
-		ChainIDs:      append([]string(nil), info.ChainIDs...),
-		LowerDirs:     append([]string(nil), info.LowerDirs...),
-		Env:           append([]string(nil), info.Env...),
-		ImageProcess:  imageconfig.Clone(info.ImageProcess),
-		CreatedAtUnix: createdAtUnix,
-	})
+	info.ImageProcess = imageconfig.Clone(rec.ImageProcess)
+	m.setContainer(imageURL, info)
+	return rec.ImageProcess, nil
 }
 
 type layerExtractJob struct {
@@ -745,12 +741,16 @@ func (m *Manager) ListMountedDetails() ([]OciMountRecord, error) {
 		if rec == nil || rec.ImageURL == "" {
 			continue
 		}
+		digests, chains := rec.LayerDigests, rec.ChainIDs
+		if rec.Identity != nil {
+			digests, chains = rec.Identity.LayerDigests, rec.Identity.ChainIDs
+		}
 		details = append(details, OciMountRecord{
 			ImageURL:      rec.ImageURL,
 			MountID:       rec.MountID,
 			MountPath:     rec.MountPath,
-			LayerDigests:  append([]string(nil), rec.LayerDigests...),
-			ChainIDs:      append([]string(nil), rec.ChainIDs...),
+			LayerDigests:  append([]string(nil), digests...),
+			ChainIDs:      append([]string(nil), chains...),
 			LowerDirs:     append([]string(nil), rec.LowerDirs...),
 			CreatedAtUnix: rec.CreatedAtUnix,
 		})
@@ -2044,15 +2044,7 @@ func (m *Manager) recoverMountTransactions(managedMounts map[string]*mountinfo.I
 						continue
 					}
 				}
-				rec := &OciMountRecord{
-					ImageURL:      txn.ImageURL,
-					MountID:       txn.MountID,
-					MountPath:     txn.MountPath,
-					LayerDigests:  append([]string(nil), txn.LayerDigests...),
-					ChainIDs:      append([]string(nil), txn.ChainIDs...),
-					LowerDirs:     append([]string(nil), txn.LowerDirs...),
-					CreatedAtUnix: txn.CreatedAtUnix,
-				}
+				rec := (*OciMountRecord)(txn)
 				if err := m.store.publishMount(rec); err != nil {
 					return fmt.Errorf("failed to recover mount metadata for %s: %w", txn.ImageURL, err)
 				}
