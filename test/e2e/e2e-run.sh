@@ -969,11 +969,10 @@ run_host_mount_rw_check() {
 checkpoint_memory_mb() {
     local runtime="$1"
     local platform="$2"
-    local mode="${3:-}"
-    # Leave room for runtime and checkpoint overhead after the 100 MiB
-    # write. The reflink fixture can hit 128 MiB on its first snapshot.
-    case "${runtime}:${platform}:${mode}" in
-        firecracker:*|firecracker-pvm:*|runsc:kvm:*|runsc:*:reflink)
+    # The 100 MiB write can still be in the page cache at the first
+    # checkpoint. Leave room for the runtime and snapshot work as well.
+    case "${runtime}:${platform}" in
+        firecracker:*|firecracker-pvm:*|runsc:kvm|runsc:systrap)
             printf '256\n' ;;
         *)
             printf '128\n' ;;
@@ -998,7 +997,7 @@ run_checkpoint_restore_check() {
 	local checkpoint_dir=""
 	local checkpoint_count=10
 	local memory_mb
-	memory_mb="$(checkpoint_memory_mb "${runtime}" "${RUNSC_PLATFORM}" "${RUNSC_CHECKPOINT_MODE:-}")"
+	memory_mb="$(checkpoint_memory_mb "${runtime}" "${RUNSC_PLATFORM}")"
 	local extra_config_args=()
 	local checkpoint_mount_args=()
 	if [ "${runtime}" = "firecracker" ] || [ "${runtime}" = "firecracker-pvm" ]; then
