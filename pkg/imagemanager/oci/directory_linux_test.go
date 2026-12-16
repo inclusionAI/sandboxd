@@ -241,6 +241,64 @@ func TestRootWhiteoutsKernelMount(t *testing.T) {
 	}
 }
 
+func TestWhiteoutDirectoryListingKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	top := archiveLayer(t, tar.Header{Name: "sub/.wh.old"}, tar.Header{Name: "sub/new", Mode: 0644})
+	unrelated := archiveLayer(t, tar.Header{Name: "other", Mode: 0644})
+	for _, layers := range [][]v1.Layer{{top}, {unrelated, top}, {top, top}} {
+		ref := push(layers...)
+		path, _, err := m.MountImage(ref)
+		require.NoError(t, err)
+		assertWhiteoutListing(t, filepath.Join(path, "sub"))
+		require.NoError(t, m.UnmountImage(ref))
+	}
+}
+
+func assertWhiteoutListing(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "new", entries[0].Name())
+	_, err = os.Lstat(filepath.Join(dir, "old"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestFileWhiteoutKernelMount(t *testing.T) {
+	if os.Getenv("SANDBOXD_OCI_OVERLAY_MOUNT_TEST") != "1" {
+		t.Skip("run make oci-mount-test")
+	}
+	top, base, merged := t.TempDir(), t.TempDir(), t.TempDir()
+	root, err := os.OpenRoot(top)
+	require.NoError(t, err)
+	defer root.Close()
+	require.NoError(t, root.Mkdir("sub", 0755))
+	for _, dir := range []string{".", "sub"} {
+		require.NoError(t, createFileWhiteout(root, filepath.Join(dir, "old")))
+		marker, err := getXattr(filepath.Join(top, dir, "old"), "trusted.overlay.whiteout")
+		require.NoError(t, err)
+		require.Equal(t, "y", string(marker))
+		flag, err := getXattr(filepath.Join(top, dir), "trusted.overlay.opaque")
+		require.NoError(t, err)
+		require.Equal(t, "x", string(flag))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(top, "sub/new"), nil, 0644))
+	require.NoError(t, defaultOverlayMount(merged, []string{top, base}))
+	defer func() { require.NoError(t, defaultOverlayUnmount(merged)) }()
+	// Older kernels only understand device whiteouts. Check the encoded
+	// attributes above on all kernels and the merged listing where supported.
+	if _, err := os.Lstat(filepath.Join(merged, "old")); err == nil {
+		t.Skip("kernel lacks regular-file whiteouts")
+	} else {
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+	entries, err := os.ReadDir(merged)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "sub", entries[0].Name())
+	assertWhiteoutListing(t, filepath.Join(merged, "sub"))
+}
+
 func TestMountIdentifiersKernelMount(t *testing.T) {
 	m, push := kernelRegistry(t)
 	base := archiveLayer(t, dirHeader("tmp/", 01777))

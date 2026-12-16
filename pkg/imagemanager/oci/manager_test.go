@@ -918,6 +918,9 @@ func TestReconcileState_CleansStaleLayerTmpDirs(t *testing.T) {
 	if err := os.MkdirAll(fsPath, 0755); err != nil {
 		t.Fatalf("mkdir fs path: %v", err)
 	}
+	if err := newDirectoryIndex().save(layerRoot); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := mgr.reconcileState(); err != nil {
 		t.Fatalf("reconcileState() error: %v", err)
@@ -926,8 +929,8 @@ func TestReconcileState_CleansStaleLayerTmpDirs(t *testing.T) {
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Fatalf("stale layer tmp dir should be removed, err=%v", err)
 	}
-	if _, err := os.Stat(fsPath); err != nil {
-		t.Fatalf("layer fs dir should remain, err=%v", err)
+	if !layerReady(fsPath) {
+		t.Fatal("complete tree and index should remain recoverable")
 	}
 }
 

@@ -48,7 +48,7 @@ const (
 	containerNamePrefix = "akernel-oci-"
 	// Earlier trees may contain hardlinked copies, incorrect directory
 	// attributes or same-layer entries lost to a whiteout.
-	materializedCachePrefix = "v5:"
+	materializedCachePrefix = "v6:"
 
 	// PruneInterval is the interval between background disk-pressure GC checks.
 	PruneInterval = 2 * time.Minute
@@ -1592,41 +1592,61 @@ func applyOCIWhiteout(root *os.Root, target string, opaque bool, idx *directoryI
 
 	idx.hasWhiteout = true
 	whiteoutTarget := filepath.Join(root.Name(), target)
-	if err := syscall.Mknod(whiteoutTarget, syscall.S_IFCHR|0600, 0); err == nil {
-		return nil
+	if err := syscall.Mknod(whiteoutTarget, syscall.S_IFCHR|0600, 0); err != nil {
+		return createFileWhiteout(root, target)
 	}
+	return markWhiteoutParent(root, target)
+}
 
-	// Non-root fallback: regular file plus overlay whiteout xattr when possible.
+// A directory present in only one lowerdir can use passthrough readdir.
+// OverlayFS treats an empty origin as "copied up, origin unknown" and
+// filters its whiteouts even when the directory is not merged.
+func markWhiteoutParent(root *os.Root, target string) error {
+	dir := filepath.Dir(target)
+	if dir == "." {
+		return nil // The mount always merges roots for a whiteout layer.
+	}
+	_, err := setOverlayXattr(filepath.Join(root.Name(), dir), "origin", nil)
+	return err
+}
+
+func createFileWhiteout(root *os.Root, target string) error {
 	f, err := root.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
-		return fmt.Errorf("failed to create whiteout file %s: %w", whiteoutTarget, err)
+		return fmt.Errorf("create whiteout file %s: %w", target, err)
 	}
-	_ = f.Close()
-	if err := setOverlayXattr(whiteoutTarget, "whiteout", []byte("y")); err != nil {
-		logrus.Warnf("failed to set whiteout xattr on %s: %v", whiteoutTarget, err)
+	if err := f.Close(); err != nil {
+		return err
 	}
-
-	return nil
+	path := filepath.Join(root.Name(), target)
+	prefix, err := setOverlayXattr(path, "whiteout", []byte("y"))
+	if err != nil {
+		return err
+	}
+	// The x flag tells readdir to check regular files for whiteouts. It
+	// does not make the directory opaque or affect metadata inheritance.
+	if err := unix.Setxattr(filepath.Dir(path), prefix+"opaque", []byte("x"), 0); err != nil {
+		return fmt.Errorf("mark whiteout parent for %s: %w", target, err)
+	}
+	return markWhiteoutParent(root, target)
 }
 
 func markOpaque(root *os.Root, name string, idx *directoryIndex) error {
-	if err := setOverlayXattr(filepath.Join(root.Name(), name), "opaque", []byte("y")); err != nil {
+	if _, err := setOverlayXattr(filepath.Join(root.Name(), name), "opaque", []byte("y")); err != nil {
 		return fmt.Errorf("mark opaque directory %s: %w", name, err)
 	}
 	idx.opaque[name] = true
 	return nil
 }
 
-func setOverlayXattr(target, key string, value []byte) error {
-	trustedKey := fmt.Sprintf("trusted.overlay.%s", key)
-	if err := unix.Setxattr(target, trustedKey, value, 0); err == nil {
-		return nil
+func setOverlayXattr(target, key string, value []byte) (string, error) {
+	var err error
+	for _, prefix := range []string{"trusted.overlay.", "user.overlay."} {
+		if err = unix.Setxattr(target, prefix+key, value, 0); err == nil {
+			return prefix, nil
+		}
 	}
-	userKey := fmt.Sprintf("user.overlay.%s", key)
-	if err := unix.Setxattr(target, userKey, value, 0); err == nil {
-		return nil
-	}
-	return fmt.Errorf("unable to set overlay xattr %q", key)
+	return "", fmt.Errorf("set overlay %s on %s: %w", key, target, err)
 }
 
 func cleanArchivePath(raw string) (string, error) {
@@ -2214,10 +2234,18 @@ func (m *Manager) cleanupStaleLayerTempDirs() {
 			continue
 		}
 		for _, entry := range entries {
-			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "tmp-") {
-				continue
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), "tmp-") {
+				_ = os.RemoveAll(filepath.Join(rootPath, entry.Name()))
 			}
-			_ = os.RemoveAll(filepath.Join(rootPath, entry.Name()))
+			// GC may have retired fs before it could remove the index.
+			// Keep complete trees even before their database publication.
+			if entry.Name() == directoryIndexName && entry.Type().IsRegular() {
+				if _, err := os.Lstat(filepath.Join(rootPath, "fs")); os.IsNotExist(err) {
+					if err := os.Remove(filepath.Join(rootPath, directoryIndexName)); err != nil {
+						logrus.WithError(err).Warnf("remove orphan directory index %s", rootPath)
+					}
+				}
+			}
 		}
 	}
 }

@@ -129,6 +129,9 @@ func TestInterruptedCollectionDoesNotReusePartialTrees(t *testing.T) {
 	if err := m.reconcileState(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(first), directoryIndexName)); !os.IsNotExist(err) {
+		t.Fatalf("orphan index left behind after GC: %v", err)
+	}
 	first, repeat = reserve()
 	for _, path := range []string{first, repeat} {
 		assertDir(t, filepath.Join(path, "tmp"), 01777, os.Getgid(), archiveTime)
