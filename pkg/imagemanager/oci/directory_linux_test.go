@@ -191,6 +191,56 @@ func TestSameLayerWhiteoutKernelMount(t *testing.T) {
 	}
 }
 
+func TestFileReplacesWhiteoutParentKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	base := archiveLayer(t, dirHeader("app/", 0755), tar.Header{Name: "app/old", Mode: 0600},
+		dirHeader("other/", 0755), tar.Header{Name: "other/old", Mode: 0600})
+	marker := tar.Header{Name: "app/.wh.old"}
+	file := tar.Header{Name: "app", Mode: 0640}
+	for _, tc := range []struct {
+		name          string
+		first, second tar.Header
+	}{
+		{"marker-first", marker, file},
+		{"file-first", file, marker},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const content = "replacement"
+			top := archiveLayerWithContents(t, map[string]string{"app": content}, tc.first, tc.second, tar.Header{Name: "other/.wh.old"})
+			ref := push(base, top)
+			path, _, err := m.MountImage(ref)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, m.UnmountImage(ref)) }()
+			target := filepath.Join(path, "app")
+			info, err := os.Lstat(target)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0640), info.Mode())
+			data, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, content, string(data))
+			_, err = os.Lstat(filepath.Join(path, "other/old"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+func TestSymlinkReplacesWhiteoutParentKernelMount(t *testing.T) {
+	m, push := kernelRegistry(t)
+	base := archiveLayer(t, dirHeader("app/", 0755), tar.Header{Name: "app/old", Mode: 0600},
+		dirHeader("real/", 0755), tar.Header{Name: "real/old", Mode: 0600})
+	top := archiveLayer(t, dirHeader("real/", 0755), tar.Header{Name: "app/.wh.old"},
+		tar.Header{Name: "app", Typeflag: tar.TypeSymlink, Linkname: "real"})
+	ref := push(base, top)
+	path, _, err := m.MountImage(ref)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, m.UnmountImage(ref)) }()
+	link, err := os.Readlink(filepath.Join(path, "app"))
+	require.NoError(t, err)
+	require.Equal(t, "real", link)
+	require.FileExists(t, filepath.Join(path, "real/old"))
+	require.FileExists(t, filepath.Join(path, "app/old"))
+}
+
 func TestRedundantWhiteoutsKernelMount(t *testing.T) {
 	m, push := kernelRegistry(t)
 	base := archiveLayer(t, dirHeader("tmp/", 0700), tar.Header{Name: "tmp/old", Mode: 0600})

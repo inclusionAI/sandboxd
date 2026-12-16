@@ -46,9 +46,9 @@ import (
 
 const (
 	containerNamePrefix = "akernel-oci-"
-	// Earlier trees may contain hardlinked copies, incorrect directory
-	// attributes or same-layer entries lost to a whiteout.
-	materializedCachePrefix = "v6:"
+	// Earlier trees can contain whiteouts applied through a
+	// same-layer symlink. Leave mounted versions on their original keys.
+	materializedCachePrefix = "v7:"
 
 	// PruneInterval is the interval between background disk-pressure GC checks.
 	PruneInterval = 2 * time.Minute
@@ -1469,6 +1469,13 @@ func unpackLayer(ctx context.Context, r io.Reader, dst string, idx *directoryInd
 		if deleted {
 			continue
 		}
+		masked, err := whiteoutParentMasked(root, marker)
+		if err != nil {
+			return 0, err
+		}
+		if masked {
+			continue
+		}
 		if err := ensureParent(marker); err != nil {
 			return 0, err
 		}
@@ -1569,6 +1576,29 @@ func (w layerWhiteouts) ancestors(target string) (deleted, opaque bool) {
 		}
 	}
 	return false, opaque
+}
+
+// A same-layer non-directory already hides every lower entry beneath it.
+// Check each component from the root before creating or indexing parents,
+// so a symlink cannot redirect the marker into a different directory.
+// Use the marker path because an opaque marker targets its own parent.
+func whiteoutParentMasked(root *os.Root, marker string) (bool, error) {
+	for i := range len(marker) {
+		if marker[i] != filepath.Separator {
+			continue
+		}
+		info, err := root.Lstat(marker[:i])
+		if os.IsNotExist(err) {
+			return false, nil // Missing directories can be synthesized.
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func applyOCIWhiteout(root *os.Root, target string, opaque bool, idx *directoryIndex) error {

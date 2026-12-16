@@ -25,11 +25,25 @@ func dirHeader(name string, mode int64) tar.Header {
 
 func archiveLayer(t *testing.T, entries ...tar.Header) v1.Layer {
 	t.Helper()
+	return archiveLayerWithContents(t, nil, entries...)
+}
+
+func archiveLayerWithContents(t *testing.T, contents map[string]string, entries ...tar.Header) v1.Layer {
+	t.Helper()
 	var buf bytes.Buffer
 	w := tar.NewWriter(&buf)
 	for _, h := range entries {
+		data, ok := contents[h.Name]
+		if ok {
+			h.Size = int64(len(data))
+		}
 		if err := w.WriteHeader(&h); err != nil {
 			t.Fatal(err)
+		}
+		if len(data) != 0 {
+			if _, err := w.Write([]byte(data)); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	if err := w.Close(); err != nil {
@@ -71,6 +85,39 @@ func TestDirectoryHeadersAreOrderIndependent(t *testing.T) {
 		assertDir(t, rec.Path, 01755, root.Gid, archiveTime)
 		assertDir(t, filepath.Join(rec.Path, "group"), 02775, group.Gid, archiveTime)
 		assertDir(t, filepath.Join(rec.Path, "group/implicit"), 0755, os.Getgid(), 0)
+	}
+}
+
+func TestWhiteoutUnderNonDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement tar.Header
+	}{
+		{"file", tar.Header{Name: "opt/app", Typeflag: tar.TypeReg, Mode: 0644}},
+		{"symlink", tar.Header{Name: "opt/app", Typeflag: tar.TypeSymlink, Linkname: "real"}},
+	} {
+		for _, marker := range []string{"app/.wh.old", "app/deep/.wh.old", "app/.wh..wh..opq"} {
+			t.Run(tc.name+"/"+marker, func(t *testing.T) {
+				m := newTestManager(t)
+				defer m.store.close()
+				layer := archiveLayer(t, dirHeader("opt", 0755), dirHeader("opt/real", 0755),
+					tc.replacement, tar.Header{Name: "opt/" + marker})
+				rec, err := m.ensureLayerExtracted(layer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				idx, err := readDirectoryIndex(rec.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if idx.hasWhiteout || len(idx.opaque) != 0 || len(idx.implicit) != 1 || !idx.implicit["."] {
+					t.Fatalf("masked marker changed directory index: %+v", idx)
+				}
+				if entries, err := os.ReadDir(filepath.Join(rec.Path, "opt/real")); err != nil || len(entries) != 0 {
+					t.Fatalf("marker affected sibling directory: %v, %v", entries, err)
+				}
+			})
+		}
 	}
 }
 

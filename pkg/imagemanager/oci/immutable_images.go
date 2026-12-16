@@ -79,7 +79,7 @@ func (m *Manager) mountedIdentifiers(rec *OciMountRecord) ([]string, []string) {
 		switch version {
 		case "v2":
 			layers[i] = digest
-		case "v3", "v4", "v5", "v6":
+		case "v3", "v4", "v5", "v6", "v7":
 			layers[i] = digest
 			chains = nil
 		}

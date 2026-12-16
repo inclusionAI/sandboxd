@@ -163,9 +163,9 @@ func TestMountedIdentifiersOfEarlierLayouts(t *testing.T) {
 	original := seedImmutable(t, m, image, 1)
 	digest := string(original.LayerDigests[0])
 	chain := string(original.ChainIDs[0])
-	for _, prefix := range []string{"", "v2:", "v3:", "v4:"} {
+	for _, prefix := range []string{"", "v2:", "v3:", "v4:", "v5:", "v6:", materializedCachePrefix} {
 		rec := &OciMountRecord{ImageURL: image, LayerDigests: []string{prefix + digest}, ChainIDs: []string{prefix + chain}}
-		direct := prefix == "v3:" || prefix == "v4:"
+		direct := prefix != "" && prefix != "v2:"
 		if direct {
 			rec.ChainIDs = []string{prefix + "dirs:false:local"}
 		}
