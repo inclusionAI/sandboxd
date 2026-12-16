@@ -969,14 +969,15 @@ run_host_mount_rw_check() {
 checkpoint_memory_mb() {
     local runtime="$1"
     local platform="$2"
-    if [ "${runtime}" = "firecracker" ] || [ "${runtime}" = "firecracker-pvm" ] ||
-        { [ "${runtime}" = "runsc" ] && [ "${platform}" = "kvm" ]; }; then
-        # This fixture writes a 100MiB blob before its counter starts. KVM's
-        # sentry/gofer overhead must fit as well; this is not an OOM test.
-        printf '256\n'
-    else
-        printf '128\n'
-    fi
+    local mode="${3:-}"
+    # Leave room for runtime and checkpoint overhead after the 100 MiB
+    # write. The reflink fixture can hit 128 MiB on its first snapshot.
+    case "${runtime}:${platform}:${mode}" in
+        firecracker:*|firecracker-pvm:*|runsc:kvm:*|runsc:*:reflink)
+            printf '256\n' ;;
+        *)
+            printf '128\n' ;;
+    esac
 }
 
 run_checkpoint_restore_check() {
@@ -997,7 +998,7 @@ run_checkpoint_restore_check() {
 	local checkpoint_dir=""
 	local checkpoint_count=10
 	local memory_mb
-	memory_mb="$(checkpoint_memory_mb "${runtime}" "${RUNSC_PLATFORM}")"
+	memory_mb="$(checkpoint_memory_mb "${runtime}" "${RUNSC_PLATFORM}" "${RUNSC_CHECKPOINT_MODE:-}")"
 	local extra_config_args=()
 	local checkpoint_mount_args=()
 	if [ "${runtime}" = "firecracker" ] || [ "${runtime}" = "firecracker-pvm" ]; then

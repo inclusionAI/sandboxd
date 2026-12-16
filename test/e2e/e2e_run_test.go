@@ -114,15 +114,21 @@ command() { printf 'unexpected dependency check\n'; return 1; }
 func TestCheckpointMemoryBudget(t *testing.T) {
 	function := e2eFunctions(t, "checkpoint_memory_mb")
 	for _, tc := range []struct {
-		runtime, platform, want string
+		runtime, platform, mode, want string
 	}{
-		{"runsc", "systrap", "128\n"},
-		{"runsc", "kvm", "256\n"},
-		{"firecracker", "systrap", "256\n"},
-		{"firecracker-pvm", "systrap", "256\n"},
+		{"runsc", "systrap", "", "128\n"},
+		{"runsc", "systrap", "full", "128\n"},
+		{"runsc", "systrap", "reflink", "256\n"},
+		{"runsc", "kvm", "", "256\n"},
+		{"firecracker", "systrap", "", "256\n"},
+		{"firecracker-pvm", "systrap", "", "256\n"},
 	} {
-		t.Run(tc.runtime+"/"+tc.platform, func(t *testing.T) {
-			script := function + fmt.Sprintf("checkpoint_memory_mb %q %q\n", tc.runtime, tc.platform)
+		name := tc.runtime + "/" + tc.platform
+		if tc.mode != "" {
+			name += "/" + tc.mode
+		}
+		t.Run(name, func(t *testing.T) {
+			script := function + fmt.Sprintf("checkpoint_memory_mb %q %q %q\n", tc.runtime, tc.platform, tc.mode)
 			output, err := runE2EHelper(t, script)
 			if err != nil || output != tc.want {
 				t.Fatalf("checkpoint memory budget: err=%v, got=%q, want=%q", err, output, tc.want)
