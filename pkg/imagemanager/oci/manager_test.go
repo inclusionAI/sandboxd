@@ -33,6 +33,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/sys/mountinfo"
+	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -645,6 +646,136 @@ func TestGCChainsByDiskPressure_RemovesUnreferencedLowerdirs(t *testing.T) {
 	}
 	if used == nil {
 		t.Fatalf("used chain should remain")
+	}
+}
+
+func TestGCRetriesRetirementAfterRecheckingRefs(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	m.diskUsage = func(string) (float64, error) { return 0.95, nil }
+	layer := &LayerRecord{Digest: "sha256:layer", Path: filepath.Join(m.layersDir, "sha256_legacy", "fs")}
+	chain := &ChainRecord{ChainID: "sha256:chain", Path: filepath.Join(m.chainsDir, "c1", "fs")}
+	require.NoError(t, m.store.putLayer(layer))
+	require.NoError(t, m.store.putChain(chain))
+	paths := []string{layer.Path, chain.Path}
+	for _, path := range paths {
+		require.NoError(t, os.MkdirAll(path, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(path, "data"), []byte("original"), 0644))
+		// Block the rename even when running as root.
+		blocker := filepath.Join(filepath.Dir(path), fmt.Sprintf("tmp-gc-%d", m.now().UnixNano()))
+		require.NoError(t, os.MkdirAll(filepath.Join(blocker, "partial"), 0755))
+	}
+	require.NoError(t, m.gcLayers())
+	for _, path := range paths {
+		require.FileExists(t, filepath.Join(path, "data"))
+	}
+
+	// The failed pass must leave the records usable. A stale GC snapshot
+	// must not retire either tree once a new mount has reserved it.
+	now := m.now().Add(time.Second)
+	m.now = func() time.Time { return now }
+	_, err := m.store.incrementLayerRef(layer.Digest, now.Unix())
+	require.NoError(t, err)
+	_, err = m.store.incrementChainRef(chain.ChainID, now.Unix())
+	require.NoError(t, err)
+	deleted, err := m.tryDeleteLayerCandidate(layer, now, 0, false, "during GC")
+	require.NoError(t, err)
+	require.False(t, deleted)
+	deleted, err = m.tryDeleteChainCandidate(chain, now, 0, false, "during GC")
+	require.NoError(t, err)
+	require.False(t, deleted)
+	for _, path := range paths {
+		require.FileExists(t, filepath.Join(path, "data"))
+	}
+
+	m.rollbackReservedLayerRefs([]string{layer.Digest})
+	m.rollbackReservedChainRefs([]string{chain.ChainID})
+	require.NoError(t, m.gcLayers())
+	for _, path := range paths {
+		require.NoDirExists(t, filepath.Dir(path))
+	}
+}
+
+func TestReconcileStateDiscardsRetiredCacheTrees(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	layer := &LayerRecord{Digest: "sha256:layer", Path: filepath.Join(m.layersDir, "l1", "fs")}
+	chain := &ChainRecord{ChainID: "sha256:chain", Path: filepath.Join(m.chainsDir, "c1", "fs")}
+	require.NoError(t, m.store.putLayer(layer))
+	require.NoError(t, m.store.putChain(chain))
+	// Simulate a stop after rename, before recursive deletion and Bolt cleanup.
+	for _, path := range []string{layer.Path, chain.Path} {
+		require.NoError(t, os.MkdirAll(filepath.Join(filepath.Dir(path), "tmp-gc-1", "partial"), 0755))
+	}
+	require.NoError(t, m.reconcileState())
+	for _, path := range []string{layer.Path, chain.Path} {
+		require.NoDirExists(t, filepath.Join(filepath.Dir(path), "tmp-gc-1"))
+		require.NoDirExists(t, path)
+	}
+	layers, err := m.store.listLayers()
+	require.NoError(t, err)
+	require.Empty(t, layers)
+	chains, err := m.store.listChains()
+	require.NoError(t, err)
+	require.Empty(t, chains)
+}
+
+func TestGCRetriesRetiredTreesAfterRepublish(t *testing.T) {
+	for _, phase := range []string{"startup", "runtime"} {
+		t.Run(phase, func(t *testing.T) {
+			m := newTestManager(t)
+			defer m.store.close()
+			layer := &LayerRecord{Digest: "sha256:layer", Path: filepath.Join(m.layersDir, "l1", "fs")}
+			chain := &ChainRecord{ChainID: "sha256:chain", Path: filepath.Join(m.chainsDir, "c1", "fs")}
+			require.NoError(t, m.store.putLayer(layer))
+			require.NoError(t, m.store.putChain(chain))
+			roots := []string{filepath.Dir(layer.Path), filepath.Dir(chain.Path)}
+			retired := fmt.Sprintf("tmp-gc-%d", m.now().UnixNano())
+			initial := "fs"
+			if phase == "startup" {
+				initial = retired
+			}
+			for _, root := range roots {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, initial, "old"), 0755))
+			}
+
+			// Fail both direct cleanup and orphan lowerdir removal.
+			m.removeAll = func(string) error { return syscall.EIO }
+			if phase == "startup" {
+				require.NoError(t, m.reconcileState())
+				layers, err := m.store.listLayers()
+				require.NoError(t, err)
+				require.Empty(t, layers)
+				chains, err := m.store.listChains()
+				require.NoError(t, err)
+				require.Empty(t, chains)
+			} else {
+				m.diskUsage = func(string) (float64, error) { return 0.99, nil }
+				require.NoError(t, m.gcLayers())
+				m.diskUsage = func(string) (float64, error) { return 0, nil }
+			}
+
+			for _, root := range roots {
+				require.NoDirExists(t, filepath.Join(root, "fs"))
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "fs", "new"), 0755))
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "tmp-42"), 0755))
+			}
+			layer.RefCount, chain.RefCount = 1, 1
+			require.NoError(t, m.store.putLayer(layer))
+			require.NoError(t, m.store.putChain(chain))
+			require.NoError(t, m.gcLayers())
+			for _, root := range roots {
+				require.DirExists(t, filepath.Join(root, retired, "old"))
+			}
+			m.removeAll = os.RemoveAll
+			require.NoError(t, m.gcLayers())
+			for _, root := range roots {
+				require.NoDirExists(t, filepath.Join(root, retired))
+				require.DirExists(t, filepath.Join(root, "fs", "new"))
+				require.DirExists(t, filepath.Join(root, "tmp-42"))
+			}
+			require.Empty(t, m.pendingRetiredTrees)
+		})
 	}
 }
 
@@ -2137,6 +2268,7 @@ func newTestManager(t *testing.T) *Manager {
 		mountFn:      func(string, []string) error { return nil },
 		unmountFn:    func(string) error { return nil },
 		readMnts:     func() (map[string]*mountinfo.Info, bool, error) { return map[string]*mountinfo.Info{}, false, nil },
+		removeAll:    os.RemoveAll,
 		diskUsage:    func(string) (float64, error) { return 0, nil },
 		layerWorkers: defaultGlobalLayerWorkers,
 		layerTTL:     DefaultLayerZeroRefTTL,
