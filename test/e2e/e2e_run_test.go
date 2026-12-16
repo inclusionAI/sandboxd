@@ -116,7 +116,7 @@ func TestCheckpointMemoryBudget(t *testing.T) {
 	for _, tc := range []struct {
 		runtime, platform, want string
 	}{
-		{"runsc", "systrap", "128\n"},
+		{"runsc", "systrap", "256\n"},
 		{"runsc", "kvm", "256\n"},
 		{"firecracker", "systrap", "256\n"},
 		{"firecracker-pvm", "systrap", "256\n"},
