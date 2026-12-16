@@ -31,12 +31,30 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 		}
 		return path, err
 	}
+	top := len(paths) - 1
+	var dirs map[string]string
+	var fold bool
 	for i, id := range ids {
 		if id == "" || layers[i] == "" {
 			return nil, nil, fmt.Errorf("empty layer at index %d", i)
 		}
 		counts[id]++
-		if counts[id] == 1 {
+		// Decide the top tree's role before reserving a repeat. A folded
+		// metadata view already provides a distinct copy of that layer.
+		if i == top && top > 0 {
+			var err error
+			dirs, err = inheritedDirectories(ctx, layers)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(dirs) > 0 {
+				fold, err = m.foldDirectoryView(paths, counts[id] > 1)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		if counts[id] == 1 || fold {
 			continue
 		}
 		path, err := reserve(id.repeatKey(counts[id]), func(tmp string) error { return copyLayerTree(ctx, layers[i], tmp) })
@@ -45,29 +63,9 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 		}
 		paths[i] = path
 	}
-	if len(paths) == 1 {
-		return paths, reserved, nil
-	}
-	dirs, err := inheritedDirectories(ctx, layers)
-	if err != nil {
-		return nil, nil, err
-	}
 	if len(dirs) == 0 {
 		return paths, reserved, nil
 	}
-
-	// Normally one small directory-only tree supplies the merged metadata.
-	// At the layer or legacy option boundary, fold it into a private copy
-	// of the top tree instead of consuming an additional lowerdir slot.
-	top := len(paths) - 1
-	data, err := buildOverlayMountData(paths)
-	if err != nil {
-		return nil, nil, err
-	}
-	const maxLowerDirs = 500
-	// Bound the extra separator, /c<decimal uint64>/fs and the escaped root.
-	extra := len(overlayPathEscape.Replace(m.chainsDir)) + len(":/c18446744073709551615/fs")
-	fold := len(paths) >= maxLowerDirs || (len(data) < os.Getpagesize() && len(data)+extra >= os.Getpagesize())
 	hash := sha256.New()
 	for _, id := range ids {
 		fmt.Fprintf(hash, "%s\x00", id)
@@ -90,4 +88,24 @@ func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, l
 		paths = append(paths, path)
 	}
 	return paths, reserved, nil
+}
+
+// Keep the original layer count at the OverlayFS limit or when an extra
+// directory would force a legacy mount to switch to structured options.
+func (m *Manager) foldDirectoryView(paths []string, topRepeats bool) (bool, error) {
+	const maxLowerDirs = 500
+	if len(paths) >= maxLowerDirs {
+		return true, nil
+	}
+	data, err := buildOverlayMountData(paths)
+	if err != nil {
+		return false, err
+	}
+	// Bound the extra separator, /c<decimal uint64>/fs and the escaped root.
+	extra := len(overlayPathEscape.Replace(m.chainsDir)) + len(":/c18446744073709551615/fs")
+	if topRepeats {
+		// The compact path for the last copy has not been allocated yet.
+		extra += max(0, extra-1-len(overlayPathEscape.Replace(paths[len(paths)-1])))
+	}
+	return len(data) < os.Getpagesize() && len(data)+extra >= os.Getpagesize(), nil
 }

@@ -224,6 +224,9 @@ func TestFullLayerListKernelMount(t *testing.T) {
 		ids = append(ids, layerDigest(strconv.Itoa(i)))
 		layers = append(layers, p)
 	}
+	// Repeat the top layer earlier. Folding must not allocate a second,
+	// unused full copy or hold a reservation for it.
+	ids[1], layers[1] = ids[499], layers[499]
 	paths, refs, err := m.ensureChainLowerDirs(t.Context(), ids, layers)
 	require.NoError(t, err)
 	defer m.rollbackReservedChainRefs(refs)
