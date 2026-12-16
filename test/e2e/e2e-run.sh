@@ -983,8 +983,11 @@ run_checkpoint_restore_check() {
     local runtime="$1"
     local rootfs="$2"
     local suffix="${runtime}"
+    local storage_mb=64
     if [ "${runtime}" = "runsc" ]; then
         suffix="${runtime}-${RUNSC_PLATFORM}"
+        # The 100 MiB /tmp/blob now shares the writable layer with the checkpoint markers.
+        storage_mb=192
     fi
     local source_id="sbox-e2e-${suffix}-cr-source"
     local target_id="sbox-e2e-${suffix}-cr-target"
@@ -1022,7 +1025,7 @@ run_checkpoint_restore_check() {
         --sandbox-id "${source_id}" \
 		--request-file "${request_file}" \
 		--memory-mb "${memory_mb}" \
-		--storage-mb 64 \
+		--storage-mb "${storage_mb}" \
 		"${extra_config_args[@]}" \
 		"${checkpoint_mount_args[@]}")"
     assert_eq "${SANDBOX_ID}" "${source_id}" "${suffix} checkpoint source ID"
