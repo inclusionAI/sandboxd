@@ -2173,7 +2173,9 @@ func (m *Manager) cleanupOrphanChainDirs(validChainPaths map[string]struct{}) {
 		if _, ok := validChainPaths[filepath.Clean(chainPath)]; ok {
 			continue
 		}
-		_ = os.RemoveAll(filepath.Join(m.chainsDir, chainRoot.Name()))
+		if err := m.removeCachedTree(chainPath); err != nil {
+			logrus.WithError(err).Warnf("failed to remove orphan lowerdir %s", chainPath)
+		}
 	}
 }
 
@@ -2526,6 +2528,22 @@ func (m *Manager) snapshotExpiredChainCandidates(now time.Time, ttl time.Duratio
 	return candidates, nil
 }
 
+// Recovery treats an existing fs as a complete tree. Retire it in one
+// rename before recursive deletion so a restart can discard any tmp-*
+// remnants. Call only during startup or under the layer or chain lock.
+func (m *Manager) removeCachedTree(path string) error {
+	if path == "" {
+		return nil
+	}
+	parent := filepath.Dir(path)
+	retired := filepath.Join(parent, fmt.Sprintf("tmp-gc-%d", m.now().UnixNano()))
+	if err := os.Rename(path, retired); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	// A previous pass may have retired fs but failed to remove its parent.
+	return os.RemoveAll(parent)
+}
+
 func (m *Manager) tryDeleteLayerCandidate(candidate *LayerRecord, now time.Time, ttl time.Duration, requireExpiry bool, warningContext string) (bool, error) {
 	unlock := m.acquireLayerLock(candidate.Digest)
 	defer unlock()
@@ -2543,8 +2561,9 @@ func (m *Manager) tryDeleteLayerCandidate(candidate *LayerRecord, now time.Time,
 		}
 	}
 
-	if layer.Path != "" {
-		_ = os.RemoveAll(filepath.Dir(layer.Path))
+	if err := m.removeCachedTree(layer.Path); err != nil {
+		logrus.WithError(err).Warnf("failed to remove cached layer %s %s", layer.Path, warningContext)
+		return false, nil
 	}
 	if err := m.store.deleteLayer(candidate.Digest); err != nil {
 		logrus.Warnf("failed to delete layer metadata %s %s: %v", candidate.Digest, warningContext, err)
@@ -2570,8 +2589,9 @@ func (m *Manager) tryDeleteChainCandidate(candidate *ChainRecord, now time.Time,
 		}
 	}
 
-	if chain.Path != "" {
-		_ = os.RemoveAll(filepath.Dir(chain.Path))
+	if err := m.removeCachedTree(chain.Path); err != nil {
+		logrus.WithError(err).Warnf("failed to remove cached lowerdir %s %s", chain.Path, warningContext)
+		return false, nil
 	}
 	if err := m.store.deleteChain(candidate.ChainID); err != nil {
 		logrus.Warnf("failed to delete chain metadata %s %s: %v", candidate.ChainID, warningContext, err)
