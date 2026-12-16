@@ -720,6 +720,65 @@ func TestReconcileStateDiscardsRetiredCacheTrees(t *testing.T) {
 	require.Empty(t, chains)
 }
 
+func TestGCRetriesRetiredTreesAfterRepublish(t *testing.T) {
+	for _, phase := range []string{"startup", "runtime"} {
+		t.Run(phase, func(t *testing.T) {
+			m := newTestManager(t)
+			defer m.store.close()
+			layer := &LayerRecord{Digest: "sha256:layer", Path: filepath.Join(m.layersDir, "l1", "fs")}
+			chain := &ChainRecord{ChainID: "sha256:chain", Path: filepath.Join(m.chainsDir, "c1", "fs")}
+			require.NoError(t, m.store.putLayer(layer))
+			require.NoError(t, m.store.putChain(chain))
+			roots := []string{filepath.Dir(layer.Path), filepath.Dir(chain.Path)}
+			retired := fmt.Sprintf("tmp-gc-%d", m.now().UnixNano())
+			initial := "fs"
+			if phase == "startup" {
+				initial = retired
+			}
+			for _, root := range roots {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, initial, "old"), 0755))
+			}
+
+			// Fail both direct cleanup and orphan lowerdir removal.
+			m.removeAll = func(string) error { return syscall.EIO }
+			if phase == "startup" {
+				require.NoError(t, m.reconcileState())
+				layers, err := m.store.listLayers()
+				require.NoError(t, err)
+				require.Empty(t, layers)
+				chains, err := m.store.listChains()
+				require.NoError(t, err)
+				require.Empty(t, chains)
+			} else {
+				m.diskUsage = func(string) (float64, error) { return 0.99, nil }
+				require.NoError(t, m.gcLayers())
+				m.diskUsage = func(string) (float64, error) { return 0, nil }
+			}
+
+			for _, root := range roots {
+				require.NoDirExists(t, filepath.Join(root, "fs"))
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "fs", "new"), 0755))
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "tmp-42"), 0755))
+			}
+			layer.RefCount, chain.RefCount = 1, 1
+			require.NoError(t, m.store.putLayer(layer))
+			require.NoError(t, m.store.putChain(chain))
+			require.NoError(t, m.gcLayers())
+			for _, root := range roots {
+				require.DirExists(t, filepath.Join(root, retired, "old"))
+			}
+			m.removeAll = os.RemoveAll
+			require.NoError(t, m.gcLayers())
+			for _, root := range roots {
+				require.NoDirExists(t, filepath.Join(root, retired))
+				require.DirExists(t, filepath.Join(root, "fs", "new"))
+				require.DirExists(t, filepath.Join(root, "tmp-42"))
+			}
+			require.Empty(t, m.pendingRetiredTrees)
+		})
+	}
+}
+
 func TestReconcileState_RecoversMountFromTxn(t *testing.T) {
 	mgr := newTestManager(t)
 	defer mgr.store.close()
@@ -2209,6 +2268,7 @@ func newTestManager(t *testing.T) *Manager {
 		mountFn:      func(string, []string) error { return nil },
 		unmountFn:    func(string) error { return nil },
 		readMnts:     func() (map[string]*mountinfo.Info, bool, error) { return map[string]*mountinfo.Info{}, false, nil },
+		removeAll:    os.RemoveAll,
 		diskUsage:    func(string) (float64, error) { return 0, nil },
 		layerWorkers: defaultGlobalLayerWorkers,
 		layerTTL:     DefaultLayerZeroRefTTL,
