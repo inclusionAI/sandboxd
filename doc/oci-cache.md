@@ -6,6 +6,18 @@ Single-layer images use read-only bind mounts. Sandboxd verifies the mount's rea
 
 If cleanup of an unpublished mount fails, sandboxd retains its transaction and holds its layer references. A later request for that image retries cleanup before allocating another mount. Teardown leaves stacked mount targets and their records in place until the stack is resolved, and removes only empty mount directories. Sandboxd releases the mount record and its layer references together after detaching the mount. If the metadata update fails, teardown can retry while the detached path remains unavailable for reuse.
 
+## Layer sharing and upgrades
+
+A mount uses the extracted layer directory directly for the first occurrence of each layer. Images with different parents can share that directory. Only subsequent occurrences of the same directory within one mount need separate lowerdirs. Sandboxd caches those copies by chain ID, tries a reflink for each regular file and falls back to copying file contents when cloning is unavailable. Each tree preserves hard links declared within the layer. No new hard links connect separate trees.
+
+Directory modes include the sticky and set-ID bits from the archive. Regular files retain permissions and the sticky bit. Sandboxd continues to clear setuid and setgid on regular files in the host cache.
+
+The immutable image index keeps OCI digests and chain IDs. Local storage uses versioned keys. A mount or pending transaction owns one layer reference per occurrence and one chain reference per separate copy. The full ordered lowerdir list determines mount verification.
+
+After an upgrade, requests for an image with an existing verified mount keep sharing it until the last user releases it, including after a service restart. To use the corrected layout immediately, drain that image's users before remounting. New mounts never reuse older layer trees. The first new mount may need registry access and space for both versions until GC can remove the old data. No database reset is required.
+
+## Retention
+
 The sandboxd startup configuration controls the node-wide zero-reference TTL for extracted OCI layers and lowerdir chains:
 
 ```toml

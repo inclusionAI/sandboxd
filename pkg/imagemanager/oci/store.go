@@ -57,7 +57,9 @@ type ChainRecord struct {
 	LastUsedUnix  int64  `json:"last_used_unix"`
 }
 
-// OciMountRecord stores mounted OCI image metadata.
+// OciMountRecord stores mounted OCI image metadata. LayerDigests and
+// ChainIDs hold the exact storage keys to release, including legacy keys.
+// Only LowerDirs describes the mount order. Direct layers have no chain ref.
 type OciMountRecord struct {
 	ImageURL      string               `json:"image_url"`
 	MountID       string               `json:"mount_id"`
@@ -70,7 +72,8 @@ type OciMountRecord struct {
 	CreatedAtUnix int64                `json:"created_at_unix"`
 }
 
-// OciMountTxnRecord stores in-progress mount transaction metadata.
+// OciMountTxnRecord holds the same reservations as OciMountRecord until
+// publication or rollback.
 type OciMountTxnRecord struct {
 	ImageURL      string   `json:"image_url"`
 	MountID       string   `json:"mount_id"`

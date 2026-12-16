@@ -45,10 +45,9 @@ import (
 
 const (
 	containerNamePrefix = "akernel-oci-"
-	// Materialized layers and lowerdirs from the original cache lacked sticky
-	// permissions and shared file inodes across chains. Keep their records for
-	// mounted sandboxes and let normal GC retire them once unreferenced.
-	materializedCachePrefix = "v2:"
+	// Version only local storage keys. Never reuse legacy hardlinked trees
+	// or v2 trees with incomplete directory modes for new mounts.
+	materializedCachePrefix = "v3:"
 
 	// PruneInterval is the interval between background disk-pressure GC checks.
 	PruneInterval = 2 * time.Minute
@@ -435,20 +434,19 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		return "", nil, nil, err
 	}
 	envVars, imageProcess = resolved.Env, resolved.ImageProcess
-	chainIDs, layerDigests, layerPaths := resolved.ChainIDs, resolved.LayerDigests, resolved.LayerPaths
-	reservedDigests = append(reservedDigests, layerDigests...)
+	reservedDigests = resolved.LayerKeys
 
 	if err := ctx.Err(); err != nil {
 		return "", nil, nil, err
 	}
 	stageStart = time.Now()
-	chainPaths, err := m.ensureChainLowerDirs(chainIDs, layerPaths)
+	chainPaths, chainIDs, err := m.ensureChainLowerDirs(ctx, resolved.ChainIDs, resolved.LayerPaths)
 	if err != nil {
 		timing.RecordError(err)
 		return "", nil, nil, err
 	}
 	timing.Stage("prepare_lowerdirs", time.Since(stageStart))
-	reservedChainIDs = append(reservedChainIDs, chainIDs...)
+	reservedChainIDs = chainIDs
 
 	lowerDirs := reverseCopy(chainPaths)
 	mountPath = filepath.Join(m.mountsDir, mountID, "merged")
@@ -456,7 +454,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		ImageURL:      imageURL,
 		MountID:       mountID,
 		MountPath:     mountPath,
-		LayerDigests:  append([]string(nil), layerDigests...),
+		LayerDigests:  append([]string(nil), reservedDigests...),
 		ChainIDs:      append([]string(nil), chainIDs...),
 		LowerDirs:     append([]string(nil), lowerDirs...),
 		CreatedAtUnix: m.now().Unix(),
@@ -492,7 +490,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		ImageURL:      imageURL,
 		MountID:       mountID,
 		MountPath:     mountPath,
-		LayerDigests:  append([]string(nil), layerDigests...),
+		LayerDigests:  append([]string(nil), reservedDigests...),
 		ChainIDs:      append([]string(nil), chainIDs...),
 		LowerDirs:     append([]string(nil), lowerDirs...),
 		Env:           append([]string(nil), envVars...),
@@ -511,7 +509,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		MountID:       mountID,
 		ImageURL:      imageURL,
 		MountPath:     mountPath,
-		LayerDigests:  append([]string(nil), layerDigests...),
+		LayerDigests:  append([]string(nil), reservedDigests...),
 		ChainIDs:      append([]string(nil), chainIDs...),
 		LowerDirs:     append([]string(nil), lowerDirs...),
 		Env:           append([]string(nil), envVars...),
@@ -524,7 +522,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		}
 	}
 	rollbackResources = false
-	logrus.Infof("OCI mount success: image=%s mount_id=%s mount_path=%s layers=%d cost=%s", imageURL, mountID, mountPath, len(layerDigests), time.Since(opStart))
+	logrus.Infof("OCI mount success: image=%s mount_id=%s mount_path=%s layers=%d cost=%s", imageURL, mountID, mountPath, len(reservedDigests), time.Since(opStart))
 
 	return mountPath, envVars, imageconfig.Clone(imageProcess), nil
 }
@@ -1036,35 +1034,42 @@ func buildChainIDs(diffIDs []v1.Hash) ([]string, error) {
 	return chainIDs, nil
 }
 
-func (m *Manager) ensureChainLowerDirs(chainIDs []string, layerPaths []string) ([]string, error) {
+// A layer reservation already pins the extracted tree for the entire mount.
+// Only repeated paths need separate lowerdirs. Return just the chain records
+// we own, independently of the complete, ordered list of mount paths.
+func (m *Manager) ensureChainLowerDirs(ctx context.Context, chainIDs, layerPaths []string) ([]string, []string, error) {
 	if len(chainIDs) != len(layerPaths) {
-		return nil, fmt.Errorf("chain count mismatch: chainIDs=%d paths=%d", len(chainIDs), len(layerPaths))
+		return nil, nil, fmt.Errorf("chain count mismatch: chainIDs=%d paths=%d", len(chainIDs), len(layerPaths))
 	}
-
-	paths := make([]string, len(chainIDs))
-	reservedChainIDs := make([]string, 0, len(chainIDs))
-	for i, chainID := range chainIDs {
-		if chainID == "" {
-			m.rollbackReservedChainRefs(reservedChainIDs)
-			return nil, fmt.Errorf("chainID at index %d is empty", i)
+	paths := append([]string(nil), layerPaths...)
+	seen := make(map[string]bool, len(paths))
+	var reserved []string
+	for i, source := range layerPaths {
+		if source == "" || chainIDs[i] == "" {
+			m.rollbackReservedChainRefs(reserved)
+			return nil, nil, fmt.Errorf("empty layer path or chain ID at index %d", i)
 		}
-		if layerPaths[i] == "" {
-			m.rollbackReservedChainRefs(reservedChainIDs)
-			return nil, fmt.Errorf("layer path at index %d is empty", i)
+		if !seen[source] {
+			seen[source] = true
+			continue
 		}
-		path, err := m.getOrCreateChainLowerDir(chainID, layerPaths[i])
+		key := materializedCacheKey(chainIDs[i])
+		path, err := m.getOrCreateChainLowerDir(ctx, key, source)
 		if err != nil {
-			m.rollbackReservedChainRefs(reservedChainIDs)
-			return nil, err
+			m.rollbackReservedChainRefs(reserved)
+			return nil, nil, err
 		}
 		paths[i] = path
-		reservedChainIDs = append(reservedChainIDs, chainID)
+		reserved = append(reserved, key)
 	}
-	return paths, nil
+	return paths, reserved, nil
 }
 
-func (m *Manager) getOrCreateChainLowerDir(chainID string, layerPath string) (string, error) {
-	unlock := m.acquireChainLock(chainID)
+func (m *Manager) getOrCreateChainLowerDir(ctx context.Context, chainID string, layerPath string) (string, error) {
+	unlock, err := m.acquireKeyLock(ctx, m.chainLocks, chainID)
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 
 	record, err := m.store.getChain(chainID)
@@ -1101,7 +1106,7 @@ func (m *Manager) getOrCreateChainLowerDir(chainID string, layerPath string) (st
 		return targetPath, nil
 	}
 
-	if err := m.materializeChainLowerDir(layerPath, targetPath); err != nil {
+	if err := m.materializeChainLowerDir(ctx, layerPath, targetPath); err != nil {
 		return "", fmt.Errorf("failed to build lowerdir for chain %s from %s: %w", chainID, layerPath, err)
 	}
 
@@ -1125,7 +1130,7 @@ func (m *Manager) getOrCreateChainLowerDir(chainID string, layerPath string) (st
 	return targetPath, nil
 }
 
-func (m *Manager) materializeChainLowerDir(sourcePath string, targetPath string) error {
+func (m *Manager) materializeChainLowerDir(ctx context.Context, sourcePath string, targetPath string) error {
 	parentDir := filepath.Dir(targetPath)
 	tmpDir := filepath.Join(parentDir, fmt.Sprintf("tmp-%d", m.now().UnixNano()))
 
@@ -1136,10 +1141,13 @@ func (m *Manager) materializeChainLowerDir(sourcePath string, targetPath string)
 		return fmt.Errorf("failed to cleanup chain lowerdir temp dir %s: %w", tmpDir, err)
 	}
 	defer os.RemoveAll(tmpDir)
-	if err := copyLayerTree(sourcePath, tmpDir); err != nil {
+	if err := copyLayerTree(ctx, sourcePath, tmpDir); err != nil {
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(targetPath); err != nil {
 		return fmt.Errorf("failed to cleanup chain lowerdir target %s: %w", targetPath, err)
 	}
@@ -1154,11 +1162,11 @@ type layerFileID struct {
 	inode  uint64
 }
 
-func copyLayerTree(sourceRoot string, targetRoot string) error {
-	return copyLayerDirectory(sourceRoot, targetRoot, make(map[layerFileID]string))
+func copyLayerTree(ctx context.Context, sourceRoot string, targetRoot string) error {
+	return copyLayerDirectory(ctx, sourceRoot, targetRoot, make(map[layerFileID]string))
 }
 
-func copyLayerDirectory(sourceRoot string, targetRoot string, links map[layerFileID]string) error {
+func copyLayerDirectory(ctx context.Context, sourceRoot string, targetRoot string, links map[layerFileID]string) error {
 	info, err := os.Lstat(sourceRoot)
 	if err != nil {
 		return fmt.Errorf("failed to stat source lowerdir %s: %w", sourceRoot, err)
@@ -1166,7 +1174,7 @@ func copyLayerDirectory(sourceRoot string, targetRoot string, links map[layerFil
 	if !info.IsDir() {
 		return fmt.Errorf("source lowerdir %s is not a directory", sourceRoot)
 	}
-	if err := os.MkdirAll(targetRoot, info.Mode().Perm()); err != nil {
+	if err := os.MkdirAll(targetRoot, 0700); err != nil {
 		return fmt.Errorf("failed to create target lowerdir root %s: %w", targetRoot, err)
 	}
 
@@ -1175,6 +1183,9 @@ func copyLayerDirectory(sourceRoot string, targetRoot string, links map[layerFil
 		return fmt.Errorf("failed to read source lowerdir %s: %w", sourceRoot, err)
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		sourcePath := filepath.Join(sourceRoot, entry.Name())
 		targetPath := filepath.Join(targetRoot, entry.Name())
 
@@ -1183,61 +1194,56 @@ func copyLayerDirectory(sourceRoot string, targetRoot string, links map[layerFil
 			return fmt.Errorf("failed to stat source entry %s: %w", sourcePath, err)
 		}
 
-		switch {
-		case entryInfo.IsDir():
-			if err := copyLayerDirectory(sourcePath, targetPath, links); err != nil {
+		if entryInfo.IsDir() {
+			if err := copyLayerDirectory(ctx, sourcePath, targetPath, links); err != nil {
 				return err
 			}
-		case entryInfo.Mode()&os.ModeSymlink != 0:
-			linkTarget, err := os.Readlink(sourcePath)
-			if err != nil {
-				return fmt.Errorf("failed to read symlink %s: %w", sourcePath, err)
-			}
-			if err := os.Symlink(linkTarget, targetPath); err != nil {
-				return fmt.Errorf("failed to create symlink %s -> %s: %w", targetPath, linkTarget, err)
-			}
-		case entryInfo.Mode().IsRegular():
-			if err := copyLayerRegularFile(sourcePath, targetPath, entryInfo, links); err != nil {
-				return err
-			}
-		default:
-			if err := os.Link(sourcePath, targetPath); err != nil {
-				return fmt.Errorf("failed to hardlink %s -> %s: %w", sourcePath, targetPath, err)
-			}
+		} else if err := copyLayerEntry(ctx, sourcePath, targetPath, entryInfo, links); err != nil {
+			return err
 		}
 	}
 
 	return copyLayerMetadata(sourceRoot, targetRoot, info)
 }
 
-func copyLayerRegularFile(sourcePath, targetPath string, info os.FileInfo, links map[layerFileID]string) error {
-	var key layerFileID
+func copyLayerEntry(ctx context.Context, sourcePath, targetPath string, info os.FileInfo, links map[layerFileID]string) error {
 	stat, known := info.Sys().(*syscall.Stat_t)
-	hasLinks := known && stat.Nlink > 1
-	if hasLinks {
-		key = layerFileID{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
+	if known && stat.Nlink > 1 {
+		key := layerFileID{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
 		if first, ok := links[key]; ok {
 			if err := os.Link(first, targetPath); err != nil {
 				return fmt.Errorf("link layer file %s to %s: %w", targetPath, first, err)
 			}
 			return nil
 		}
-	}
-
-	// Each chain owns its file inodes. Only links within the layer share an inode.
-	if err := copyLayerFile(sourcePath, targetPath); err != nil {
-		return err
-	}
-	if err := copyLayerMetadata(sourcePath, targetPath, info); err != nil {
-		return err
-	}
-	if hasLinks {
+		// Never link back to the source, even for FIFOs and whiteouts.
 		links[key] = targetPath
 	}
-	return nil
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(sourcePath)
+		if err != nil {
+			return err
+		}
+		if err := os.Symlink(target, targetPath); err != nil {
+			return err
+		}
+		return copyOwnership(targetPath, info)
+	case info.Mode().IsRegular():
+		if err := copyLayerFile(ctx, sourcePath, targetPath); err != nil {
+			return err
+		}
+	case known && info.Mode()&(os.ModeNamedPipe|os.ModeDevice) != 0:
+		if err := syscall.Mknod(targetPath, uint32(stat.Mode), int(stat.Rdev)); err != nil {
+			return fmt.Errorf("copy special node %s: %w", targetPath, err)
+		}
+	default:
+		return fmt.Errorf("unsupported layer entry %s (%v)", sourcePath, info.Mode())
+	}
+	return copyLayerMetadata(sourcePath, targetPath, info)
 }
 
-func copyLayerFile(sourcePath, targetPath string) error {
+func copyLayerFile(ctx context.Context, sourcePath, targetPath string) error {
 	source, err := os.Open(sourcePath)
 	if err != nil {
 		return fmt.Errorf("open layer file %s: %w", sourcePath, err)
@@ -1247,7 +1253,7 @@ func copyLayerFile(sourcePath, targetPath string) error {
 	if err != nil {
 		return fmt.Errorf("create chain file %s: %w", targetPath, err)
 	}
-	copyErr := copyLayerFileContents(target, source)
+	copyErr := copyLayerFileContents(ctx, target, source)
 	if err := errors.Join(copyErr, target.Close()); err != nil {
 		return fmt.Errorf("copy layer file %s to %s: %w", sourcePath, targetPath, err)
 	}
@@ -1258,7 +1264,7 @@ func copyLayerMetadata(sourcePath string, targetPath string, info os.FileInfo) e
 	if err := copyOwnership(targetPath, info); err != nil {
 		return err
 	}
-	if err := os.Chmod(targetPath, info.Mode()&(os.ModePerm|os.ModeSticky)); err != nil {
+	if err := os.Chmod(targetPath, layerMode(info.Mode())); err != nil {
 		return fmt.Errorf("failed to copy mode for %s: %w", targetPath, err)
 	}
 	if err := copyTimes(targetPath, info); err != nil {
@@ -1453,6 +1459,9 @@ func extractLayerTar(r io.Reader, dst string) (int64, error) {
 			if err := os.Link(absLinkTarget, target); err != nil {
 				return 0, fmt.Errorf("failed to create hardlink %s -> %s: %w", target, absLinkTarget, err)
 			}
+			// A link header only adds a name. Its (often zero) mode must
+			// not overwrite the metadata of the shared inode.
+			continue
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 			if err := os.RemoveAll(target); err != nil {
 				return 0, fmt.Errorf("failed to replace special file %s: %w", target, err)
@@ -1499,24 +1508,29 @@ func createSpecialNode(target string, hdr *tar.Header) error {
 	return nil
 }
 
-func applyMetadata(target string, hdr *tar.Header) error {
-	if hdr.Typeflag != tar.TypeSymlink {
-		mode := hdr.FileInfo().Mode() & (os.ModePerm | os.ModeSticky)
-		if err := os.Chmod(target, mode); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("failed to set mode for %s: %w", target, err)
-		}
-		if err := os.Chtimes(target, hdr.AccessTime, hdr.ModTime); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("failed to set mtime for %s: %w", target, err)
-		}
+// Preserve directory inheritance and sticky semantics. Keep the existing
+// policy of not installing set-ID executables in the host image cache.
+func layerMode(mode os.FileMode) os.FileMode {
+	mask := os.ModePerm | os.ModeSticky
+	if mode.IsDir() {
+		mask |= os.ModeSetuid | os.ModeSetgid
 	}
-	if err := os.Lchown(target, hdr.Uid, hdr.Gid); err != nil {
-		var pathErr *os.PathError
-		if errors.As(err, &pathErr) {
-			var errno syscall.Errno
-			if errors.As(pathErr.Err, &errno) && (errno == syscall.EPERM || errno == syscall.EINVAL) {
-				return nil
-			}
-		}
+	return mode & mask
+}
+
+func applyMetadata(target string, hdr *tar.Header) error {
+	// Ownership changes can clear special bits. Apply the final mode last.
+	if err := os.Lchown(target, hdr.Uid, hdr.Gid); err != nil && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EINVAL) {
+		return fmt.Errorf("failed to set ownership for %s: %w", target, err)
+	}
+	if hdr.Typeflag == tar.TypeSymlink {
+		return nil
+	}
+	if err := os.Chmod(target, layerMode(hdr.FileInfo().Mode())); err != nil {
+		return fmt.Errorf("failed to set mode for %s: %w", target, err)
+	}
+	if err := os.Chtimes(target, hdr.AccessTime, hdr.ModTime); err != nil {
+		return fmt.Errorf("failed to set mtime for %s: %w", target, err)
 	}
 	return nil
 }

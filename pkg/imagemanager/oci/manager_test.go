@@ -357,32 +357,47 @@ func TestExtractLayerTar_PreservesModeRegardlessOfUmask(t *testing.T) {
 	}
 }
 
-func TestOCILowerDirPreservesStickyBit(t *testing.T) {
+func TestOCILowerDirPreservesArchiveModesAndLinks(t *testing.T) {
 	var archive bytes.Buffer
 	writer := tar.NewWriter(&archive)
-	header := &tar.Header{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 01777}
-	if err := writer.WriteHeader(header); err != nil {
-		t.Fatal(err)
+	for _, hdr := range []tar.Header{
+		{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 01777},
+		{Name: "group/", Typeflag: tar.TypeDir, Mode: 03775},
+		{Name: "group/config", Typeflag: tar.TypeReg, Mode: 0640},
+		{Name: "alias", Typeflag: tar.TypeLink, Linkname: "group/config"},
+		{Name: "program", Typeflag: tar.TypeReg, Mode: 06755},
+		{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0600},
+	} {
+		hdr.Uid, hdr.Gid = os.Getuid(), os.Getgid()
+		if err := writer.WriteHeader(&hdr); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-
-	extracted := t.TempDir()
-	if _, err := extractLayerTar(bytes.NewReader(archive.Bytes()), extracted); err != nil {
-		t.Fatalf("extract layer: %v", err)
+	extracted, chain := t.TempDir(), t.TempDir()
+	if _, err := extractLayerTar(&archive, extracted); err != nil {
+		t.Fatal(err)
 	}
-	chain := t.TempDir()
-	if err := copyLayerTree(extracted, chain); err != nil {
-		t.Fatalf("materialize chain lowerdir: %v", err)
+	if err := copyLayerTree(t.Context(), extracted, chain); err != nil {
+		t.Fatal(err)
 	}
 	for _, dir := range []string{extracted, chain} {
-		info, err := os.Stat(filepath.Join(dir, "tmp"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if mode := info.Mode() & (os.ModePerm | os.ModeSticky); mode != os.FileMode(0777)|os.ModeSticky {
-			t.Errorf("%s/tmp permissions = %v, want %v", dir, mode, os.FileMode(0777)|os.ModeSticky)
+		for name, want := range map[string]uint32{"tmp": 01777, "group": 03775, "program": 0755, "group/config": 0640, "alias": 0640, "pipe": 0600} {
+			var st syscall.Stat_t
+			if err := syscall.Stat(filepath.Join(dir, name), &st); err != nil {
+				t.Fatal(err)
+			}
+			if got := uint32(st.Mode) & 07777; got != want {
+				t.Errorf("%s/%s mode = %#o, want %#o", dir, name, got, want)
+			}
+			if (name == "alias" || name == "group/config") && st.Nlink != 2 {
+				t.Errorf("%s/%s nlink = %d", dir, name, st.Nlink)
+			}
+			if name == "pipe" && st.Nlink != 1 {
+				t.Errorf("%s/pipe nlink = %d", dir, st.Nlink)
+			}
 		}
 	}
 }
@@ -1268,11 +1283,11 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 		t.Fatalf("expected duplicate layer occurrence to produce distinct chainIDs, got %s", chainIDs[1])
 	}
 
-	gotPaths, err := mgr.ensureChainLowerDirs(chainIDs, layerPaths)
+	gotPaths, refs, err := mgr.ensureChainLowerDirs(t.Context(), chainIDs, layerPaths)
 	if err != nil {
 		t.Fatalf("ensureChainLowerDirs() error: %v", err)
 	}
-	gotPathsAgain, err := mgr.ensureChainLowerDirs(chainIDs, layerPaths)
+	gotPathsAgain, _, err := mgr.ensureChainLowerDirs(t.Context(), chainIDs, layerPaths)
 	if err != nil {
 		t.Fatalf("ensureChainLowerDirs() second call error: %v", err)
 	}
@@ -1280,11 +1295,11 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 		t.Fatalf("expected stable chain lowerdir mapping, got %v then %v", gotPaths, gotPathsAgain)
 	}
 
-	if gotPaths[0] == layerPaths[0] {
-		t.Fatalf("expected chain lowerdir path to differ from source layer path, got %s", gotPaths[0])
+	if gotPaths[0] != layerPaths[0] || gotPaths[1] != layerPaths[1] {
+		t.Fatalf("first occurrences must reuse extracted paths, got %v", gotPaths)
 	}
-	if gotPaths[1] == layerPaths[1] {
-		t.Fatalf("expected chain lowerdir path to differ from source layer path, got %s", gotPaths[1])
+	if len(refs) != 1 || refs[0] != materializedCacheKey(chainIDs[2]) {
+		t.Fatalf("unexpected reservations: %v", refs)
 	}
 	if gotPaths[2] == layerPaths[2] {
 		t.Fatalf("expected repeated occurrence to use chain lowerdir path, got %s", gotPaths[2])
@@ -1299,7 +1314,7 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat source config: %v", err)
 	}
-	targetInfo, err := os.Stat(filepath.Join(gotPaths[1], "etc", "config"))
+	targetInfo, err := os.Stat(filepath.Join(gotPaths[2], "etc", "config"))
 	if err != nil {
 		t.Fatalf("stat chain config: %v", err)
 	}
@@ -1334,11 +1349,12 @@ func TestEnsureChainLowerDirs_RollsBackReservedRefsOnError(t *testing.T) {
 		t.Fatalf("buildChainIDs() error: %v", err)
 	}
 
-	if _, err := mgr.ensureChainLowerDirs(chainIDs, []string{firstPath, filepath.Join(mgr.layersDir, "missing", "fs")}); err == nil {
+	missing := filepath.Join(mgr.layersDir, "missing", "fs")
+	if _, _, err := mgr.ensureChainLowerDirs(t.Context(), []string{"base", chainIDs[0], "other", chainIDs[1]}, []string{firstPath, firstPath, missing, missing}); err == nil {
 		t.Fatalf("ensureChainLowerDirs() error = nil, want non-nil")
 	}
 
-	firstChain, err := mgr.store.getChain(chainIDs[0])
+	firstChain, err := mgr.store.getChain(materializedCacheKey(chainIDs[0]))
 	if err != nil {
 		t.Fatalf("get first chain: %v", err)
 	}
@@ -1368,7 +1384,7 @@ func TestMaterializeChainLowerDirPreservesLogicalLinkCounts(t *testing.T) {
 	if err := os.Link(filepath.Join(source, "config"), filepath.Join(source, "config-alias")); err != nil {
 		t.Fatal(err)
 	}
-	if err := mgr.materializeChainLowerDir(source, target); err != nil {
+	if err := mgr.materializeChainLowerDir(t.Context(), source, target); err != nil {
 		t.Fatal(err)
 	}
 	for _, entry := range []struct {
@@ -1421,7 +1437,7 @@ func TestMaterializeChainLowerDir_UsesManagerClockForTempDir(t *testing.T) {
 		t.Fatalf("write stale tmp file: %v", err)
 	}
 
-	if err := mgr.materializeChainLowerDir(sourcePath, targetPath); err != nil {
+	if err := mgr.materializeChainLowerDir(t.Context(), sourcePath, targetPath); err != nil {
 		t.Fatalf("materializeChainLowerDir() error: %v", err)
 	}
 

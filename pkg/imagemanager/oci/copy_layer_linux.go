@@ -17,18 +17,19 @@
 package oci
 
 import (
+	"context"
 	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
 )
 
-func copyLayerFileContents(target, source *os.File) error {
+func copyLayerFileContents(ctx context.Context, target, source *os.File) error {
 	switch err := unix.IoctlFileClone(int(target.Fd()), int(source.Fd())); err {
 	case nil:
 		return nil
 	case unix.EINVAL, unix.ENOSYS, unix.ENOTTY, unix.EOPNOTSUPP, unix.EPERM, unix.EXDEV:
-		_, err := io.Copy(target, source)
+		_, err := io.Copy(target, &contextReader{ctx: ctx, reader: source})
 		return err
 	default:
 		return err

@@ -30,6 +30,7 @@ type immutableImageRecord struct {
 
 type resolvedImageLayers struct {
 	immutableImageRecord
+	LayerKeys  []string
 	LayerPaths []string
 }
 
@@ -63,11 +64,7 @@ func validImmutableRecord(record *immutableImageRecord, imageURL string) bool {
 	if record == nil || record.ImageURL != imageURL || record.ImageProcess == nil || len(record.LayerDigests) == 0 || len(record.ChainIDs) != len(record.LayerDigests) {
 		return false
 	}
-	for _, key := range append(append([]string(nil), record.LayerDigests...), record.ChainIDs...) {
-		digest, current := strings.CutPrefix(key, materializedCachePrefix)
-		if !current {
-			return false
-		}
+	for _, digest := range append(append([]string(nil), record.LayerDigests...), record.ChainIDs...) {
 		if hash, err := v1.NewHash(digest); err != nil || hash.Algorithm != "sha256" || len(hash.Hex) != 64 {
 			return false
 		}
@@ -84,7 +81,8 @@ func (m *Manager) reserveCachedImage(ctx context.Context, imageURL string) (*res
 		return nil, nil
 	}
 	var reserved, paths []string
-	for _, digest := range record.LayerDigests {
+	for _, id := range record.LayerDigests {
+		digest := materializedCacheKey(id)
 		unlock, err := m.acquireLayerLockWithContext(ctx, digest)
 		if err != nil {
 			m.rollbackReservedLayerRefs(reserved)
@@ -105,7 +103,7 @@ func (m *Manager) reserveCachedImage(ctx context.Context, imageURL string) (*res
 		paths = append(paths, layer.Path)
 	}
 	logrus.Infof("OCI immutable metadata cache hit: image=%s layers=%d", imageURL, len(paths))
-	return &resolvedImageLayers{immutableImageRecord: *record, LayerPaths: paths}, nil
+	return &resolvedImageLayers{immutableImageRecord: *record, LayerKeys: reserved, LayerPaths: paths}, nil
 }
 
 func (m *Manager) resolveImageLayers(ctx context.Context, imageURL string, stage func(string, time.Duration)) (*resolvedImageLayers, error) {
@@ -146,15 +144,16 @@ func (m *Manager) resolveImageLayers(ctx context.Context, imageURL string, stage
 	if err != nil {
 		return nil, err
 	}
-	for i, chain := range chains {
-		chains[i] = materializedCacheKey(chain)
-	}
 	stage("build_chain_ids", time.Since(started))
 	started = time.Now()
-	digests, paths, err := m.extractLayersWithWorkers(ctx, layers)
+	keys, paths, err := m.extractLayersWithWorkers(ctx, layers)
 	if err != nil {
 		return nil, err
 	}
 	stage("extract_layers", time.Since(started))
-	return &resolvedImageLayers{immutableImageRecord: immutableImageRecord{ImageURL: imageURL, LayerDigests: digests, ChainIDs: chains, Env: cfg.Config.Env, ImageProcess: imageconfig.FromOCI(cfg.Config)}, LayerPaths: paths}, nil
+	digests := make([]string, len(keys))
+	for i, key := range keys {
+		digests[i] = strings.TrimPrefix(key, materializedCachePrefix)
+	}
+	return &resolvedImageLayers{immutableImageRecord: immutableImageRecord{ImageURL: imageURL, LayerDigests: digests, ChainIDs: chains, Env: cfg.Config.Env, ImageProcess: imageconfig.FromOCI(cfg.Config)}, LayerKeys: keys, LayerPaths: paths}, nil
 }

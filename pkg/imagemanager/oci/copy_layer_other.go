@@ -17,11 +17,12 @@
 package oci
 
 import (
+	"context"
 	"io"
 	"os"
 )
 
-func copyLayerFileContents(target, source *os.File) error {
-	_, err := io.Copy(target, source)
+func copyLayerFileContents(ctx context.Context, target, source *os.File) error {
+	_, err := io.Copy(target, &contextReader{ctx: ctx, reader: source})
 	return err
 }
