@@ -1,0 +1,93 @@
+// Copyright (c) 2026 Ant Group Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package oci
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"os"
+)
+
+// The returned paths are in base-to-top order. Only separately allocated
+// trees have lowerdir reservations. Each input layer is already pinned.
+func (m *Manager) ensureChainLowerDirs(ctx context.Context, ids []layerDigest, layers []string) (paths []string, refs []string, retErr error) {
+	if len(ids) == 0 || len(ids) != len(layers) {
+		return nil, nil, fmt.Errorf("invalid layer list: ids=%d paths=%d", len(ids), len(layers))
+	}
+	paths = append([]string(nil), layers...)
+	counts := make(map[layerDigest]int, len(ids))
+	var reserved []string
+	defer func() {
+		if retErr != nil {
+			m.rollbackReservedChainRefs(reserved)
+		}
+	}()
+	reserve := func(key lowerdirKey, build func(string) error) (string, error) {
+		path, err := m.getOrCreateChainLowerDir(ctx, key, build)
+		if err == nil {
+			reserved = append(reserved, string(key))
+		}
+		return path, err
+	}
+	for i, id := range ids {
+		if id == "" || layers[i] == "" {
+			return nil, nil, fmt.Errorf("empty layer at index %d", i)
+		}
+		counts[id]++
+		if counts[id] == 1 {
+			continue
+		}
+		path, err := reserve(id.repeatKey(counts[id]), func(tmp string) error { return copyLayerTree(ctx, layers[i], tmp) })
+		if err != nil {
+			return nil, nil, err
+		}
+		paths[i] = path
+	}
+	if len(paths) == 1 {
+		return paths, reserved, nil
+	}
+	dirs, err := inheritedDirectories(ctx, layers)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(dirs) == 0 {
+		return paths, reserved, nil
+	}
+
+	// Normally one small directory-only tree supplies the merged metadata.
+	// At the layer or legacy option boundary, fold it into a private copy
+	// of the top tree instead of consuming an additional lowerdir slot.
+	top := len(paths) - 1
+	data, err := buildOverlayMountData(paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	const maxLowerDirs = 500
+	// Bound the extra separator, /c<decimal uint64>/fs and the escaped root.
+	extra := len(overlayPathEscape.Replace(m.chainsDir)) + len(":/c18446744073709551615/fs")
+	fold := len(paths) >= maxLowerDirs || (len(data) < os.Getpagesize() && len(data)+extra >= os.Getpagesize())
+	hash := sha256.New()
+	for _, id := range ids {
+		fmt.Fprintf(hash, "%s\x00", id)
+	}
+	key := lowerdirKey(fmt.Sprintf("%sdirs:%t:%x", materializedCachePrefix, fold, hash.Sum(nil)))
+	path, err := reserve(key, func(tmp string) error {
+		if fold {
+			if err := copyLayerTree(ctx, layers[top], tmp); err != nil {
+				return err
+			}
+		}
+		return writeDirectoryView(ctx, tmp, dirs)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if fold {
+		paths[top] = path
+	} else {
+		paths = append(paths, path)
+	}
+	return paths, reserved, nil
+}

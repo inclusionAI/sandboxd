@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -17,13 +16,35 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+// OCI identities never contain a cache version. The store and journals
+// retain opaque string keys so old mount records can still be released.
+type layerDigest string
+type chainID string
+type lowerdirKey string
+
+func (id layerDigest) key() string { return materializedCachePrefix + string(id) }
+
+func (id layerDigest) repeatKey(occurrence int) lowerdirKey {
+	return lowerdirKey(fmt.Sprintf("%srepeat:%s:%d", materializedCachePrefix, id, occurrence))
+}
+
+func layerStorageKeys(ids []layerDigest) []string {
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		if id != "" {
+			keys[i] = id.key()
+		}
+	}
+	return keys
+}
+
 // Only immutable references retain process/layer metadata after a mount is
 // released. The existing ROFS layer cache and its GC still own all file bytes.
 // This record holds no layer references and cannot prevent their collection.
 type immutableImageRecord struct {
 	ImageURL     string               `json:"image_url"`
-	LayerDigests []string             `json:"layer_digests"`
-	ChainIDs     []string             `json:"chain_ids"`
+	LayerDigests []layerDigest        `json:"layer_digests"`
+	ChainIDs     []chainID            `json:"chain_ids"`
 	Env          []string             `json:"env"`
 	ImageProcess *imageconfig.Process `json:"image_process"`
 }
@@ -60,12 +81,17 @@ func (s *metadataStore) getImmutableImage(imageURL string) (*immutableImageRecor
 	return record, err
 }
 
+func validDigest(id string) bool {
+	h, err := v1.NewHash(id)
+	return err == nil && h.Algorithm == "sha256" && len(h.Hex) == 64
+}
+
 func validImmutableRecord(record *immutableImageRecord, imageURL string) bool {
 	if record == nil || record.ImageURL != imageURL || record.ImageProcess == nil || len(record.LayerDigests) == 0 || len(record.ChainIDs) != len(record.LayerDigests) {
 		return false
 	}
-	for _, digest := range append(append([]string(nil), record.LayerDigests...), record.ChainIDs...) {
-		if hash, err := v1.NewHash(digest); err != nil || hash.Algorithm != "sha256" || len(hash.Hex) != 64 {
+	for i, digest := range record.LayerDigests {
+		if !validDigest(string(digest)) || !validDigest(string(record.ChainIDs[i])) {
 			return false
 		}
 	}
@@ -82,15 +108,15 @@ func (m *Manager) reserveCachedImage(ctx context.Context, imageURL string) (*res
 	}
 	var reserved, paths []string
 	for _, id := range record.LayerDigests {
-		digest := materializedCacheKey(id)
-		unlock, err := m.acquireLayerLockWithContext(ctx, digest)
+		key := id.key()
+		unlock, err := m.acquireLayerLockWithContext(ctx, key)
 		if err != nil {
 			m.rollbackReservedLayerRefs(reserved)
 			return nil, err
 		}
-		layer, err := m.store.getLayer(digest)
-		if err == nil && layer != nil && layer.Path != "" && pathExists(layer.Path) {
-			layer, err = m.store.incrementLayerRef(digest, m.now().Unix())
+		layer, err := m.store.getLayer(key)
+		if err == nil && layer != nil && layerReady(layer.Path) {
+			layer, err = m.store.incrementLayerRef(key, m.now().Unix())
 		} else {
 			layer = nil
 		}
@@ -99,7 +125,7 @@ func (m *Manager) reserveCachedImage(ctx context.Context, imageURL string) (*res
 			m.rollbackReservedLayerRefs(reserved)
 			return nil, nil // GC/missing bytes: use the normal authenticated registry path.
 		}
-		reserved = append(reserved, digest)
+		reserved = append(reserved, key)
 		paths = append(paths, layer.Path)
 	}
 	logrus.Infof("OCI immutable metadata cache hit: image=%s layers=%d", imageURL, len(paths))
@@ -146,14 +172,10 @@ func (m *Manager) resolveImageLayers(ctx context.Context, imageURL string, stage
 	}
 	stage("build_chain_ids", time.Since(started))
 	started = time.Now()
-	keys, paths, err := m.extractLayersWithWorkers(ctx, layers)
+	digests, paths, err := m.extractLayersWithWorkers(ctx, layers)
 	if err != nil {
 		return nil, err
 	}
 	stage("extract_layers", time.Since(started))
-	digests := make([]string, len(keys))
-	for i, key := range keys {
-		digests[i] = strings.TrimPrefix(key, materializedCachePrefix)
-	}
-	return &resolvedImageLayers{immutableImageRecord: immutableImageRecord{ImageURL: imageURL, LayerDigests: digests, ChainIDs: chains, Env: cfg.Config.Env, ImageProcess: imageconfig.FromOCI(cfg.Config)}, LayerKeys: keys, LayerPaths: paths}, nil
+	return &resolvedImageLayers{immutableImageRecord: immutableImageRecord{ImageURL: imageURL, LayerDigests: digests, ChainIDs: chains, Env: cfg.Config.Env, ImageProcess: imageconfig.FromOCI(cfg.Config)}, LayerKeys: layerStorageKeys(digests), LayerPaths: paths}, nil
 }

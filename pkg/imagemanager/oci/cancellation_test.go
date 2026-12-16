@@ -201,7 +201,7 @@ func TestCanceledDuplicateWaiterReleasesAllReservations(t *testing.T) {
 	if err := m.store.putImmutableImage(record); err != nil {
 		t.Fatal(err)
 	}
-	key := materializedCacheKey(record.ChainIDs[2])
+	key := string(record.LayerDigests[0].repeatKey(3))
 	unlock := m.acquireChainLock(key)
 	defer unlock()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -218,7 +218,7 @@ func TestCanceledDuplicateWaiterReleasesAllReservations(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("canceled request blocked behind chain owner")
 	}
-	layer, err := m.store.getLayer(materializedCacheKey(record.LayerDigests[0]))
+	layer, err := m.store.getLayer(record.LayerDigests[0].key())
 	if err != nil || layer == nil || layer.RefCount != 0 {
 		t.Fatalf("layer reservations: %+v, %v", layer, err)
 	}

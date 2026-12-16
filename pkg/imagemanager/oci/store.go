@@ -47,8 +47,8 @@ type LayerRecord struct {
 	LastUsedUnix  int64  `json:"last_used_unix"`
 }
 
-// ChainRecord stores local lowerdir metadata keyed by a materialization version
-// and Docker-style chain ID. Legacy records have an unversioned chain ID.
+// ChainRecord owns an extra lowerdir. The historical chain_id field stores
+// the exact key for a repeated layer, directory view or legacy chain.
 type ChainRecord struct {
 	ChainID       string `json:"chain_id"`
 	Path          string `json:"path"`

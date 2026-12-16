@@ -179,7 +179,7 @@ func TestOCIDirectAndRepeatedKernelMounts(t *testing.T) {
 	if err := m.store.putImmutableImage(r); err != nil {
 		t.Fatal(err)
 	}
-	key := materializedCacheKey(r.LayerDigests[0])
+	key := r.LayerDigests[0].key()
 	layer, err := m.store.getLayer(key)
 	if err != nil || layer == nil {
 		t.Fatalf("shared layer: %+v %v", layer, err)

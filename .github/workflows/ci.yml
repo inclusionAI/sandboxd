@@ -123,6 +123,9 @@ jobs:
       - name: Run privileged storage tests
         run: make storage-test
 
+      - name: Verify OCI mounts on ext4 and reflink XFS
+        run: make oci-mount-test
+
       - name: Run managed HTTP Registry mount integration
         run: make managed-registry-test
 

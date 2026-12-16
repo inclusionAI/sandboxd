@@ -968,7 +968,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("new hash: %v", err)
 	}
 
-	layerDir, err := mgr.store.getOrCreateLayerDir(materializedCacheKey(hash.String()))
+	layerDir, err := mgr.store.getOrCreateLayerDir(layerDigest(hash.String()).key())
 	if err != nil {
 		t.Fatalf("getOrCreateLayerDir: %v", err)
 	}
@@ -981,6 +981,9 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
+	if err := newDirectoryIndex().save(filepath.Dir(layerPath)); err != nil {
+		t.Fatal(err)
+	}
 	rec, err := mgr.ensureLayerExtracted(panicUncompressedLayer{digest: hash})
 	if err != nil {
 		t.Fatalf("ensureLayerExtracted() error: %v", err)
@@ -995,7 +998,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("expected recovered layer size > 0, got %d", rec.SizeBytes)
 	}
 
-	stored, err := mgr.store.getLayer(materializedCacheKey(hash.String()))
+	stored, err := mgr.store.getLayer(layerDigest(hash.String()).key())
 	if err != nil {
 		t.Fatalf("get recovered layer: %v", err)
 	}
@@ -1027,7 +1030,7 @@ func TestEnsureLayerExtracted_KeepRecordedLayerPath(t *testing.T) {
 		t.Fatalf("write legacy file: %v", err)
 	}
 
-	key := materializedCacheKey(hash.String())
+	key := layerDigest(hash.String()).key()
 	layerDir, err := mgr.store.getOrCreateLayerDir(key)
 	if err != nil {
 		t.Fatalf("getOrCreateLayerDir: %v", err)
@@ -1044,6 +1047,9 @@ func TestEnsureLayerExtracted_KeepRecordedLayerPath(t *testing.T) {
 		t.Fatalf("put legacy layer: %v", err)
 	}
 
+	if err := newDirectoryIndex().save(filepath.Dir(legacyPath)); err != nil {
+		t.Fatal(err)
+	}
 	rec, err := mgr.ensureLayerExtracted(panicUncompressedLayer{digest: hash})
 	if err != nil {
 		t.Fatalf("ensureLayerExtracted() error: %v", err)
@@ -1087,7 +1093,7 @@ func TestExtractLayersWithWorkers_RollsBackReservedRefsOnError(t *testing.T) {
 		t.Fatalf("extractLayersWithWorkers() error = nil, want non-nil")
 	}
 
-	layer, err := mgr.store.getLayer(materializedCacheKey(goodHash.String()))
+	layer, err := mgr.store.getLayer(layerDigest(goodHash.String()).key())
 	if err != nil {
 		t.Fatalf("get good layer: %v", err)
 	}
@@ -1115,7 +1121,7 @@ func TestExtractLayersWithWorkers_ConcurrentAndOrdered(t *testing.T) {
 	releaseFirst := func() { release.Do(func() { close(firstGate) }) }
 
 	layers := make([]v1.Layer, 0, layerCount)
-	wantDigests := make([]string, 0, layerCount)
+	wantDigests := make([]layerDigest, 0, layerCount)
 	started := make([]chan struct{}, layerCount)
 	for i := 0; i < layerCount; i++ {
 		hash, err := v1.NewHash(fmt.Sprintf("sha256:%064x", i+1))
@@ -1132,11 +1138,11 @@ func TestExtractLayersWithWorkers_ConcurrentAndOrdered(t *testing.T) {
 			started: started[i],
 			unblock: gate,
 		})
-		wantDigests = append(wantDigests, materializedCacheKey(hash.String()))
+		wantDigests = append(wantDigests, layerDigest(hash.String()))
 	}
 
 	type extractionResult struct {
-		digests []string
+		digests []layerDigest
 		paths   []string
 		err     error
 	}
@@ -1283,11 +1289,11 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 		t.Fatalf("expected duplicate layer occurrence to produce distinct chainIDs, got %s", chainIDs[1])
 	}
 
-	gotPaths, refs, err := mgr.ensureChainLowerDirs(t.Context(), chainIDs, layerPaths)
+	gotPaths, refs, err := mgr.ensureChainLowerDirs(t.Context(), layerDigests, layerPaths)
 	if err != nil {
 		t.Fatalf("ensureChainLowerDirs() error: %v", err)
 	}
-	gotPathsAgain, _, err := mgr.ensureChainLowerDirs(t.Context(), chainIDs, layerPaths)
+	gotPathsAgain, _, err := mgr.ensureChainLowerDirs(t.Context(), layerDigests, layerPaths)
 	if err != nil {
 		t.Fatalf("ensureChainLowerDirs() second call error: %v", err)
 	}
@@ -1298,7 +1304,7 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 	if gotPaths[0] != layerPaths[0] || gotPaths[1] != layerPaths[1] {
 		t.Fatalf("first occurrences must reuse extracted paths, got %v", gotPaths)
 	}
-	if len(refs) != 1 || refs[0] != materializedCacheKey(chainIDs[2]) {
+	if len(refs) != 1 || refs[0] != string(layerDigests[2].repeatKey(2)) {
 		t.Fatalf("unexpected reservations: %v", refs)
 	}
 	if gotPaths[2] == layerPaths[2] {
@@ -1344,17 +1350,13 @@ func TestEnsureChainLowerDirs_RollsBackReservedRefsOnError(t *testing.T) {
 		t.Fatalf("write first config: %v", err)
 	}
 
-	chainIDs, err := buildChainIDs([]v1.Hash{firstHash, secondHash})
-	if err != nil {
-		t.Fatalf("buildChainIDs() error: %v", err)
-	}
-
+	first, second := layerDigest(firstHash.String()), layerDigest(secondHash.String())
 	missing := filepath.Join(mgr.layersDir, "missing", "fs")
-	if _, _, err := mgr.ensureChainLowerDirs(t.Context(), []string{"base", chainIDs[0], "other", chainIDs[1]}, []string{firstPath, firstPath, missing, missing}); err == nil {
+	if _, _, err := mgr.ensureChainLowerDirs(t.Context(), []layerDigest{first, first, second, second}, []string{firstPath, firstPath, missing, missing}); err == nil {
 		t.Fatalf("ensureChainLowerDirs() error = nil, want non-nil")
 	}
 
-	firstChain, err := mgr.store.getChain(materializedCacheKey(chainIDs[0]))
+	firstChain, err := mgr.store.getChain(string(first.repeatKey(2)))
 	if err != nil {
 		t.Fatalf("get first chain: %v", err)
 	}

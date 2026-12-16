@@ -8,13 +8,19 @@ If cleanup of an unpublished mount fails, sandboxd retains its transaction and h
 
 ## Layer sharing and upgrades
 
-A mount uses the extracted layer directory directly for the first occurrence of each layer. Images with different parents can share that directory. Only subsequent occurrences of the same directory within one mount need separate lowerdirs. Sandboxd caches those copies by chain ID, tries a reflink for each regular file and falls back to copying file contents when cloning is unavailable. Each tree preserves hard links declared within the layer. No new hard links connect separate trees.
+Sandboxd shares each extracted layer across images. OverlayFS requires distinct paths when a layer repeats within an image. The second and later occurrences use separate trees keyed by layer digest and occurrence number. For example, images with layers A/B/A and A/C/A can share the same two instances of A. Sandboxd tries a reflink for each regular file and falls back to copying its contents. Hard links connect names within one tree only.
 
-Directory modes include the sticky and set-ID bits from the archive. Regular files retain permissions and the sticky bit. Sandboxd continues to clear setuid and setgid on regular files in the host cache.
+Sandboxd restores explicit directory entries, including the root, after extracting all children. This preserves ownership, sticky and set-ID bits and modification times independently of archive order. Regular files keep permissions and the sticky bit. Sandboxd continues to clear setuid and setgid on regular files in the host cache.
 
-The immutable image index keeps OCI digests and chain IDs. Local storage uses versioned keys. A mount or pending transaction owns one layer reference per occurrence and one chain reference per separate copy. The full ordered lowerdir list determines mount verification.
+A file or whiteout can require a parent directory without specifying that directory's attributes. The v4 cache records these implicit directories and opaque boundaries outside the mounted tree. An implicit directory inherits the nearest visible declaration in the ordered layers. A whiteout or non-directory stops inheritance at that path. An opaque directory hides older children but can inherit its own attributes.
+
+When inheritance requires an override, Sandboxd normally adds a small directory-only lowerdir keyed by the ordered layer digests. It contains no image files and does not change the shared layers. At the 500-layer limit or near the legacy mount option byte limit, Sandboxd can instead apply the overrides to a private copy of the top layer. Allow space for that copy on filesystems without reflinks.
+
+The immutable image index keeps OCI digests and chain IDs. Mounts and pending transactions persist the exact versioned storage keys they own, with one layer reference per occurrence and one lowerdir reference per additional tree. The full ordered list of paths determines mount verification.
 
 After an upgrade, requests for an image with an existing verified mount keep sharing it until the last user releases it, including after a service restart. To use the corrected layout immediately, drain that image's users before remounting. New mounts never reuse older layer trees. The first new mount may need registry access and space for both versions until GC can remove the old data. No database reset is required.
+
+Run `make oci-mount-test` on Linux with sudo, loop devices, OverlayFS, ext4 and XFS tools to test real mounts on both filesystems in a private mount namespace.
 
 ## Retention
 

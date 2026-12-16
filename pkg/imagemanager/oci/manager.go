@@ -46,8 +46,8 @@ import (
 const (
 	containerNamePrefix = "akernel-oci-"
 	// Version only local storage keys. Never reuse legacy hardlinked trees
-	// or v2 trees with incomplete directory modes for new mounts.
-	materializedCachePrefix = "v3:"
+	// or earlier layouts without a directory index for new mounts.
+	materializedCachePrefix = "v4:"
 
 	// PruneInterval is the interval between background disk-pressure GC checks.
 	PruneInterval = 2 * time.Minute
@@ -367,16 +367,16 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 
 	var (
 		txn               *OciMountTxnRecord
-		reservedDigests   []string
-		reservedChainIDs  []string
+		layerKeys         []string
+		lowerKeys         []string
 		mountAttempted    bool
 		rollbackResources = true
 	)
 	defer func() {
 		if rollbackResources {
 			if txn == nil {
-				m.rollbackReservedLayerRefs(reservedDigests)
-				m.rollbackReservedChainRefs(reservedChainIDs)
+				m.rollbackReservedLayerRefs(layerKeys)
+				m.rollbackReservedChainRefs(lowerKeys)
 			} else if err := m.discardMountTransaction(txn, mountAttempted); err != nil {
 				retErr = errors.Join(retErr, err)
 			}
@@ -434,19 +434,19 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		return "", nil, nil, err
 	}
 	envVars, imageProcess = resolved.Env, resolved.ImageProcess
-	reservedDigests = resolved.LayerKeys
+	layerKeys = resolved.LayerKeys
 
 	if err := ctx.Err(); err != nil {
 		return "", nil, nil, err
 	}
 	stageStart = time.Now()
-	chainPaths, chainIDs, err := m.ensureChainLowerDirs(ctx, resolved.ChainIDs, resolved.LayerPaths)
+	var chainPaths []string
+	chainPaths, lowerKeys, err = m.ensureChainLowerDirs(ctx, resolved.LayerDigests, resolved.LayerPaths)
 	if err != nil {
 		timing.RecordError(err)
 		return "", nil, nil, err
 	}
 	timing.Stage("prepare_lowerdirs", time.Since(stageStart))
-	reservedChainIDs = chainIDs
 
 	lowerDirs := reverseCopy(chainPaths)
 	mountPath = filepath.Join(m.mountsDir, mountID, "merged")
@@ -454,8 +454,8 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		ImageURL:      imageURL,
 		MountID:       mountID,
 		MountPath:     mountPath,
-		LayerDigests:  append([]string(nil), reservedDigests...),
-		ChainIDs:      append([]string(nil), chainIDs...),
+		LayerDigests:  append([]string(nil), layerKeys...),
+		ChainIDs:      append([]string(nil), lowerKeys...),
 		LowerDirs:     append([]string(nil), lowerDirs...),
 		CreatedAtUnix: m.now().Unix(),
 	}
@@ -490,8 +490,8 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		ImageURL:      imageURL,
 		MountID:       mountID,
 		MountPath:     mountPath,
-		LayerDigests:  append([]string(nil), reservedDigests...),
-		ChainIDs:      append([]string(nil), chainIDs...),
+		LayerDigests:  append([]string(nil), layerKeys...),
+		ChainIDs:      append([]string(nil), lowerKeys...),
 		LowerDirs:     append([]string(nil), lowerDirs...),
 		Env:           append([]string(nil), envVars...),
 		ImageProcess:  imageconfig.Clone(imageProcess),
@@ -509,8 +509,8 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		MountID:       mountID,
 		ImageURL:      imageURL,
 		MountPath:     mountPath,
-		LayerDigests:  append([]string(nil), reservedDigests...),
-		ChainIDs:      append([]string(nil), chainIDs...),
+		LayerDigests:  append([]string(nil), layerKeys...),
+		ChainIDs:      append([]string(nil), lowerKeys...),
 		LowerDirs:     append([]string(nil), lowerDirs...),
 		Env:           append([]string(nil), envVars...),
 		ImageProcess:  imageconfig.Clone(imageProcess),
@@ -522,7 +522,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		}
 	}
 	rollbackResources = false
-	logrus.Infof("OCI mount success: image=%s mount_id=%s mount_path=%s layers=%d cost=%s", imageURL, mountID, mountPath, len(reservedDigests), time.Since(opStart))
+	logrus.Infof("OCI mount success: image=%s mount_id=%s mount_path=%s layers=%d cost=%s", imageURL, mountID, mountPath, len(layerKeys), time.Since(opStart))
 
 	return mountPath, envVars, imageconfig.Clone(imageProcess), nil
 }
@@ -608,12 +608,13 @@ type layerExtractJob struct {
 }
 
 type layerExtractResult struct {
-	index int
-	rec   *LayerRecord
-	err   error
+	digest layerDigest
+	index  int
+	rec    *LayerRecord
+	err    error
 }
 
-func (m *Manager) extractLayersWithWorkers(ctx context.Context, layers []v1.Layer) ([]string, []string, error) {
+func (m *Manager) extractLayersWithWorkers(ctx context.Context, layers []v1.Layer) ([]layerDigest, []string, error) {
 	if len(layers) == 0 {
 		return nil, nil, nil
 	}
@@ -645,7 +646,7 @@ submitLoop:
 		}
 	}
 
-	layerDigests := make([]string, len(layers))
+	layerDigests := make([]layerDigest, len(layers))
 	layerPaths := make([]string, len(layers))
 	firstErr := submitErr
 	success := 0
@@ -667,12 +668,12 @@ submitLoop:
 			}
 			continue
 		}
-		layerDigests[res.index] = res.rec.Digest
+		layerDigests[res.index] = res.digest
 		layerPaths[res.index] = res.rec.Path
 		success++
 	}
 	if firstErr != nil {
-		m.rollbackReservedLayerRefs(layerDigests)
+		m.rollbackReservedLayerRefs(layerStorageKeys(layerDigests))
 		logrus.Warnf("OCI layer extraction failed: submitted=%d success=%d cost=%s err=%v", submitted, success, time.Since(batchStart), firstErr)
 		return nil, nil, firstErr
 	}
@@ -706,12 +707,7 @@ func (m *Manager) ensureLayerWorkerPool() {
 					case <-m.stopCh:
 						return
 					case job := <-m.layerJobs:
-						rec, err := m.ensureLayerExtractedWithContext(job.ctx, job.layer)
-						job.resultCh <- layerExtractResult{
-							index: job.index,
-							rec:   rec,
-							err:   err,
-						}
+						job.resultCh <- m.extractOne(job)
 					}
 				}
 			}()
@@ -870,74 +866,80 @@ func (m *Manager) fetchImage(ctx context.Context, imageURL string) (v1.Image, er
 }
 
 func (m *Manager) ensureLayerExtracted(layer v1.Layer) (*LayerRecord, error) {
-	return m.ensureLayerExtractedWithContext(context.Background(), layer)
+	res := m.extractOne(layerExtractJob{ctx: context.Background(), layer: layer})
+	return res.rec, res.err
 }
 
-func materializedCacheKey(id string) string {
-	return materializedCachePrefix + id
-}
-
-func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.Layer) (*LayerRecord, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func (m *Manager) extractOne(job layerExtractJob) layerExtractResult {
+	res := layerExtractResult{index: job.index}
+	if err := job.ctx.Err(); err != nil {
+		res.err = err
+		return res
 	}
-	start := time.Now()
-	digest, err := layer.Digest()
+	hash, err := job.layer.Digest()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get layer digest: %w", err)
+		res.err = fmt.Errorf("failed to get layer digest: %w", err)
+		return res
 	}
-	digestStr := materializedCacheKey(digest.String())
-	unlockLayer, err := m.acquireLayerLockWithContext(ctx, digestStr)
+	res.digest = layerDigest(hash.String())
+	res.rec, res.err = m.ensureLayerExtractedWithContext(job.ctx, job.layer, res.digest)
+	return res
+}
+
+func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.Layer, digest layerDigest) (*LayerRecord, error) {
+	start := time.Now()
+	layerKey := digest.key()
+	unlockLayer, err := m.acquireLayerLockWithContext(ctx, layerKey)
 	if err != nil {
 		return nil, err
 	}
 	defer unlockLayer()
 
-	rec, err := m.store.getLayer(digestStr)
+	rec, err := m.store.getLayer(layerKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read layer metadata %s: %w", digestStr, err)
+		return nil, fmt.Errorf("failed to read layer metadata %s: %w", layerKey, err)
 	}
-	layerDir, err := m.store.getOrCreateLayerDir(digestStr)
+	layerDir, err := m.store.getOrCreateLayerDir(layerKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to allocate layer dir for %s: %w", digestStr, err)
+		return nil, fmt.Errorf("failed to allocate layer dir for %s: %w", layerKey, err)
 	}
 	layerRoot := filepath.Join(m.layersDir, layerDir)
 	layerPath := filepath.Join(layerRoot, "fs")
 
-	if rec != nil && rec.Path != "" && pathExists(rec.Path) {
-		rec, err = m.store.incrementLayerRef(digestStr, m.now().Unix())
+	if rec != nil && layerReady(rec.Path) {
+		rec, err = m.store.incrementLayerRef(layerKey, m.now().Unix())
 		if err != nil {
-			return nil, fmt.Errorf("failed to reserve layer metadata %s: %w", digestStr, err)
+			return nil, fmt.Errorf("failed to reserve layer metadata %s: %w", layerKey, err)
 		}
-		logrus.Infof("OCI layer cache hit: digest=%s path=%s ref_count=%d cost=%s", digestStr, rec.Path, rec.RefCount, time.Since(start))
+		logrus.Infof("OCI layer cache hit: digest=%s path=%s ref_count=%d cost=%s", layerKey, rec.Path, rec.RefCount, time.Since(start))
 		return rec, nil
 	}
 
-	// Recovery for crash window: extracted layer exists but metadata was not persisted.
-	if pathExists(layerPath) {
+	// Never rebuild a tree underneath a mount or in-flight reservation.
+	if rec != nil && rec.RefCount > 0 {
+		return nil, fmt.Errorf("incomplete OCI layer %s still has %d references", layerKey, rec.RefCount)
+	}
+	// Recovery for crash window: tree and index were published before BoltDB.
+	if layerReady(layerPath) {
 		size, err := dirSizeBytes(layerPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to stat recovered layer path %s: %w", layerPath, err)
 		}
-		recoveredRefCount := 1
-		if rec != nil {
-			recoveredRefCount = rec.RefCount + 1
-		}
 		rec = &LayerRecord{
-			Digest:        digestStr,
+			Digest:        layerKey,
 			Path:          layerPath,
 			SizeBytes:     size,
-			RefCount:      recoveredRefCount,
+			RefCount:      1,
 			RefZeroAtUnix: 0,
 			LastUsedUnix:  m.now().Unix(),
 		}
 		if err := m.store.putLayer(rec); err != nil {
-			return nil, fmt.Errorf("failed to recover layer metadata %s: %w", digestStr, err)
+			return nil, fmt.Errorf("failed to recover layer metadata %s: %w", layerKey, err)
 		}
-		logrus.Infof("OCI layer cache recovered: digest=%s path=%s size_bytes=%d cost=%s", digestStr, layerPath, size, time.Since(start))
+		logrus.Infof("OCI layer cache recovered: digest=%s path=%s size_bytes=%d cost=%s", layerKey, layerPath, size, time.Since(start))
 		return rec, nil
 	}
-	logrus.Infof("OCI layer cache miss: digest=%s action=download_extract", digestStr)
+	logrus.Infof("OCI layer cache miss: digest=%s action=download_extract", layerKey)
 
 	tmpDir := filepath.Join(layerRoot, fmt.Sprintf("tmp-%d", m.now().UnixNano()))
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
@@ -947,8 +949,8 @@ func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.
 
 	rc, err := layer.Uncompressed()
 	if err != nil {
-		logrus.Warnf("OCI layer download failed: digest=%s cost=%s err=%v", digestStr, time.Since(start), err)
-		return nil, fmt.Errorf("failed to open uncompressed layer %s: %w", digestStr, err)
+		logrus.Warnf("OCI layer download failed: digest=%s cost=%s err=%v", layerKey, time.Since(start), err)
+		return nil, fmt.Errorf("failed to open uncompressed layer %s: %w", layerKey, err)
 	}
 	defer rc.Close()
 	// Closing the body interrupts a blocked download. Wait for the worker below
@@ -956,10 +958,11 @@ func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.
 	stopClose := context.AfterFunc(ctx, func() { _ = rc.Close() })
 	defer stopClose()
 
-	size, err := extractLayerTar(&contextReader{ctx: ctx, reader: rc}, tmpDir)
+	idx := newDirectoryIndex()
+	size, err := unpackLayer(ctx, &contextReader{ctx: ctx, reader: rc}, tmpDir, idx)
 	if err != nil {
-		logrus.Warnf("OCI layer extract failed: digest=%s tmp_dir=%s cost=%s err=%v", digestStr, tmpDir, time.Since(start), err)
-		return nil, fmt.Errorf("failed to extract layer %s: %w", digestStr, err)
+		logrus.Warnf("OCI layer extract failed: digest=%s tmp_dir=%s cost=%s err=%v", layerKey, tmpDir, time.Since(start), err)
+		return nil, fmt.Errorf("failed to extract layer %s: %w", layerKey, err)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -971,12 +974,16 @@ func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.
 	if err := os.RemoveAll(layerPath); err != nil {
 		return nil, fmt.Errorf("failed to cleanup old layer path %s: %w", layerPath, err)
 	}
+	// The fs rename publishes the tree only after its index is complete.
+	if err := idx.save(layerRoot); err != nil {
+		return nil, err
+	}
 	if err := os.Rename(tmpDir, layerPath); err != nil {
-		return nil, fmt.Errorf("failed to place extracted layer %s: %w", digestStr, err)
+		return nil, fmt.Errorf("failed to place extracted layer %s: %w", layerKey, err)
 	}
 
 	rec = &LayerRecord{
-		Digest:        digestStr,
+		Digest:        layerKey,
 		Path:          layerPath,
 		SizeBytes:     size,
 		RefCount:      1,
@@ -984,9 +991,9 @@ func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.
 		LastUsedUnix:  m.now().Unix(),
 	}
 	if err := m.store.putLayer(rec); err != nil {
-		return nil, fmt.Errorf("failed to persist layer metadata %s: %w", digestStr, err)
+		return nil, fmt.Errorf("failed to persist layer metadata %s: %w", layerKey, err)
 	}
-	logrus.Infof("OCI layer download/extract success: digest=%s path=%s size_bytes=%d cost=%s", digestStr, layerPath, size, time.Since(start))
+	logrus.Infof("OCI layer download/extract success: digest=%s path=%s size_bytes=%d cost=%s", layerKey, layerPath, size, time.Since(start))
 	return rec, nil
 }
 
@@ -1012,12 +1019,12 @@ func resolveImageLayerDiffIDs(img v1.Image, layers []v1.Layer) ([]v1.Hash, error
 	return diffIDs, nil
 }
 
-func buildChainIDs(diffIDs []v1.Hash) ([]string, error) {
+func buildChainIDs(diffIDs []v1.Hash) ([]chainID, error) {
 	if len(diffIDs) == 0 {
 		return nil, fmt.Errorf("diffIDs is empty")
 	}
 
-	chainIDs := make([]string, len(diffIDs))
+	chainIDs := make([]chainID, len(diffIDs))
 	parent := ""
 	for i, diffID := range diffIDs {
 		if diffID.String() == "" {
@@ -1029,43 +1036,13 @@ func buildChainIDs(diffIDs []v1.Hash) ([]string, error) {
 			sum := sha256.Sum256([]byte(parent + " " + diffID.String()))
 			parent = "sha256:" + hex.EncodeToString(sum[:])
 		}
-		chainIDs[i] = parent
+		chainIDs[i] = chainID(parent)
 	}
 	return chainIDs, nil
 }
 
-// A layer reservation already pins the extracted tree for the entire mount.
-// Only repeated paths need separate lowerdirs. Return just the chain records
-// we own, independently of the complete, ordered list of mount paths.
-func (m *Manager) ensureChainLowerDirs(ctx context.Context, chainIDs, layerPaths []string) ([]string, []string, error) {
-	if len(chainIDs) != len(layerPaths) {
-		return nil, nil, fmt.Errorf("chain count mismatch: chainIDs=%d paths=%d", len(chainIDs), len(layerPaths))
-	}
-	paths := append([]string(nil), layerPaths...)
-	seen := make(map[string]bool, len(paths))
-	var reserved []string
-	for i, source := range layerPaths {
-		if source == "" || chainIDs[i] == "" {
-			m.rollbackReservedChainRefs(reserved)
-			return nil, nil, fmt.Errorf("empty layer path or chain ID at index %d", i)
-		}
-		if !seen[source] {
-			seen[source] = true
-			continue
-		}
-		key := materializedCacheKey(chainIDs[i])
-		path, err := m.getOrCreateChainLowerDir(ctx, key, source)
-		if err != nil {
-			m.rollbackReservedChainRefs(reserved)
-			return nil, nil, err
-		}
-		paths[i] = path
-		reserved = append(reserved, key)
-	}
-	return paths, reserved, nil
-}
-
-func (m *Manager) getOrCreateChainLowerDir(ctx context.Context, chainID string, layerPath string) (string, error) {
+func (m *Manager) getOrCreateChainLowerDir(ctx context.Context, key lowerdirKey, build func(string) error) (string, error) {
+	chainID := string(key)
 	unlock, err := m.acquireKeyLock(ctx, m.chainLocks, chainID)
 	if err != nil {
 		return "", err
@@ -1106,8 +1083,8 @@ func (m *Manager) getOrCreateChainLowerDir(ctx context.Context, chainID string, 
 		return targetPath, nil
 	}
 
-	if err := m.materializeChainLowerDir(ctx, layerPath, targetPath); err != nil {
-		return "", fmt.Errorf("failed to build lowerdir for chain %s from %s: %w", chainID, layerPath, err)
+	if err := m.publishLowerDir(ctx, targetPath, build); err != nil {
+		return "", fmt.Errorf("failed to build lowerdir %s: %w", chainID, err)
 	}
 
 	if record == nil {
@@ -1131,6 +1108,10 @@ func (m *Manager) getOrCreateChainLowerDir(ctx context.Context, chainID string, 
 }
 
 func (m *Manager) materializeChainLowerDir(ctx context.Context, sourcePath string, targetPath string) error {
+	return m.publishLowerDir(ctx, targetPath, func(tmp string) error { return copyLayerTree(ctx, sourcePath, tmp) })
+}
+
+func (m *Manager) publishLowerDir(ctx context.Context, targetPath string, build func(string) error) error {
 	parentDir := filepath.Dir(targetPath)
 	tmpDir := filepath.Join(parentDir, fmt.Sprintf("tmp-%d", m.now().UnixNano()))
 
@@ -1141,7 +1122,7 @@ func (m *Manager) materializeChainLowerDir(ctx context.Context, sourcePath strin
 		return fmt.Errorf("failed to cleanup chain lowerdir temp dir %s: %w", tmpDir, err)
 	}
 	defer os.RemoveAll(tmpDir)
-	if err := copyLayerTree(ctx, sourcePath, tmpDir); err != nil {
+	if err := build(tmpDir); err != nil {
 		return err
 	}
 
@@ -1383,6 +1364,17 @@ func isIgnorableXattrErr(err error) bool {
 }
 
 func extractLayerTar(r io.Reader, dst string) (int64, error) {
+	return unpackLayer(context.Background(), r, dst, newDirectoryIndex())
+}
+
+func unpackLayer(ctx context.Context, r io.Reader, dst string, idx directoryIndex) (int64, error) {
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	headers := make(map[string]*tar.Header)
+	idx.implicit["."] = true
 	tr := tar.NewReader(r)
 	var totalSize int64
 
@@ -1400,7 +1392,16 @@ func extractLayerTar(r io.Reader, dst string) (int64, error) {
 			return 0, err
 		}
 		if relPath == "" {
-			continue
+			if hdr.Typeflag != tar.TypeDir {
+				continue
+			}
+			relPath = "."
+		}
+		for parent := filepath.Dir(relPath); parent != "." && headers[parent] == nil && !idx.implicit[parent]; parent = filepath.Dir(parent) {
+			idx.implicit[parent] = true
+		}
+		if filepath.Base(relPath) == ".wh..wh..opq" {
+			idx.opaque[filepath.Dir(relPath)] = true
 		}
 
 		if isWhiteout(relPath) {
@@ -1417,9 +1418,12 @@ func extractLayerTar(r io.Reader, dst string) (int64, error) {
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(hdr.Mode)); err != nil {
+			if err := os.MkdirAll(target, 0755); err != nil {
 				return 0, fmt.Errorf("failed to create dir %s: %w", target, err)
 			}
+			delete(idx.implicit, relPath)
+			headers[relPath] = &tar.Header{Typeflag: tar.TypeDir, Mode: hdr.Mode, Uid: hdr.Uid, Gid: hdr.Gid, AccessTime: hdr.AccessTime, ModTime: hdr.ModTime}
+			continue
 		case tar.TypeReg, tar.TypeRegA:
 			if err := os.RemoveAll(target); err != nil {
 				return 0, fmt.Errorf("failed to replace file %s: %w", target, err)
@@ -1475,12 +1479,12 @@ func extractLayerTar(r io.Reader, dst string) (int64, error) {
 			return 0, fmt.Errorf("unsupported tar entry type %d for %s", hdr.Typeflag, hdr.Name)
 		}
 
-		if err := applyMetadata(target, hdr); err != nil {
+		if err := applyMetadata(root, relPath, hdr); err != nil {
 			return 0, err
 		}
 	}
 
-	return totalSize, nil
+	return totalSize, finishDirectories(ctx, root, headers)
 }
 
 func createSpecialNode(target string, hdr *tar.Header) error {
@@ -1518,18 +1522,18 @@ func layerMode(mode os.FileMode) os.FileMode {
 	return mode & mask
 }
 
-func applyMetadata(target string, hdr *tar.Header) error {
+func applyMetadata(root *os.Root, target string, hdr *tar.Header) error {
 	// Ownership changes can clear special bits. Apply the final mode last.
-	if err := os.Lchown(target, hdr.Uid, hdr.Gid); err != nil && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EINVAL) {
+	if err := root.Lchown(target, hdr.Uid, hdr.Gid); err != nil && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EINVAL) {
 		return fmt.Errorf("failed to set ownership for %s: %w", target, err)
 	}
 	if hdr.Typeflag == tar.TypeSymlink {
 		return nil
 	}
-	if err := os.Chmod(target, layerMode(hdr.FileInfo().Mode())); err != nil {
+	if err := root.Chmod(target, layerMode(hdr.FileInfo().Mode())); err != nil {
 		return fmt.Errorf("failed to set mode for %s: %w", target, err)
 	}
-	if err := os.Chtimes(target, hdr.AccessTime, hdr.ModTime); err != nil {
+	if err := root.Chtimes(target, hdr.AccessTime, hdr.ModTime); err != nil {
 		return fmt.Errorf("failed to set mtime for %s: %w", target, err)
 	}
 	return nil
