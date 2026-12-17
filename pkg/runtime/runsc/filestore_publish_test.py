@@ -99,6 +99,28 @@ class Generations(unittest.TestCase):
                     fp.copy_extent(src, dst, 0, 3)
         self.assertEqual(dest.read_bytes(), bytes(3) + b"bcdab")
 
+    def test_inherited_pages_require_range_copy(self):
+        # A cross-device inherited copy must propagate EXDEV. Only the local
+        # stream has the userspace fallback tested above.
+        src = self.root / "rw-parent"
+        src.write_bytes(b"P" * PAGE)
+        (self.images / "pages.img").write_bytes(b"")
+        delta = dict(generation="child", parent="base", main_logical_bytes=PAGE,
+                     inherited=[dict(out_logical_off=0, parent_pages_off=0, length=PAGE)])
+        (self.images / "memory-delta.json").write_text(json.dumps(delta))
+        with src.open("rb") as f:
+            parent = MemoryParent("base", PAGE, f.fileno())
+            with patch.object(os, "copy_file_range", side_effect=OSError(errno.EXDEV, "cross mount")):
+                with self.assertRaises(OSError) as failure:
+                    compose_pages(self.images, self.root / "cross", "child", parent)
+                self.assertEqual(failure.exception.errno, errno.EXDEV)
+            with patch.object(os, "copy_file_range", wraps=os.copy_file_range) as copy:
+                result = compose_pages(self.images, self.root / "same", "child", parent)
+                copy.assert_called_once()
+                self.assertEqual(copy.call_args.args[0], parent.fd)
+                self.assertEqual(result["inheritedBytes"], PAGE)
+                self.assertEqual((self.root / "same").read_bytes(), src.read_bytes())
+
     def test_failed_composition_keeps_parent(self):
         frozen, _, _ = self.capture(1)
         head = self.cache / "latest.json"
@@ -171,7 +193,18 @@ class Generations(unittest.TestCase):
         )
         target = self.root / "restorable"
         target.mkdir()
-        result = publish(self.cache, local, self.images, target)
+        inherited = []
+        real_copy = os.copy_file_range
+
+        def trace_copy(src, dst, *args, **kwargs):
+            if os.path.samefile(src, base):
+                self.assertEqual(os.fstat(src).st_dev, os.fstat(dst).st_dev)
+                inherited.append(args[0])
+            return real_copy(src, dst, *args, **kwargs)
+
+        with patch.object(os, "copy_file_range", side_effect=trace_copy):
+            result = publish(self.cache, local, self.images, target)
+        self.assertEqual(inherited, [len(self.want)])
         self.assertEqual((target / "filestores/filestore-0").read_bytes(), self.want)
         self.assertEqual(result["rwfsUploadBytes"], PAGE)
 

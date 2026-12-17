@@ -292,3 +292,19 @@ func TestNetworkConfigEnablesLocalDNAT(t *testing.T) {
 		)
 	}
 }
+
+func TestRunscCheckpointRootsTOML(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.RuntimeConfig.Runsc.CheckpointRWRoot != "" || cfg.RuntimeConfig.Runsc.CheckpointRORoot != "" {
+		t.Fatal("checkpoint mapping must default to disabled")
+	}
+	if err := toml.Unmarshal([]byte(`[plugin.runtime.runsc]
+checkpoint_rw_root = "/volume/rw"
+checkpoint_ro_root = "/volume/ro"
+`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RuntimeConfig.Runsc.CheckpointRWRoot != "/volume/rw" || cfg.RuntimeConfig.Runsc.CheckpointRORoot != "/volume/ro" {
+		t.Fatal("runsc checkpoint roots were not decoded")
+	}
+}

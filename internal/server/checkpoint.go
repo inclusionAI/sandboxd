@@ -151,6 +151,9 @@ func (h *sandboxService) checkpoint(
 	}
 	reservedDirectory := ""
 	if sandbox.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
+		if err := h.validateRunscCheckpointPath(request.CheckpointDir); err != nil {
+			return nil, errord.ToGRPC(err)
+		}
 		reservedDirectory = request.CheckpointDir
 	}
 	if err := h.beginCheckpoint(request.ID, reservedDirectory); err != nil {
@@ -512,6 +515,14 @@ func validateCheckpointInputDirectory(path string) (string, error) {
 		)
 	}
 	return clean, nil
+}
+
+// Validate before filepath.Clean can erase a traversal across mapped roots.
+func (h *sandboxService) validateRunscCheckpointPath(path string) error {
+	if h.config.RuntimeConfig.Runsc.CheckpointRWRoot != "" && filepath.Clean(path) != path {
+		return fmt.Errorf("mapped runsc checkpoint path must be clean: %w", errord.ErrInvalidArgument)
+	}
+	return nil
 }
 
 func validateCheckpointPath(path string, mustExist bool) (string, error) {

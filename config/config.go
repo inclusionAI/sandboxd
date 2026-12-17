@@ -223,6 +223,10 @@ type RunscConfig struct {
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
 	// CheckpointMode selects full (default), reflink, or incremental root filestore publication.
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
+	// CheckpointRWRoot and CheckpointRORoot optionally pair the publication
+	// and independent read-only views of one incremental checkpoint tree.
+	CheckpointRWRoot string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
+	CheckpointRORoot string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
 	// CheckpointDirectIO uses direct I/O for uncompressed checkpoint pages.
 	CheckpointDirectIO bool `toml:"checkpoint_direct_io" json:"checkpointDirectIO"`
 	// BackgroundRestore lets runsc load remaining memory pages after restore

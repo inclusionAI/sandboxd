@@ -83,6 +83,7 @@ func checkpointTenantFromContext(ctx context.Context) string {
 }
 
 type Options struct {
+	checkpointRoots           checkpointRoots
 	ExtraArgs                 []string
 	Platform                  string
 	FilestoreDir              string

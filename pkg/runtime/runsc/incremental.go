@@ -62,6 +62,12 @@ func (c *Client) createGenerationState(id, origin string) error {
 		if len(manifest.Filestores) != 1 || (manifest.Filestores[0].File != "filestore-0" && manifest.Filestores[0].File != filestoreIndexFileName) {
 			return fmt.Errorf("incremental restore requires a single root filestore")
 		}
+		// Both the embedded publisher and memoryParentDir consume this marker.
+		// Persist the RW name once, leaving runsc's lazy adoption on RO.
+		origin, err = mapRoot(origin, c.Options.checkpointRoots.ro, c.Options.checkpointRoots.rw)
+		if err != nil {
+			return err
+		}
 	}
 	dir := c.generationState(id)
 	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
@@ -232,8 +238,20 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 		return err
 	}
 
-	if _, err := os.Stat(filepath.Join(state, "origin")); err == nil {
+	roots := c.Options.checkpointRoots
+	if err := roots.checkCloneMount(destination); err != nil {
+		return err
+	}
+	var cloneOrigin string
+	origin, err := os.ReadFile(filepath.Join(state, "origin"))
+	if err == nil {
 		args = append(args, "--filestore-extent-snapshot")
+		if underRoot(string(origin), roots.rw) {
+			cloneOrigin = string(origin)
+			if err := roots.checkCloneMount(cloneOrigin); err != nil {
+				return err
+			}
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -366,6 +384,14 @@ func (c *Client) captureGeneration(ctx context.Context, id, destination string, 
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("publish incremental capture: %w: %s", err, out)
+		}
+		if cloneOrigin != "" {
+			fields := logrus.Fields{"sandbox_id": id, "rw_origin": cloneOrigin, "destination": destination}
+			if parentPages != nil {
+				fields["pages_parent"] = parentPages.Name()
+				fields["parent_generation"] = completeParent.Generation
+			}
+			logrus.WithFields(fields).Info("published runsc checkpoint through writable client")
 		}
 	}
 	if useCASRWFS {

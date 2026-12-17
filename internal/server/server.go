@@ -1419,6 +1419,11 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	checkpointDir := ""
 	var err error
 	if startReq.CheckpointInfo != nil {
+		if startReq.Runtime == "" || startReq.Runtime == config.RuntimeNameRunsc {
+			if err := h.validateRunscCheckpointPath(startReq.CheckpointInfo.CheckpointDir); err != nil {
+				return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+			}
+		}
 		checkpointDir, err = validateCheckpointInputDirectory(
 			startReq.CheckpointInfo.CheckpointDir,
 		)

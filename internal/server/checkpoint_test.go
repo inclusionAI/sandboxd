@@ -416,3 +416,24 @@ func TestStartSandboxRuntimeRejectsUnsupportedRestore(t *testing.T) {
 	})
 	assert.Equal(t, codes.Unimplemented, status.Code(err))
 }
+
+func TestMappedRunscRejectsTraversalBeforeCleaning(t *testing.T) {
+	handler := newCheckpointTestHandler()
+	service := newTestService(t, map[string]svc.Handler{"runsc": handler})
+	storeRunningSandbox(t, service, "sbox-checkpoint", "runsc")
+	base := t.TempDir()
+	dir := base + "/other/../child"
+	require.NoError(t, service.validateRunscCheckpointPath(dir))
+	service.config.RuntimeConfig.Runsc.CheckpointRWRoot = base
+	service.config.RuntimeConfig.Runsc.CheckpointRORoot = t.TempDir()
+	_, err := service.Checkpoint(context.Background(), &runtime.CheckpointRequest{
+		ID: "sbox-checkpoint", CheckpointDir: dir, TimeoutSeconds: 5,
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.NoDirExists(t, filepath.Clean(dir))
+	_, err = service.Start(context.Background(), &runtime.StartRequest{
+		CheckpointInfo: &runtime.CheckpointInfo{CheckpointDir: dir},
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.ErrorContains(t, err, "must be clean")
+}
