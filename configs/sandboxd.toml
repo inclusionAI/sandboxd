@@ -131,6 +131,8 @@ runsc = ""
 # immutable boot artifacts validate. Its private sparse ext4 writable images
 # are stored below filestore_dir/.firecracker.
 #[plugin.runtime.firecracker]
+# Zero waits 2000 ms before host signals. Override with 1..10000 ms.
+#shutdown_grace_period_ms = 0
 #kernel_image_path = "/opt/firecracker/vmlinux"
 #initrd_path = "/opt/firecracker/initrd.img"
 #kernel_args = "console=ttyS0 reboot=k panic=1 pci=off init=/init random.trust_cpu=on"

@@ -873,6 +873,14 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	if err := firecracker.ValidateCheckpointMemoryLimit(cfg.FirecrackerCheckpointMemoryMaxBytes, cfg.DisableCgroup || cfg.CgroupCacheSize <= 0); err != nil {
 		return nil, err
 	}
+	for name, fc := range map[string]config.FirecrackerConfig{
+		"firecracker":     cfg.RuntimeConfig.Firecracker,
+		"firecracker_pvm": cfg.RuntimeConfig.FirecrackerPVM,
+	} {
+		if _, err := firecracker.ShutdownGracePeriod(fc.ShutdownGracePeriodMillis); err != nil {
+			return nil, fmt.Errorf("plugin.runtime.%s: %w", name, err)
+		}
+	}
 	if _, err := runscRestoreConcurrency(cfg.RuntimeConfig.Runsc.RestoreConcurrency); err != nil {
 		return nil, err
 	}

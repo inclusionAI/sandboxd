@@ -284,6 +284,10 @@ type RuncConfig struct {
 
 // FirecrackerConfig contains immutable guest boot artifacts and VM defaults.
 type FirecrackerConfig struct {
+	// ShutdownGracePeriodMillis controls the wait after requesting guest
+	// shutdown, before escalating to host signals. Zero preserves 2000ms;
+	// explicit positive values are 1..10000ms.
+	ShutdownGracePeriodMillis int `toml:"shutdown_grace_period_ms" json:"shutdownGracePeriodMs"`
 	// SealedCheckpointHelper and SealedCheckpointScratch enable sealed disk generations
 	// on restore with the matching runtime helper and a private shared directory.
 	SealedCheckpointHelper  string `toml:"sealed_checkpoint_helper" json:"sealedCheckpointHelper"`

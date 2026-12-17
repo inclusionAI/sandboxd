@@ -222,6 +222,7 @@ func (instance *firecrackerInstance) withActiveArtifacts(action func() error) er
 
 // Handler manages the Firecracker microVM lifecycle.
 type Handler struct {
+	shutdownGracePeriod time.Duration
 	checkpointCgroup    string
 	checkpointMemoryMax int64
 
@@ -363,6 +364,17 @@ func NewHandler(
 	return NewHandlerForRuntime(cfg, binary, loader, config.RuntimeNameFirecracker)
 }
 
+// ShutdownGracePeriod validates the runtime setting and resolves its zero default.
+func ShutdownGracePeriod(ms int) (time.Duration, error) {
+	if ms < 0 || ms > 10000 {
+		return 0, fmt.Errorf("shutdown_grace_period_ms must be between 0 and 10000, got %d", ms)
+	}
+	if ms == 0 {
+		return firecrackerShutdownTimeout, nil
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
 // NewHandlerForRuntime initializes the explicitly selected Firecracker variant.
 func NewHandlerForRuntime(
 	cfg config.Config,
@@ -393,6 +405,14 @@ func NewHandlerForRuntime(
 		)
 	}
 	applyFirecrackerDefaults(&firecrackerConfig)
+	if args := firecrackerConfig.KernelArgs; runtime.GOARCH == "amd64" &&
+		args != config.DefaultFirecrackerKernelArgs && !slices.Contains(strings.Fields(args), "reboot=k") {
+		logrus.WithField("runtime", runtimeName).Warn("custom kernel_args omit reboot=k, guest shutdown may require host intervention")
+	}
+	grace, err := ShutdownGracePeriod(firecrackerConfig.ShutdownGracePeriodMillis)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateSealedConfig(firecrackerConfig, runtimeName); err != nil {
 		return nil, err
 	}
@@ -449,6 +469,7 @@ func NewHandlerForRuntime(
 		}
 	}
 	handler := &Handler{
+		shutdownGracePeriod:    grace,
 		binary:                 binary,
 		sandboxRoot:            sandboxRoot,
 		storageRoot:            storageRoot,
@@ -1172,9 +1193,11 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 			logrus.Debugf("firecracker: guest shutdown %s: %v", sandboxID, err)
 		}
 	}
-	if err := handler.stopVMM(ctx, instance, firecrackerShutdownTimeout); err != nil {
+	started := time.Now()
+	if err := handler.stopVMM(ctx, instance, handler.shutdownGracePeriod); err != nil {
 		return err
 	}
+	logrus.WithFields(logrus.Fields{"sandbox_id": sandboxID, "grace_ms": handler.shutdownGracePeriod.Milliseconds(), "elapsed_us": time.Since(started).Microseconds()}).Info("firecracker delete VMM stopped")
 	instance.markDeleting()
 	if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
 		return err

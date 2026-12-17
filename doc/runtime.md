@@ -67,6 +67,10 @@ platform = "kvm"
 
 The only accepted values are `systrap` and `kvm`; omitting the setting selects `systrap`. Runc additionally uses `plugin.runtime.runc` for its shim, state root, and optional KVM device. Kata uses `plugin.runtime.kata`. Firecracker uses `plugin.runtime.firecracker` and requires `plugin.runtime.filestore_dir`. An unavailable optional adapter is omitted while the other runtimes remain usable.
 
+On a shutdown request the guest agent acknowledges first, syncs guest filesystems, then requests a reset so Firecracker exits. Keep `reboot=k` on x86 for i8042 reset. If the reset syscall fails, the agent attempts power-off. Older initrds and restored agents may only attempt power-off. The host grace period also covers time spent syncing dirty data.
+
+`plugin.runtime.firecracker.shutdown_grace_period_ms` controls how long deletion waits for the VMM to exit after the best-effort guest shutdown request, before sending host termination signals. Zero preserves the 2000ms default. Explicit positive values range from 1 to 10000ms. A shorter value can reduce disposal latency for ephemeral sandboxes, but may interrupt guest shutdown sooner. It does not add a filesystem synchronization guarantee. Process-identity checks and signal escalation remain active. Failure to stop the owned VMM or clean up virtio-fs returns an error and retains sandbox resources for retry. The PVM variant uses `plugin.runtime.firecracker_pvm.shutdown_grace_period_ms`.
+
 Firecracker expects KVM at `/dev/kvm`. Its kernel must include virtio block,
 virtio net, vsock, EROFS, ext4, overlayfs, devtmpfs, and the cgroup controllers
 needed by the guest. The optional virtio-fs path additionally requires
