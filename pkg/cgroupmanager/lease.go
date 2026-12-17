@@ -188,6 +188,14 @@ func (c *CgroupManager) SiblingMemoryUsage(path string) (uint64, error) {
 // steady-state limit; it must not be treated as that steady-state source
 // because it may include a transient expansion left by a previous process.
 func (c *CgroupManager) ReadMemoryLimit(name string) (int64, error) {
+	// Admission needs one live control. Collecting every controller's
+	// statistics here can stall concurrent restores on unrelated accounting.
+	if v2, ok := c.ops.(*cgroupV2); ok && name != "/" {
+		if !belongsToRoot(name, c.rootName) || name != filepath.Clean(name) {
+			return 0, fmt.Errorf("invalid cgroup %s under owned root %s", name, c.rootName)
+		}
+		return readMemoryMax(filepath.Join(v2.mountpoint, name, "memory.max"))
+	}
 	stats, err := c.Stats(name)
 	if err != nil {
 		return 0, err

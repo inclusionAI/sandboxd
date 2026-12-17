@@ -331,7 +331,25 @@ type FirecrackerConfig struct {
 	VirtioFSDPath string `toml:"virtiofsd_path" json:"virtiofsdPath"`
 }
 
+// FirecrackerRestoreAuto scales private file restores independently while
+// keeping other restores in the checkpoint pool.
+const FirecrackerRestoreAuto = -1
+const FirecrackerRestoreLegacy = "legacy"
+const FirecrackerRestorePrivateFile = "private_file"
+
 type ResourceConfig struct {
+	// FirecrackerCheckpointConcurrency bounds checkpoints and any restores
+	// sharing their pool. Zero keeps one permit.
+	FirecrackerCheckpointConcurrency int `toml:"firecracker_checkpoint_concurrency" json:"firecrackerCheckpointConcurrency"`
+	// Omission or zero shares the checkpoint pool. Values 1..1024 bound all
+	// restores independently. -1 takes min(GOMAXPROCS,128) at first use,
+	// with a checkpoint permit also required for conservative restores.
+	FirecrackerRestoreConcurrency int `toml:"firecracker_restore_concurrency" json:"firecrackerRestoreConcurrency"`
+	// Legacy (default) reserves max(512 MiB, 1.5 times the host limit).
+	// private_file opts eligible v2 File mappings into the 32 MiB estimate
+	// independently of concurrency. Operators must budget resident working sets.
+	FirecrackerRestoreMemoryMode string `toml:"firecracker_restore_memory_mode" json:"firecrackerRestoreMemoryMode"`
+
 	MaxInstanceNum int `toml:"max_instance_num" json:"maxInstanceNum"`
 	// FirecrackerCheckpointMemoryMaxBytes optionally caps native snapshot
 	// cgroup charges on cgroup v2. Zero retains an existing scoped limit or
@@ -572,11 +590,12 @@ func DefaultConfig() Config {
 				LoopDeviceDir:            DefaultLoopDeviceDir,
 			},
 			ResourceConfig: ResourceConfig{
-				MaxInstanceNum:     DefaultMaxSandboxNum,
-				CPULimitMode:       CPULimitModeQuota,
-				CgroupRootName:     DefaultCgroupRoot,
-				CgroupCacheSize:    DefaultMaxSandboxNum,
-				InterfaceCacheSize: DefaultMaxSandboxNum,
+				FirecrackerRestoreMemoryMode: FirecrackerRestoreLegacy,
+				MaxInstanceNum:               DefaultMaxSandboxNum,
+				CPULimitMode:                 CPULimitModeQuota,
+				CgroupRootName:               DefaultCgroupRoot,
+				CgroupCacheSize:              DefaultMaxSandboxNum,
+				InterfaceCacheSize:           DefaultMaxSandboxNum,
 			},
 		},
 		RootDir:  DefaultSandboxRootDir,

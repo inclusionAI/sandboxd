@@ -1,5 +1,7 @@
 # Checkpoint and restore
 
+Firecracker restore logs retain the coarse open/prepare/instantiate/VMM-ready/load/agent totals and add microsecond fields for process spawn, registration and cgroup attachment, pre-API state persistence, API readiness, snapshot load, guest-agent readiness, guest network setup, checkpoint release, and finalization. The server separately logs resource allocation, cgroup preparation, and restore queue time. Network and cgroup allocation may overlap, and snapshot load includes device restoration and any synchronous page faults; these fields must not be summed as independent kernel CPU costs or interpreted as the time until the first application operation completes.
+
 ## Experimental runtime image collections
 
 The optional `[plugin.image].management_socket` exposes immutable OCI image preparation to a trusted node runtime adapter over a private Unix socket (0700 parent, 0600 socket). It is never mounted into a sandbox. The adapter exports ROFS through an operator-owned read-only collection and registers its checked metadata with inner containerd; Docker lower content remains outside the writable checkpoint. Arbitrary sandbox host-path access is not authorized by this API.
@@ -65,10 +67,7 @@ in progress for a source sandbox at a time.
 
 For Firecracker, a timeout or cancellation ends the RPC wait but does not prove that an already-dispatched native snapshot has stopped. Firecracker cannot interrupt its memory-file write by observing an HTTP disconnect. The capture worker retains the per-source checkpoint reservation, maintenance admission, managed readers, output ownership and execution permit until the native call and cleanup actually finish; the VMM remains in its snapshot memory-charge group while that call is pending. A retry for the same source is rejected while the original capture is still owned. Cancellation before native dispatch skips the call. After dispatch the worker waits for the native reply, discards unsealed output and resumes a surviving source. Ordinary captures invalidate the incremental lineage and establish a Full base on the next checkpoint. For a sealed drive, a successful native Diff advances the disk epoch even after cancellation so the next capture can finish the pending merge. Sealed restores use private hard links to the immutable state and memory files even on a single mount. No canceled RPC acknowledges a durable checkpoint. An uninterruptible native or filesystem operation can outlive the RPC deadline, so callers must reconcile source state and must not treat cancellation as permission to reuse the source or output directory.
 
-`checkpoint_dir` must be absolute, must not be `/`, and must not contain
-symbolic links. Its parent must already exist. The leaf may be absent, in which
-case sandboxd creates it, or it may be an existing empty directory. sandboxd
-never overwrites a non-empty directory.
+Use a clean, absolute, non-root `checkpoint_dir` without symbolic links. Its parent must already exist. Sandboxd creates a missing leaf or accepts an existing empty directory. All runtimes reserve the output directory through capture and cleanup, including after RPC cancellation. Concurrent captures cannot use the same directory or an ancestor or descendant of a reserved directory. Restore also rejects overlap between its input and the target sandbox directory.
 
 The directory is the artifact boundary. Its contents are opaque and specific
 to the runtime that created them.
@@ -113,6 +112,22 @@ The server synchronizes every regular file and directory, including the capture 
 ## runsc child processes
 
 The restore observer records the sentry status immediately and continues to reap detached helpers until all descendants exit. When sandboxd runs as PID 1 it also uses the observer for ordinary runsc creates. Deploy a container init such as `tini` to reap unrelated orphans and handle abnormal observer termination. A cgroup is eligible for reuse only after the drain checks pass.
+
+## Firecracker operation concurrency
+
+`plugin.resource.firecracker_checkpoint_concurrency` bounds Firecracker checkpoints per sandboxd process. Omitted or zero means one, and explicit limits range from 1 through 1024. The cgroup v2 paused-writer budget remains in force. Raising the checkpoint limit can increase I/O pressure and pause times.
+
+The two restore settings in `[plugin.resource]` apply independently to hardware KVM and PVM. Omitting both retains the shared pool and legacy budget. Changing concurrency alone never opts into a smaller memory reservation.
+
+| `firecracker_restore_concurrency` | `firecracker_restore_memory_mode = "legacy"` (default) | `firecracker_restore_memory_mode = "private_file"` |
+| --- | --- | --- |
+| Omitted or `0` | Shared checkpoint pool, legacy budget | Shared checkpoint pool, smaller budget only for eligible restores |
+| `1` through `1024` | Separate fixed restore pool, legacy budget | Same fixed pool for all restores, smaller budget only for eligible restores |
+| `-1` | Automatic pool plus a checkpoint permit for every restore, legacy budget | Automatic pool, with a checkpoint permit and legacy budget also required for ineligible restores |
+
+The automatic pool uses the smaller of GOMAXPROCS and 128 at first use. It does not track subsequent CPU or memory pressure. Other values are rejected at startup. Permits cover manifest inspection through backend cleanup after filesystem, network and cgroup preparation. At most four readers decode v2 manifests concurrently. A manifest must be a regular file of at most 1 MiB, with no final symlink. The server uses one decoded manifest for admission and execution. Keep all input components immutable throughout restore and for as long as guests reference them.
+
+The server takes restore and any required checkpoint slots and reserves node capacity before taking the runtime recovery lock. For ordinary v2 overlays, it checks the requested or default disk limit and attempts a reflink in private staging storage. Unsupported reflinks use a separate process-wide permit for one full overlay copy at a time before recovery. Cancellation is checked between 256 KiB chunks. This bounds concurrent copy work, though dirty pages can outlive the permit. A queued Firecracker capture binds to the original instance generation. Delete can retire that generation while the capture waits. Reusing the ID then causes the old capture to fail before preparing output, changing cgroups or calling the runtime.
 
 ## runsc background restore
 
@@ -245,13 +260,13 @@ The budget uses `memory.max` across all writers, rather than reserving the logic
 
 Startup preserves a stricter finite limit. Setting or lowering a limit requires an unpopulated group whose remaining `memory.current` does not exceed the requested value; failed writes or mismatched readback reject the handler. A later omission of the option continues using an existing instance group and its limit, so a configuration edit cannot silently route writes around that limit. Increasing an existing hard cap or disabling it requires a separately controlled operator change after draining; restarting alone does not raise it. A capture refuses a missing or loosened budget before moving the VMM instead of recreating an unlimited group. Maintenance emptiness checks include both the historical group and the current instance group. Sandboxd does not delete either group or evict old checkpoints to install the policy.
 
-Restore does not use that paused-snapshot window and still reserves transient
-node memory, raises the target VMM cgroup limit, and retains the raised limit
-for the sandbox lifetime. cgroup v1 and hybrid deployments also retain the
-headroom fallback for checkpoint. None of these host accounting choices
-changes the guest memory size, which remains fixed by the microVM
-configuration. Operators must leave enough host capacity for VMM overhead,
-restores, and reclaimable checkpoint page cache.
+With `private_file` explicitly enabled on unified cgroup v2, a regular v2 RAM file with matching recorded backend and guest size can use Firecracker's private `File` mapping, including sealed and sealed read-only pins. Sandboxd verifies the prepared guest plus 64 MiB host limit and keeps it unchanged. The VMM joins this cgroup before loading the snapshot. The operation reserves 32 MiB of node capacity for temporary work such as launching the sealed helper and hashing components. The budget is an admission estimate. The normal capacity freshness, compatibility, digest, layout and sealed mapping checks still apply.
+
+All restores in `legacy` mode, legacy archives, untagged or unknown backends, size mismatches, virtio-fs `SharedFile` restores, cgroup v1 or hybrid restores and v1 or hybrid checkpoints retain the larger reservation of max(512 MiB, 1.5 × normal host limit) and retain the expanded host limit. No userfaultfd backend is selected by this adapter. New backends must qualify explicitly for the smaller budget.
+
+Ordinary File and sealed writable-pin restores rely on the VMM's private mapping contract. The sealed read-only path additionally checks the actual private mapping against the pinned file before resume. The 64 MiB allowance must cover VMM overhead, KVM charges and page tables for the guest lifetime. For example, a fully touched 64 GiB mapping backed by 4 KiB pages can require about 128 MiB just for 8-byte leaf page table entries. Validate large guests, immediate copy-on-write bursts, co-tenants and shared storage at the intended concurrency before opting in. Monitor child and ancestor `memory.events` and leave room for existing tenants. To roll back for future restores, set `firecracker_restore_memory_mode = "legacy"` and `firecracker_restore_concurrency = 0` and restart sandboxd. Existing VM limits are unchanged.
+
+The scheduler accounts for ordinary sandbox requests. Sandboxd updates the individual cgroup before restore and subtracts transient reservations from advertised capacity. This does not reserve physical RAM for each guest. Budget the common ancestor for concurrent private writes, distinct working sets, page cache and helpers. A fan-out of readers sharing clean pages can use much less memory than independent guests or a fan-out of writers.
 
 A successful checkpoint therefore means the generation is logically complete
 and available for restore; it does **not** promise immediate power-loss
@@ -503,6 +518,8 @@ sandboxd only cleans partial checkpoint output: it removes a leaf directory it
 created, or empties a caller-provided leaf directory while preserving it.
 
 ## Delete waiting and incomplete shutdown
+
+Firecracker's `plugin.runtime.firecracker.shutdown_grace_period_ms` is a separate per-VMM wait after the best-effort guest shutdown request and before host signal escalation. Zero preserves 2000ms. Positive values are 1 through 10000ms. Shorter waits can improve disposal latency while interrupting guest shutdown sooner, and do not guarantee additional filesystem synchronization. This setting does not change shared cleanup-worker ownership or the RPC budgets below. If the owned VMM remains alive after escalation, or virtio-fs cleanup fails, deletion returns an error and retains runtime records and backing resources for retry. The PVM variant uses `plugin.runtime.firecracker_pvm.shutdown_grace_period_ms`.
 
 Deleting a sandbox, including a checkpoint source or restored target, uses the normal `Delete` RPC. Calls for the same sandbox share one cleanup worker. Each RPC waiter has a default 60-second budget, including waiting for runtime deletion and synchronous host cleanup; an earlier caller deadline or cancellation ends that caller's wait sooner. Caller cancellation does not cancel the shared worker or another waiter. The worker has its own default 60-second context budget, independent of the caller. Each runtime deletion attempt is limited to 30 seconds within that worker budget; after a runtime deadline, an allocated cgroup may be drained before one retry. Joining an existing worker does not restart it or extend its context deadline.
 

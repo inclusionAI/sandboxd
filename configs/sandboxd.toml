@@ -38,6 +38,17 @@ dns_proxy_per_sandbox_concurrency_limit = 16
 [plugin.resource]
 # Optional cgroup v2 native snapshot-cache cap in page-aligned bytes; see doc/checkpoint-restore.md.
 firecracker_checkpoint_memory_max_bytes = 0
+# Zero uses one checkpoint slot. Positive values allow 1..1024 operations.
+# firecracker_checkpoint_concurrency = 0
+# Omit or use 0 to share checkpoint slots. Set 1..1024 for a separate pool.
+# -1 sizes that pool at first use to min(GOMAXPROCS, 128). Conservative
+# restores also take a checkpoint slot in this automatic mode.
+# firecracker_restore_concurrency = 0
+# Independent of slots, legacy (default) retains the 1.5x reservation
+# (minimum 512 MiB) and expanded host limit. Opt in to "private_file" only
+# after sizing node headroom and guest private writes for KVM or PVM.
+# Eligible v2 File restores then keep guest + 64 MiB and reserve 32 MiB.
+# firecracker_restore_memory_mode = "legacy"
 # EXPERIMENTAL/DEBUG ONLY. Set true when /sys/fs/cgroup is read-only.
 # Sandboxes then inherit the sandboxd process cgroup, and per-sandbox CPU,
 # memory, and pids limits are not enforced. Only runsc is available.

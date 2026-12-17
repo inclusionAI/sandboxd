@@ -158,6 +158,16 @@ func (api *firecrackerAPI) createSnapshotNative(ctx context.Context, statePath, 
 	return api.put(context.WithoutCancel(ctx), "/snapshot/create", body)
 }
 
+// Keep admission and the wire request on the same backend selection.
+const privateFileBackend = "File"
+
+func snapshotMemoryBackend(virtioFS bool) string {
+	if virtioFS {
+		return "SharedFile"
+	}
+	return privateFileBackend
+}
+
 func (api *firecrackerAPI) loadSnapshot(
 	ctx context.Context,
 	statePath,
@@ -172,15 +182,12 @@ func (api *firecrackerAPI) loadSnapshot(
 }
 func (api *firecrackerAPI) loadSnapshotRunning(ctx context.Context, statePath, memoryPath, liveMemoryPath, tapName, vsockPath, virtioFSSocketPath, virtioFSStatePath string, resume bool) error {
 	backend := map[string]string{
-		"backend_type": "File",
+		"backend_type": snapshotMemoryBackend(virtioFSSocketPath != ""),
 		"backend_path": memoryPath,
 	}
 	if virtioFSSocketPath != "" {
-		backend = map[string]string{
-			"backend_type": "SharedFile",
-			"backend_path": liveMemoryPath,
-			"source_path":  memoryPath,
-		}
+		backend["backend_path"] = liveMemoryPath
+		backend["source_path"] = memoryPath
 	}
 	body := map[string]any{
 		"snapshot_path":     statePath,

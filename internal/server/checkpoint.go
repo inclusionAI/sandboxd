@@ -21,12 +21,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -54,12 +56,19 @@ func (h *sandboxService) Checkpoint(
 	ctx context.Context,
 	request *runtime.CheckpointRequest,
 ) (*runtime.CheckpointResponse, error) {
-	if request != nil && request.ID != "" && request.TimeoutSeconds > 0 && h.sandboxManager != nil {
-		if sandbox, err := h.sandboxManager.Get(request.ID); err == nil && sandbox.Metadata != nil && config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
-			return waitForFirecrackerCapture(ctx, request, h.checkpoint)
+	if request != nil && strings.TrimSpace(request.ID) != "" && request.TimeoutSeconds > 0 && h.sandboxManager != nil {
+		source, err := h.sandboxManager.Get(request.ID)
+		if err != nil {
+			return nil, errord.ToGRPC(err)
 		}
+		if source.Metadata != nil && config.IsFirecrackerFamily(source.Metadata.RuntimeHandler) {
+			return waitForFirecrackerCapture(ctx, request, func(ctx context.Context, owned *runtime.CheckpointRequest) (*runtime.CheckpointResponse, error) {
+				return h.checkpoint(ctx, owned, source)
+			})
+		}
+		return h.checkpoint(ctx, request, source)
 	}
-	return h.checkpoint(ctx, request)
+	return h.checkpoint(ctx, request, nil)
 }
 
 // A caller deadline ends the RPC wait, not ownership of a native snapshot that
@@ -97,6 +106,7 @@ func waitForFirecrackerCapture(
 func (h *sandboxService) checkpoint(
 	ctx context.Context,
 	request *runtime.CheckpointRequest,
+	sandbox *sandbox.Sandbox,
 ) (*runtime.CheckpointResponse, error) {
 	if h.rebootGate != nil {
 		if !h.rebootGate.enter() {
@@ -118,9 +128,8 @@ func (h *sandboxService) checkpoint(
 		)
 	}
 
-	sandbox, err := h.sandboxManager.Get(request.ID)
-	if err != nil {
-		return nil, errord.ToGRPC(err)
+	if sandbox == nil {
+		return nil, errord.ToGRPC(errord.ErrNotFound)
 	}
 	if sandbox.Metadata == nil || sandbox.Metadata.RuntimeHandler == "" {
 		return nil, errord.ToGRPCf(
@@ -149,18 +158,28 @@ func (h *sandboxService) checkpoint(
 			sandbox.Metadata.RuntimeHandler,
 		)
 	}
-	reservedDirectory := ""
-	if sandbox.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
-		if err := h.validateRunscCheckpointPath(request.CheckpointDir); err != nil {
-			return nil, errord.ToGRPC(err)
-		}
-		reservedDirectory = request.CheckpointDir
-	}
-	if err := h.beginCheckpoint(request.ID, reservedDirectory); err != nil {
+	if err := h.beginCheckpoint(request.ID, request.CheckpointDir); err != nil {
 		return nil, errord.ToGRPC(err)
 	}
 	defer h.finishCheckpoint(request.ID)
 
+	checkpointCtx, cancel := context.WithTimeout(
+		ctx,
+		time.Duration(request.TimeoutSeconds)*time.Second,
+	)
+	defer cancel()
+
+	// Never pin the generation while waiting for a permit. Delete can retire
+	// the queued source and a Restore may publish a new object under this ID.
+	releaseCapture := func() {}
+	if config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
+		release, err := h.acquireCaptureGeneration(checkpointCtx, request.ID, sandbox)
+		if err != nil {
+			return nil, errord.ToGRPC(err)
+		}
+		releaseCapture = sync.OnceFunc(release)
+		defer releaseCapture()
+	}
 	directory, err := prepareCheckpointOutputDirectory(request.CheckpointDir)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
@@ -171,11 +190,6 @@ func (h *sandboxService) checkpoint(
 	}
 	defer releaseManagedCapture()
 
-	checkpointCtx, cancel := context.WithTimeout(
-		ctx,
-		time.Duration(request.TimeoutSeconds)*time.Second,
-	)
-	defer cancel()
 	cgroupPath := ""
 	var resources *runtime.LinuxSandboxResources
 	if config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
@@ -207,7 +221,6 @@ func (h *sandboxService) checkpoint(
 		cgroupPath,
 		resources,
 		handler,
-		true,
 		func() error {
 			return checkpointHandler.Checkpoint(checkpointCtx, svc.CheckpointConfig{
 				ID:           request.ID,
@@ -220,6 +233,7 @@ func (h *sandboxService) checkpoint(
 			})
 		},
 	)
+	releaseCapture()
 	stopPending := errors.Is(captureErr, svc.ErrCheckpointSourceStopPending)
 	if captureErr != nil && !stopPending {
 		if checkpointCtx.Err() != nil {
@@ -418,17 +432,16 @@ func checkpointGuestMemoryResources(
 	return resources
 }
 
-// Reserve the sandbox and, for runsc, its output path before directory preparation.
+// Reserve the sandbox and its output path before directory preparation.
 // Keep the reservation through failure cleanup, which owns everything written
 // into that directory. Disjoint checkpoints do not hold this mutex while running.
 func (h *sandboxService) beginCheckpoint(id, directory string) error {
-	clean := ""
-	if directory != "" {
-		var err error
-		clean, err = validateCheckpointPath(directory, false)
-		if err != nil {
-			return err
-		}
+	if filepath.Clean(directory) != directory || strings.ContainsRune(directory, 0) {
+		return fmt.Errorf("checkpoint directory must be clean: %w", errord.ErrInvalidArgument)
+	}
+	clean, err := validateCheckpointPath(directory, false)
+	if err != nil {
+		return err
 	}
 	h.checkpointMu.Lock()
 	defer h.checkpointMu.Unlock()
@@ -437,9 +450,6 @@ func (h *sandboxService) beginCheckpoint(id, directory string) error {
 	}
 	separator := string(filepath.Separator)
 	for _, active := range h.checkpointing {
-		if clean == "" || active == "" {
-			continue
-		}
 		if clean == active || strings.HasPrefix(clean, active+separator) || strings.HasPrefix(active, clean+separator) {
 			return fmt.Errorf("checkpoint directory %s overlaps directory %s already in use: %w", clean, active, errord.ErrFailedPrecondition)
 		}

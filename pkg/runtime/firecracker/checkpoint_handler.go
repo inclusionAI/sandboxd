@@ -828,6 +828,7 @@ func instantiateFirecrackerCheckpoint(
 	artifact *firecrackerCheckpointArtifact,
 	digests *checkpointDigestCache,
 	checkpointDir, stateDir, overlayPath string,
+	diskLimit uint64,
 ) (firecrackerCheckpointFiles, int64, error) {
 	files := firecrackerCheckpointFiles{Overlay: overlayPath}
 	switch artifact.Layout {
@@ -862,7 +863,7 @@ func instantiateFirecrackerCheckpoint(
 		// The cloned overlay is a live runtime file, not a durable artifact.
 		// FICLONE makes it immediately usable by Firecracker; syncing here can
 		// force unrelated deferred checkpoint writeback onto restore latency.
-		if _, err := cloneFileNoSync(artifact.Files.Overlay, files.Overlay); err != nil {
+		if err := cloneRestoreOverlay(ctx, artifact.Files.Overlay, files.Overlay, diskLimit); err != nil {
 			return files, 0, fmt.Errorf("instantiate Firecracker writable layer: %w", err)
 		}
 		if err := checkRestoredMemorySize(artifact.Manifest.MemorySize); err != nil {
@@ -884,23 +885,59 @@ func checkRestoredMemorySize(memorySize int64) error {
 	return nil
 }
 
-func (handler *Handler) Restore(
+func (handler *Handler) Restore(ctx context.Context, startConfig runtimecore.StartConfig) error {
+	return handler.RestoreWithMemoryAdmission(ctx, startConfig, nil)
+}
+
+// RestoreWithMemoryAdmission classifies one bounded, immutable manifest
+// snapshot. Admission and overlay copy permits precede recovery(ID). Never
+// re-open the manifest or switch memory backends after admission.
+func (handler *Handler) RestoreWithMemoryAdmission(
 	ctx context.Context,
 	startConfig runtimecore.StartConfig,
+	admit func(fallbackReason string, restore func() error) error,
+) error {
+	artifact, err := openFirecrackerCheckpoint(ctx, startConfig.CheckpointDir)
+	if err != nil {
+		return fmt.Errorf("open Firecracker restore input %s: %w", startConfig.CheckpointDir, err)
+	}
+	restore := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return handler.restoreArtifact(ctx, startConfig, artifact, time.Now())
+	}
+	if admit != nil {
+		return admit(handler.privateFileFallback(artifact, startConfig), restore)
+	}
+	return restore()
+}
+
+// Both hardware KVM and PVM use the same File backend and compatibility gates.
+func (handler *Handler) privateFileFallback(a *firecrackerCheckpointArtifact, cfg runtimecore.StartConfig) string {
+	switch {
+	case a.Layout != firecrackerCheckpointLayoutV2Directory || a.Manifest == nil:
+		return "archive"
+	case a.Manifest.Compat == nil || a.Manifest.Compat.Backend != handler.kvmBackend ||
+		(handler.kvmBackend != KvmBackendHardware && handler.kvmBackend != KvmBackendPVM):
+		return "unverified_backend"
+	case snapshotMemoryBackend(a.Manifest.VirtioFS) != privateFileBackend:
+		return "shared_memory_backend"
+	case cfg.DisableCgroup || cfg.CgroupPath == "":
+		return "unmanaged_cgroup"
+	case cfg.Resources == nil || checkRestoredMemorySize(a.Manifest.MemorySize) != nil || a.Manifest.MemorySize != cfg.Resources.MemoryLimitInBytes:
+		return "guest_size"
+	default:
+		return ""
+	}
+}
+
+func (handler *Handler) restoreArtifact(
+	ctx context.Context,
+	startConfig runtimecore.StartConfig,
+	artifact *firecrackerCheckpointArtifact,
+	tStarted time.Time,
 ) (retErr error) {
-	unlock, err := handler.recovery.Acquire(ctx, startConfig.ID)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	tStarted := time.Now()
-	artifact, err := openFirecrackerCheckpoint(startConfig.CheckpointDir)
-	if err != nil {
-		return fmt.Errorf(
-			"open Firecracker checkpoint %s: %w",
-			startConfig.CheckpointDir, err,
-		)
-	}
 	if artifact.Manifest != nil && artifact.Manifest.VirtioFS &&
 		!handler.virtioFSEnabled {
 		return errors.New(
@@ -924,6 +961,39 @@ func (handler *Handler) Restore(
 	}
 	if startConfig.Network == nil || startConfig.Network.Interface == nil {
 		return errors.New("Firecracker requires a cached TAP network")
+	}
+	diskLimit := startConfig.WritableLayerLimitBytes
+	if diskLimit == 0 {
+		diskLimit = handler.defaultDisk
+	}
+	v2 := artifact.Layout == firecrackerCheckpointLayoutV2Directory
+	sealed := handler.sealedHelper != "" && v2 && !artifact.Manifest.VirtioFS
+	var checkpointFiles firecrackerCheckpointFiles
+	var memorySize int64
+	if v2 && !sealed {
+		// A private sibling lets us try FICLONE and, only if necessary, wait
+		// for the copy permit without publishing any state under the target ID.
+		staging, err := os.MkdirTemp(handler.storageRoot, ".restore-")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := os.RemoveAll(staging); err != nil {
+				logrus.WithError(err).Warn("clean restore overlay staging")
+			}
+		}()
+		checkpointFiles, memorySize, err = instantiateFirecrackerCheckpoint(ctx, artifact, &handler.digestCache, startConfig.CheckpointDir, "", filepath.Join(staging, "overlay.ext4"), diskLimit)
+		if err != nil {
+			return err
+		}
+	}
+	unlock, err := handler.recovery.Acquire(ctx, startConfig.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	handler.mu.RLock()
 	_, alreadyRunning := handler.instances[startConfig.ID]
@@ -1037,10 +1107,7 @@ func (handler *Handler) Restore(
 	// memory into sandbox-owned shared live storage, while other restores map
 	// it privately. The writable layer is always sandbox-owned.
 	tPrepared := time.Now()
-	sealed := handler.sealedHelper != "" && artifact.Layout == firecrackerCheckpointLayoutV2Directory && !checkpointHasVirtioFS
-	var checkpointFiles firecrackerCheckpointFiles
 	var readonlyMemory *os.File
-	var memorySize int64
 	if sealed {
 		defer func() {
 			if !keepStorage {
@@ -1051,10 +1118,6 @@ func (handler *Handler) Restore(
 				}
 			}
 		}()
-		diskLimit := startConfig.WritableLayerLimitBytes
-		if diskLimit == 0 {
-			diskLimit = handler.defaultDisk
-		}
 		var source *os.File
 		if handler.sealedReadonlyScratch != "" {
 			source, err = openSealedSource(artifact.Files.Memory)
@@ -1083,6 +1146,12 @@ func (handler *Handler) Restore(
 				return err
 			}
 		}
+	} else if v2 {
+		destination := filepath.Join(storageDir, "overlay.ext4")
+		if err := os.Rename(checkpointFiles.Overlay, destination); err != nil {
+			return err
+		}
+		checkpointFiles.Overlay = destination
 	} else {
 		checkpointFiles, memorySize, err = instantiateFirecrackerCheckpoint(
 			ctx,
@@ -1090,7 +1159,7 @@ func (handler *Handler) Restore(
 			&handler.digestCache,
 			startConfig.CheckpointDir,
 			stateDir,
-			filepath.Join(storageDir, "overlay.ext4"),
+			filepath.Join(storageDir, "overlay.ext4"), diskLimit,
 		)
 	}
 	if err != nil {
@@ -1143,9 +1212,11 @@ func (handler *Handler) Restore(
 	command.Stdout = stdout
 	command.Stderr = stderr
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	tSpawnBegin := time.Now()
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("start Firecracker restore VMM: %w", err)
 	}
+	tSpawned := time.Now()
 	restoredVcpus := uint32(0)
 	if artifact.Manifest != nil && artifact.Manifest.Compat != nil {
 		compat := artifact.Manifest.Compat
@@ -1192,9 +1263,11 @@ func (handler *Handler) Restore(
 	if err := attachFirecrackerProcess(startConfig.CgroupPath, command.Process.Pid); err != nil {
 		return fmt.Errorf("attach restored Firecracker to cgroup: %w", err)
 	}
+	tAttached := time.Now()
 	if err := handler.persistInstance(instance); err != nil {
 		return err
 	}
+	tPersistedBeforeAPI := time.Now()
 
 	startupCtx, stopWatching := firecrackerStartupContext(ctx, instance.vmmExit)
 	defer stopWatching()
@@ -1246,6 +1319,7 @@ func (handler *Handler) Restore(
 	if err := waitForFirecrackerAgent(agentCtx, vsockPath); err != nil {
 		return err
 	}
+	tAgentReady := time.Now()
 	if err := requestFirecrackerAgent(
 		agentCtx,
 		vsockPath,
@@ -1254,6 +1328,7 @@ func (handler *Handler) Restore(
 	); err != nil {
 		return fmt.Errorf("configure restored Firecracker network: %w", err)
 	}
+	tNetworkReady := time.Now()
 	if err := requestFirecrackerAgent(
 		agentCtx,
 		vsockPath,
@@ -1266,6 +1341,7 @@ func (handler *Handler) Restore(
 	); err != nil {
 		return fmt.Errorf("release restored Firecracker sandbox: %w", err)
 	}
+	tReleased := time.Now()
 	instance.markConfigured()
 	// A restored Firecracker diffs against the memory file it loaded, so the
 	// sandbox-owned base adopts that image and the next checkpoint runs as a
@@ -1283,7 +1359,18 @@ func (handler *Handler) Restore(
 	keepRuntimeArtifacts = true
 	phaseMS := func(from, to time.Time) int64 { return to.Sub(from).Milliseconds() }
 	tEnd := time.Now()
-	logrus.Infof(
+	logrus.WithFields(logrus.Fields{
+		"restore_started_unix_ns": tStarted.UnixNano(),
+		"spawn_us":                tSpawned.Sub(tSpawnBegin).Microseconds(),
+		"register_attach_us":      tAttached.Sub(tSpawned).Microseconds(),
+		"persist_before_api_us":   tPersistedBeforeAPI.Sub(tAttached).Microseconds(),
+		"api_wait_us":             tReady.Sub(tPersistedBeforeAPI).Microseconds(),
+		"snapshot_load_us":        tLoaded.Sub(tReady).Microseconds(),
+		"agent_wait_us":           tAgentReady.Sub(tLoaded).Microseconds(),
+		"guest_network_us":        tNetworkReady.Sub(tAgentReady).Microseconds(),
+		"guest_release_us":        tReleased.Sub(tNetworkReady).Microseconds(),
+		"finalize_us":             tEnd.Sub(tReleased).Microseconds(),
+	}).Infof(
 		"firecracker: restored sandbox %s pid=%d "+
 			"phases: open=%dms prepare=%dms instantiate=%dms vmm_ready=%dms "+
 			"load=%dms agent=%dms total=%dms",
