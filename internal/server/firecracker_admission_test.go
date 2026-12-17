@@ -14,6 +14,7 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/inclusionAI/sandboxd/pkg/runtime/firecracker"
 	"github.com/stretchr/testify/require"
@@ -164,7 +165,7 @@ func TestFirecrackerRestoreAdmissionCleanup(t *testing.T) {
 		done := make(chan error, 1)
 		var stats firecrackerRestoreStats
 		go func() {
-			done <- h.withFirecrackerRestoreMemory(ctx, config.RuntimeNameFirecracker, cfg, fc, fc, &stats)
+			done <- h.withFirecrackerRestoreMemory(ctx, config.RuntimeNameFirecracker, cfg, fc, fc, &stats, cgroupmanager.Lease{})
 		}()
 		synctest.Wait()
 		require.Equal(t, "checkpoint_slot", stats.stage)

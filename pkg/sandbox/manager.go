@@ -569,7 +569,7 @@ func (m *Manager) waitRuntimeOrOOM(ctx context.Context, id, cgroupName string, o
 	case r := <-done:
 		// Wait and the kernel notification can become ready together. The
 		// OOM path must drain survivors whichever select case wins.
-		if oomEvent != nil && m.oomKilled(id, cgroupName) {
+		if oomEvent != nil && m.oomKilled(id, cgroupName, oomEvent) {
 			exit, err, oom := finishOOM()
 			if !errors.Is(err, cgroupmanager.ErrStaleOOMLease) {
 				return exit, err, oom
@@ -608,11 +608,11 @@ func (m *Manager) subscribeOOM(sb *Sandbox) <-chan struct{} {
 	return event
 }
 
-func (m *Manager) oomKilled(sandboxID, cgroupName string) bool {
+func (m *Manager) oomKilled(sandboxID, cgroupName string, event <-chan struct{}) bool {
 	if m.cgroupMgr == nil || cgroupName == "" {
 		return false
 	}
-	killed, err := m.cgroupMgr.OOMKilled(cgroupName)
+	killed, err := m.cgroupMgr.OOMKilledFor(cgroupName, event)
 	if err != nil {
 		logrus.Warnf(
 			"oom monitor: read cgroup %s flag for %s failed: %v",

@@ -15,6 +15,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -54,7 +55,7 @@ func TestPrepareRequiredStartResourcesReturnsErrorInDeclaredOrder(t *testing.T) 
 	resultCh := make(chan error, 1)
 
 	go func() {
-		_, err := prepareRequiredStartResources(
+		_, err := prepareRequiredStartResources(context.Background(),
 			"sandbox-id",
 			[]string{"first", "second"},
 			func(name string, _ *cgroupmanager.Lease) (string, *networkmanager.NetResource, error) {
@@ -83,7 +84,7 @@ func TestPrepareRequiredStartResourcesRollsBackSuccessfulAllocations(t *testing.
 	allocated := make(map[string]struct{})
 	var released sandbox.OccupiedResource
 
-	resources, err := prepareRequiredStartResources(
+	resources, err := prepareRequiredStartResources(context.Background(),
 		"sandbox-id",
 		[]string{"successful", "broken"},
 		func(name string, _ *cgroupmanager.Lease) (string, *networkmanager.NetResource, error) {
@@ -125,4 +126,61 @@ func TestOnlyRegisteredOwnerCanActOnNetworkLease(t *testing.T) {
 	require.NoError(t, m.withLease("sbox-b", legacy, endpointPool.Deactivate))
 	require.NoError(t, m.withLease("sbox-b", issued, endpointPool.Deactivate))
 	require.Equal(t, 2, tap.calls)
+}
+
+func TestPoolCancelAfterCheckout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lease := cgroupmanager.Lease{OwnerID: "sbox-a", Serial: 7}
+	calls := 0
+	r, err := prepareRequiredStartResources(ctx, lease.OwnerID, []string{config.ResourceNameCgroup}, func(name string, out *cgroupmanager.Lease) (string, *networkmanager.NetResource, error) {
+		*out = lease
+		cancel()
+		return "/sandbox/a", nil, nil
+	}, func(r sandbox.OccupiedResource) error {
+		calls++
+		require.Equal(t, lease, r.CgroupLease)
+		require.Equal(t, "/sandbox/a", r.Resources[config.ResourceNameCgroup])
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, r)
+	require.Equal(t, 1, calls)
+}
+
+func TestPoolUnpublishedStartDropsFailedRelease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failure := errors.New("retirement store unavailable")
+	pool := &v1CheckpointPool{path: "/sandbox/a"}
+	var released cgroupmanager.Lease
+	calls := 0
+	r, err := prepareRequiredStartResources(ctx, "sbox-a", []string{config.ResourceNameCgroup},
+		func(_ string, out *cgroupmanager.Lease) (string, *networkmanager.NetResource, error) {
+			path, lease, err := pool.AllocateFor("sbox-a")
+			*out = lease
+			cancel()
+			return path, nil, err
+		}, func(r sandbox.OccupiedResource) error {
+			calls++
+			released = r.CgroupLease
+			require.Equal(t, pool.path, r.Resources[config.ResourceNameCgroup])
+			return failure
+		})
+	require.Nil(t, r)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, calls)
+	require.Equal(t, pool.active, released)
+}
+
+func TestCgroupPoolDecode(t *testing.T) {
+	const prefix = "[plugin.resource]\ncgroup_cache_size = 16\nmax_instance_num = 8\n"
+	for _, bad := range []string{"cgroup_prewarm_size = -1", "cgroup_prewarm_size = 17", "cgroup_create_concurrency = 33", "cgroup_refill_low_watermark = 9"} {
+		_, err := decodeSandboxConfig([]byte(prefix + bad))
+		require.Error(t, err)
+	}
+	c, err := decodeSandboxConfig([]byte(prefix + "cgroup_prewarm_size = 0"))
+	require.NoError(t, err)
+	require.NotNil(t, c.CgroupPrewarmSize)
+	require.Zero(t, *c.CgroupPrewarmSize)
 }

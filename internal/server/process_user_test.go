@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -61,7 +62,7 @@ func TestRestoreReceivesCallerConfiguredUser(t *testing.T) {
 	user, err := resolveProcessUser(&runtime.ProcessUser{Uid: 1000, Gid: 1001})
 	require.NoError(t, err)
 	directory := t.TempDir()
-	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", svc.StartConfig{ID: "sbox-restore-user", CheckpointDir: directory, ProcessUser: user}))
+	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", svc.StartConfig{ID: "sbox-restore-user", CheckpointDir: directory, ProcessUser: user}, cgroupmanager.Lease{}))
 	require.Len(t, handler.restores, 1)
 	require.Equal(t, &svc.User{UID: 1000, GID: 1001}, handler.restores[0].ProcessUser)
 }

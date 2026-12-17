@@ -58,6 +58,18 @@ func PublishedLeases(root string) ([]cgroupmanager.PublishedLease, map[string]st
 		}
 		data, err := os.ReadFile(filepath.Join(root, id, config.SandboxMetaFile))
 		if errors.Is(err, os.ErrNotExist) {
+			// An interrupted publication cannot confer teardown authority.
+			// Preserve any identifiable child and the serial high-water mark.
+			r, readErr := loadOccupiedResources(root, id)
+			if errors.Is(readErr, os.ErrNotExist) {
+				if _, statErr := os.Lstat(filepath.Join(root, id, cgroupLeaseFile)); !errors.Is(statErr, os.ErrNotExist) {
+					return nil, nil, fmt.Errorf("cannot verify unpublished cgroup lease for %s", id)
+				}
+			} else if readErr != nil {
+				return nil, nil, readErr
+			} else if path := r.Resources[config.ResourceNameCgroup]; path != "" {
+				leases = append(leases, cgroupmanager.PublishedLease{Path: path, Lease: cgroupmanager.Lease{Serial: r.CgroupLease.Serial}})
+			}
 			continue
 		}
 		if err != nil {

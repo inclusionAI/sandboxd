@@ -43,8 +43,8 @@ type v1OOMWatcher struct {
 	byName map[string]*v1OOMEntry
 	byFD   map[int]*v1OOMEntry
 
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	watchLifetime
+	wg sync.WaitGroup
 }
 
 func newV1OOMWatcher() (*v1OOMWatcher, error) {
@@ -77,7 +77,11 @@ func newV1OOMWatcher() (*v1OOMWatcher, error) {
 	return watcher, nil
 }
 
+func (w *v1OOMWatcher) AddFresh(name string) error { return w.Add(name) }
+
 func (w *v1OOMWatcher) Add(name string) error {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	if w.closed.Load() {
 		return errors.New("cgroup v1 OOM watcher is closed")
 	}
@@ -123,6 +127,8 @@ func (w *v1OOMWatcher) addFD(name string, fd int) error {
 }
 
 func (w *v1OOMWatcher) Remove(name string) {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	w.mu.Lock()
 	entry, exists := w.byName[name]
 	if exists {
@@ -142,6 +148,8 @@ func (w *v1OOMWatcher) Remove(name string) {
 }
 
 func (w *v1OOMWatcher) Reset(name string) error {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	entry, err := w.entry(name)
 	if err != nil {
 		return err
@@ -161,6 +169,8 @@ func (w *v1OOMWatcher) Reset(name string) error {
 }
 
 func (w *v1OOMWatcher) OOMKilled(name string) (bool, error) {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	entry, err := w.entry(name)
 	if err != nil {
 		return false, err
@@ -193,12 +203,13 @@ func (w *v1OOMWatcher) entry(name string) (*v1OOMEntry, error) {
 func (w *v1OOMWatcher) run() {
 	defer w.wg.Done()
 	events := make([]unix.EpollEvent, 64)
-	for {
-		count, err := unix.EpollWait(w.epollFD, events, -1)
+	for !w.closed.Load() {
+		count, err := unix.EpollWait(w.epollFD, events, 1000)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
 		if err != nil {
+			w.fail(err)
 			return
 		}
 		for _, event := range events[:count] {
@@ -215,7 +226,9 @@ func (w *v1OOMWatcher) run() {
 			entry.mu.Lock()
 			if !entry.removed {
 				triggered, readErr := drainEventFD(entry.fd)
-				if readErr == nil && triggered {
+				if readErr != nil {
+					w.fail(readErr)
+				} else if triggered {
 					entry.markOOM()
 				}
 			}
@@ -225,10 +238,12 @@ func (w *v1OOMWatcher) run() {
 }
 
 func (w *v1OOMWatcher) Close() error {
-	if !w.closed.CompareAndSwap(false, true) {
-		return nil
+	w.life.Lock()
+	defer w.life.Unlock()
+	if w.closed.Swap(true) {
+		return w.closeErr
 	}
-	wakeEventFD(w.wakeFD)
+	wakeErr := wakeEventFD(w.wakeFD)
 	w.wg.Wait()
 
 	w.mu.Lock()
@@ -245,8 +260,8 @@ func (w *v1OOMWatcher) Close() error {
 		_ = unix.Close(entry.fd)
 		entry.mu.Unlock()
 	}
-	_ = unix.Close(w.wakeFD)
-	return unix.Close(w.epollFD)
+	w.closeErr = errors.Join(wakeErr, unix.Close(w.wakeFD), unix.Close(w.epollFD))
+	return w.closeErr
 }
 
 func drainEventFD(fd int) (bool, error) {
@@ -276,6 +291,8 @@ func (e *v1OOMEntry) markOOM() {
 }
 
 func (w *v1OOMWatcher) OOMEvent(name string) (<-chan struct{}, error) {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	e, err := w.entry(name)
 	if err != nil {
 		return nil, err
@@ -289,6 +306,8 @@ func (w *v1OOMWatcher) OOMEvent(name string) (<-chan struct{}, error) {
 }
 
 func (w *v1OOMWatcher) killOnOOM(name string, event <-chan struct{}, kill func() error) error {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	e, err := w.entry(name)
 	if err != nil {
 		return err
@@ -301,8 +320,18 @@ func (w *v1OOMWatcher) killOnOOM(name string, event <-chan struct{}, kill func()
 	return kill()
 }
 
-func wakeEventFD(fd int) {
+func wakeEventFD(fd int) error { return writeWake(fd, unix.Write) }
+func writeWake(fd int, write func(int, []byte) (int, error)) error {
 	var buffer [8]byte
 	binary.NativeEndian.PutUint64(buffer[:], 1)
-	_, _ = unix.Write(fd, buffer[:])
+	for {
+		_, err := write(fd, buffer[:])
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EAGAIN) {
+			return nil
+		}
+		return err
+	}
 }

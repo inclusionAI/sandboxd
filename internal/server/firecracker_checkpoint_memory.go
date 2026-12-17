@@ -159,7 +159,7 @@ type firecrackerRestoreStats struct {
 
 func (h *sandboxService) withFirecrackerRestoreMemory(
 	ctx context.Context, runtimeName string, cfg svc.StartConfig, handler svc.Handler,
-	checkpoint svc.CheckpointHandler, stats *firecrackerRestoreStats,
+	checkpoint svc.CheckpointHandler, stats *firecrackerRestoreStats, lease cgroupmanager.Lease,
 ) error {
 	if !config.IsFirecrackerFamily(runtimeName) {
 		return checkpoint.Restore(ctx, cfg)
@@ -175,7 +175,7 @@ func (h *sandboxService) withFirecrackerRestoreMemory(
 		}
 		return admit("unknown_handler", func() error { return checkpoint.Restore(ctx, cfg) })
 	}
-	return h.admitFirecrackerRestore(ctx, cfg, handler, stats, h.firecrackerMemory(), preflight)
+	return h.admitFirecrackerRestore(ctx, cfg, handler, stats, h.firecrackerMemory(lease), preflight)
 }
 
 func (h *sandboxService) admitFirecrackerRestore(
@@ -243,11 +243,13 @@ type firecrackerMemory struct {
 	reserve   func(string, int64) (func(), bool)
 }
 
-func (h *sandboxService) firecrackerMemory() firecrackerMemory {
+func (h *sandboxService) firecrackerMemory(lease cgroupmanager.Lease) firecrackerMemory {
 	var m firecrackerMemory
 	if h.cgroupMgr != nil {
-		m.readLimit = h.cgroupMgr.ReadMemoryLimit
-		m.prepare = h.cgroupMgr.Prepare
+		m.readLimit = func(path string) (int64, error) { return h.cgroupMgr.ReadMemoryLimitForLease(path, lease) }
+		m.prepare = func(path string, r *runtime.LinuxSandboxResources) error {
+			return h.cgroupMgr.PrepareForLease(path, lease, r)
+		}
 	}
 	if h.resourceMod != nil {
 		m.reserve = h.resourceMod.ReserveTransientMemory

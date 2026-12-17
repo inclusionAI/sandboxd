@@ -15,11 +15,13 @@
 package cgroupmanager
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
@@ -27,6 +29,7 @@ import (
 	"github.com/containerd/cgroups/v3"
 	"github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -36,6 +39,11 @@ const (
 
 type cgroupV2 struct {
 	mountpoint string
+	prepared   os.FileInfo
+	// A name stays reserved through the last GC attempt. Bind rollback
+	// to the inode seen at mkdir (or initial inventory), never at dequeue.
+	leaves   sync.Map // name -> v2Leaf
+	unlinkat func(int, string, int) error
 }
 
 func (*cgroupV2) mode() cgroups.CGMode { return cgroups.Unified }
@@ -45,7 +53,18 @@ func (o *cgroupV2) prepareRoot(root string, pidsMax int64) error {
 	if pidsMax > 0 {
 		required = append(required, "pids")
 	}
-	return o.enableControllers(root, required)
+	if err := o.enableControllers(root, required); err != nil {
+		return err
+	}
+	info, err := os.Lstat(filepath.Join(o.mountpoint, root))
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errOwnership
+	}
+	o.prepared = info
+	return nil
 }
 
 func (o *cgroupV2) enableControllers(group string, controllers []string) error {
@@ -107,7 +126,11 @@ func (o *cgroupV2) list(root string) ([]string, error) {
 	result := make([]string, 0, len(groupDirs))
 	for _, dir := range groupDirs {
 		if dir.IsDir() {
-			result = append(result, filepath.Join(root, dir.Name()))
+			name := filepath.Join(root, dir.Name())
+			if err := o.rememberLeaf(name); err != nil {
+				return nil, err
+			}
+			result = append(result, name)
 		}
 	}
 	return result, nil
@@ -116,6 +139,71 @@ func (o *cgroupV2) list(root string) ([]string, error) {
 func (o *cgroupV2) create(name string, resources *specs.LinuxResources) error {
 	_, err := cgroup2.NewManager(o.mountpoint, name, cgroup2.ToResources(resources))
 	return err
+}
+
+// prepareRoot already enabled all required controllers. Never touch an
+// ancestor or open a control with O_CREATE on the allocation path.
+func (o *cgroupV2) createFresh(root, name string, pids int64) (bool, error) {
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name || !belongsToRoot(name, root) || root == "/" || o.prepared == nil {
+		return false, errOwnership
+	}
+	parent, err := os.Lstat(filepath.Join(o.mountpoint, root))
+	if err != nil || !os.SameFile(parent, o.prepared) {
+		return false, fmt.Errorf("%w: delegated root %s changed", errOwnership, root)
+	}
+	dir := filepath.Join(o.mountpoint, name)
+	if err := os.Mkdir(dir, 0755); err != nil {
+		if os.IsExist(err) {
+			return false, errors.Join(errOwnership, err)
+		}
+		return false, err
+	}
+	if err := o.rememberLeaf(name); err != nil {
+		return true, err
+	}
+	for _, file := range []string{"cpu.max", "cpu.weight", "memory.max", "cgroup.procs"} {
+		if _, err := os.Stat(filepath.Join(dir, file)); err != nil {
+			return true, err
+		}
+	}
+	if pids > 0 {
+		path := filepath.Join(dir, "pids.max")
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return true, err
+		}
+		_, err = f.WriteString(strconv.FormatInt(pids, 10))
+		if err = errors.Join(err, f.Close()); err != nil {
+			return true, err
+		}
+		limit, err := readCgroupUintFile(path)
+		if err != nil || limit != uint64(pids) {
+			return true, fmt.Errorf("verify %s: got %d, want %d: %v", path, limit, pids, err)
+		}
+	}
+	return true, nil
+}
+
+func (o *cgroupV2) verifyEmpty(name string) error {
+	dir := filepath.Join(o.mountpoint, name)
+	populated, err := readCgroupPopulated(filepath.Join(dir, "cgroup.events"))
+	if err != nil {
+		return err
+	}
+	if populated {
+		return fmt.Errorf("%s is populated", name)
+	}
+	entries, err := os.ReadDir(dir)
+	return errors.Join(err, checkLeafChildren(name, entries))
+}
+
+func checkLeafChildren(name string, entries []os.DirEntry) error {
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s has unexpected child %s", errOwnership, name, entry.Name())
+		}
+	}
+	return nil
 }
 
 func (o *cgroupV2) reset(name string) error {
@@ -305,6 +393,94 @@ func readV2PidsCurrent(filename string) (uint64, bool, error) {
 	return value, true, nil
 }
 
+type v2Leaf struct {
+	dev, ino uint64
+}
+
+func (o *cgroupV2) rememberLeaf(name string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(filepath.Join(o.mountpoint, name), &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return errOwnership
+	}
+	o.leaves.Store(name, v2Leaf{st.Dev, st.Ino})
+	return nil
+}
+
+// The delegated root has a single writer. Pin it through rmdir, refuse
+// replacement leaves and let the kernel reject any unexpected descendants.
+func (o *cgroupV2) rollback(name string) error {
+	leaf, ok := o.leaves.Load(name)
+	if !ok || o.prepared == nil || filepath.Clean(name) != name {
+		return errOwnership
+	}
+	parent := filepath.Join(o.mountpoint, filepath.Dir(name))
+	dir, err := os.OpenFile(parent, unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if os.IsNotExist(err) || errors.Is(err, unix.ENOTDIR) {
+		return errors.Join(errOwnership, err)
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	info, err := dir.Stat()
+	if err != nil || !os.SameFile(info, o.prepared) {
+		return fmt.Errorf("%w: changed parent %s", errOwnership, parent)
+	}
+	fd, base := int(dir.Fd()), filepath.Base(name)
+	var st unix.Stat_t
+	if err := unix.Fstatat(fd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if os.IsNotExist(err) {
+			return errors.Join(errOwnership, err)
+		}
+		return fmt.Errorf("verify rollback leaf %s: %w", name, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || leaf != (v2Leaf{st.Dev, st.Ino}) {
+		return fmt.Errorf("%w: changed leaf %s", errOwnership, name)
+	}
+	unlinkat := o.unlinkat
+	if unlinkat == nil {
+		unlinkat = unix.Unlinkat
+	}
+	if err := unlinkat(fd, base, unix.AT_REMOVEDIR); err != nil {
+		if errors.Is(err, unix.EBUSY) {
+			// cgroupfs reports EBUSY for both live tasks and empty subgroups.
+			if checkErr := checkBusyLeaf(dir, base, leaf.(v2Leaf)); checkErr != nil {
+				return errors.Join(err, checkErr)
+			}
+		}
+		if errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST) || os.IsNotExist(err) {
+			return errors.Join(errOwnership, err)
+		}
+		return err
+	}
+	o.leaves.Delete(name)
+	return nil
+}
+
+func checkBusyLeaf(parent *os.File, base string, expected v2Leaf) error {
+	fd, err := unix.Openat(int(parent.Fd()), base, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+		return errors.Join(errOwnership, err)
+	}
+	if err != nil {
+		return err
+	}
+	dir := os.NewFile(uintptr(fd), filepath.Join(parent.Name(), base))
+	defer dir.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if expected != (v2Leaf{st.Dev, st.Ino}) {
+		return errOwnership
+	}
+	entries, err := dir.ReadDir(-1)
+	return errors.Join(err, checkLeafChildren(base, entries))
+}
+
 func (o *cgroupV2) delete(name string) error {
 	group, err := cgroup2.Load(name, cgroup2.WithMountpoint(o.mountpoint))
 	if err != nil {
@@ -313,5 +489,9 @@ func (o *cgroupV2) delete(name string) error {
 	if err := group.Delete(); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if err := verifyDeleted(filepath.Join(o.mountpoint, name)); err != nil {
+		return err
+	}
+	o.leaves.Delete(name)
 	return nil
 }

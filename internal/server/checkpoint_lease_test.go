@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -30,6 +31,13 @@ type v1CheckpointPool struct {
 }
 
 func (*v1CheckpointPool) Unified() bool { return false }
+func (p *v1CheckpointPool) AllocateWithStats(ctx context.Context, id string) (string, cgroupmanager.Lease, cgroupmanager.AllocationStats, error) {
+	if err := ctx.Err(); err != nil {
+		return "", cgroupmanager.Lease{}, cgroupmanager.AllocationStats{}, err
+	}
+	path, lease, err := p.AllocateFor(id)
+	return path, lease, cgroupmanager.AllocationStats{}, err
+}
 func (p *v1CheckpointPool) AllocateFor(id string) (string, cgroupmanager.Lease, error) {
 	if p.active.OwnerID != "" {
 		return "", cgroupmanager.Lease{}, cgroupmanager.ErrStaleLease

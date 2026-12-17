@@ -15,6 +15,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -33,22 +34,22 @@ type preparedStartResources struct {
 	network   *networkmanager.NetResource
 }
 
-func (h *sandboxService) prepareStartResources(runtimeName, sandboxID string) (*preparedStartResources, error) {
+func (h *sandboxService) prepareStartResources(ctx context.Context, runtimeName, sandboxID string) (*preparedStartResources, error) {
 	required, err := requiredStartResources(runtimeName, h.config.DisableCgroup)
 	if err != nil {
 		return nil, err
 	}
-	return prepareRequiredStartResources(
+	return prepareRequiredStartResources(ctx,
 		sandboxID,
 		required,
 		func(name string, lease *cgroupmanager.Lease) (string, *networkmanager.NetResource, error) {
-			return h.allocateStartResource(runtimeName, sandboxID, name, lease)
+			return h.allocateStartResource(ctx, runtimeName, sandboxID, name, lease)
 		},
 		h.releaseStartResources,
 	)
 }
 
-func prepareRequiredStartResources(
+func prepareRequiredStartResources(ctx context.Context,
 	sandboxID string,
 	required []string,
 	allocate func(string, *cgroupmanager.Lease) (string, *networkmanager.NetResource, error),
@@ -89,6 +90,9 @@ func prepareRequiredStartResources(
 			resources.sandboxIP = result.network.Ip.String()
 		}
 	}
+	if firstErr == nil {
+		firstErr = ctx.Err()
+	}
 	if firstErr != nil {
 		if err := release(resources.OccupiedResource); err != nil {
 			logrus.Warnf("rollback start resources for %s failed after allocation error: %v", sandboxID, err)
@@ -124,20 +128,29 @@ type resourceResult struct {
 	err     error
 }
 
-func (h *sandboxService) allocateStartResource(
+func (h *sandboxService) allocateStartResource(ctx context.Context,
 	runtimeName,
 	sandboxID,
 	name string,
 	lease *cgroupmanager.Lease,
 ) (string, *networkmanager.NetResource, error) {
+	var stats cgroupmanager.AllocationStats
 	started := time.Now()
 	defer func() {
 		if config.IsFirecrackerFamily(runtimeName) {
-			logrus.WithFields(logrus.Fields{
+			fields := logrus.Fields{
 				"sandbox_id": sandboxID,
 				"resource":   name,
 				"elapsed_us": time.Since(started).Microseconds(),
-			}).Info("firecracker start resource allocation")
+			}
+			if name == config.ResourceNameCgroup {
+				fields["cgroup_alloc_hit"] = stats.Hit
+				fields["cgroup_wait_ms"] = float64(stats.Wait.Microseconds()) / 1e3
+				fields["cgroup_create_ms"] = float64(stats.Create.Microseconds()) / 1e3
+				fields["cgroup_oom_add_ms"] = float64(stats.Watch.Microseconds()) / 1e3
+				fields["cgroup_alloc_ms"] = float64(stats.Elapsed.Microseconds()) / 1e3
+			}
+			logrus.WithFields(fields).Info("firecracker start resource allocation")
 		}
 	}()
 	switch name {
@@ -145,8 +158,8 @@ func (h *sandboxService) allocateStartResource(
 		if h.cgroupMgr == nil {
 			return "", nil, fmt.Errorf("cgroup manager not configured")
 		}
-		value, checkout, err := h.cgroupMgr.AllocateFor(sandboxID)
-		*lease = checkout
+		value, checkout, measured, err := h.cgroupMgr.AllocateWithStats(ctx, sandboxID)
+		*lease, stats = checkout, measured
 		return value, nil, err
 	case config.ResourceNameInterface:
 		if h.networkMgr == nil {

@@ -255,7 +255,7 @@ func TestFirecrackerAutoRestoreConfiguration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	fake := &checkpointTestHandler{}
-	err = h.withFirecrackerRestoreMemory(ctx, config.RuntimeNameFirecracker, svc.StartConfig{}, fake, fake, &firecrackerRestoreStats{})
+	err = h.withFirecrackerRestoreMemory(ctx, config.RuntimeNameFirecracker, svc.StartConfig{}, fake, fake, &firecrackerRestoreStats{}, cgroupmanager.Lease{})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, h.firecrackerRestoreMemorySlot)
 }

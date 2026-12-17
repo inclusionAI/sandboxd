@@ -15,6 +15,7 @@
 package cgroupmanager
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -264,6 +265,14 @@ func (f *fakeCgroupOps) prepareRoot(string, int64) error {
 	return nil
 }
 func (f *fakeCgroupOps) list(string) ([]string, error) { return nil, nil }
+func (f *fakeCgroupOps) verifyEmpty(string) error      { return nil }
+func (f *fakeCgroupOps) createFresh(_, name string, pids int64) (bool, error) {
+	r := &specs.LinuxResources{}
+	if pids > 0 {
+		r.Pids = &specs.LinuxPids{Limit: pids}
+	}
+	return true, f.create(name, r)
+}
 func (f *fakeCgroupOps) create(_ string, resources *specs.LinuxResources) error {
 	f.calls = append(f.calls, "create")
 	f.createdResources = resources
@@ -296,6 +305,7 @@ func (f *fakeCgroupOps) kill(string) error {
 	f.calls = append(f.calls, "kill")
 	return f.killErr
 }
+func (f *fakeCgroupOps) rollback(name string) error { return f.delete(name) }
 func (f *fakeCgroupOps) delete(string) error {
 	f.calls = append(f.calls, "delete")
 	return nil
@@ -313,6 +323,8 @@ func newFakeOOMWatcher() *fakeOOMWatcher {
 	return &fakeOOMWatcher{flags: make(map[string]bool)}
 }
 
+func (w *fakeOOMWatcher) healthy() bool              { return true }
+func (w *fakeOOMWatcher) AddFresh(name string) error { return w.Add(name) }
 func (w *fakeOOMWatcher) Add(name string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -400,6 +412,7 @@ func TestRecycleOnlyReturnsActiveOwnedCgroups(t *testing.T) {
 	oom := newFakeOOMWatcher()
 	ops := &fakeCgroupOps{oom: oom}
 	manager := &CgroupManager{
+		db: store.NewMockStore(), max: 1,
 		rootName:  "/sandbox",
 		cacheSize: 1,
 		usingID:   cmap.New[Lease](),
@@ -433,6 +446,7 @@ func TestRecycleDestroysCgroupWhenCleanupFails(t *testing.T) {
 	oom := newFakeOOMWatcher()
 	ops := &fakeCgroupOps{oom: oom, killErr: assert.AnError}
 	manager := &CgroupManager{
+		db: store.NewMockStore(), max: 1,
 		rootName:  "/sandbox",
 		cacheSize: 1,
 		usingID:   cmap.New[Lease](),
@@ -462,6 +476,7 @@ func TestRecycleDestroysCleanCgroupWhenCacheIsFull(t *testing.T) {
 	oom := newFakeOOMWatcher()
 	ops := &fakeCgroupOps{oom: oom}
 	manager := &CgroupManager{
+		db: store.NewMockStore(), max: 1,
 		rootName:  "/sandbox",
 		cacheSize: 0,
 		usingID:   cmap.New[Lease](),
@@ -500,7 +515,8 @@ func TestDoCreateCarriesPidsLimitIntoOps(t *testing.T) {
 		oom:       oom,
 	}
 
-	id, err := manager.doCreate()
+	manager.rootName = "/sandbox"
+	id, err := manager.build(context.Background(), &AllocationStats{})
 	require.NoError(t, err)
 	assert.NotEmpty(t, id)
 	assert.Equal(t, []string{"create"}, ops.calls)
@@ -512,7 +528,10 @@ func TestDoCreateCarriesPidsLimitIntoOps(t *testing.T) {
 }
 
 func TestCgroupResourcesDefaultsToUnlimitedPids(t *testing.T) {
-	assert.Nil(t, (&CgroupManager{}).cgroupResources().Pids)
+	ops := &fakeCgroupOps{}
+	_, err := ops.createFresh("/sandbox", "/sandbox/a", 0)
+	require.NoError(t, err)
+	assert.Nil(t, ops.createdResources.Pids)
 }
 
 func TestV2ResetAndStats(t *testing.T) {
@@ -989,7 +1008,7 @@ func TestPartialDeleteRetryCannotDrainNewCheckout(t *testing.T) {
 		t.Run(owner, func(t *testing.T) {
 			oom := newFakeOOMWatcher()
 			ops := &fakeCgroupOps{oom: oom}
-			c := &CgroupManager{rootName: "/sandbox", max: 1, total: 1, cacheSize: 1, usingID: cmap.New[Lease](), idleID: util.New(""), cgroups: cmap.New[struct{}](), ops: ops, oom: oom}
+			c := &CgroupManager{db: store.NewMockStore(), rootName: "/sandbox", max: 1, total: 1, cacheSize: 1, usingID: cmap.New[Lease](), idleID: util.New(""), cgroups: cmap.New[struct{}](), ops: ops, oom: oom}
 			c.cgroups.Set(name, struct{}{})
 			c.idleID.Push(name)
 			require.NoError(t, oom.Add(name))
