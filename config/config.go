@@ -256,6 +256,13 @@ type RuncConfig struct {
 
 // FirecrackerConfig contains immutable guest boot artifacts and VM defaults.
 type FirecrackerConfig struct {
+	// SealedCheckpointHelper and SealedCheckpointScratch enable sealed disk generations
+	// on restore with the matching runtime helper and a private shared directory.
+	SealedCheckpointHelper  string `toml:"sealed_checkpoint_helper" json:"sealedCheckpointHelper"`
+	SealedCheckpointScratch string `toml:"sealed_checkpoint_scratch" json:"sealedCheckpointScratch"`
+	// SealedCheckpointReadonlyScratch is the same scratch directory on a read-only mount.
+	SealedCheckpointReadonlyScratch string `toml:"sealed_checkpoint_readonly_scratch" json:"sealedCheckpointReadonlyScratch"`
+
 	// WritableIOEngine selects Sync, Async, SyncDirect, or AsyncDirect for
 	// the private ext4 disk. Direct engines require a compatible VMM.
 	// The host must provide STATX_DIOALIGN for direct engines and io_uring
@@ -294,6 +301,10 @@ type FirecrackerConfig struct {
 
 type ResourceConfig struct {
 	MaxInstanceNum int `toml:"max_instance_num" json:"maxInstanceNum"`
+	// FirecrackerCheckpointMemoryMaxBytes optionally caps native snapshot
+	// cgroup charges on cgroup v2. Zero retains an existing scoped limit or
+	// preserves the historical shared group when no scoped group exists.
+	FirecrackerCheckpointMemoryMaxBytes int64 `toml:"firecracker_checkpoint_memory_max_bytes" json:"firecrackerCheckpointMemoryMaxBytes"`
 
 	// MemoryLimit optionally budgets and caps the sandbox parent on cgroup v2.
 	MemoryLimit MemoryLimitConfig `toml:"memory_limit" json:"memoryLimit"`

@@ -73,6 +73,7 @@ var (
 )
 
 type firecrackerPersistedState struct {
+	Sealed      bool                      `json:"sealed,omitempty"`
 	ID          string                    `json:"id"`
 	PID         int                       `json:"pid"`
 	BundlePath  string                    `json:"bundle_path"`
@@ -221,22 +222,28 @@ func (instance *firecrackerInstance) withActiveArtifacts(action func() error) er
 
 // Handler manages the Firecracker microVM lifecycle.
 type Handler struct {
-	writableIOEngine  string
-	writableCacheType string
-	binary            string
-	sandboxRoot       string
-	storageRoot       string
-	runtimeRoot       string
-	kernelPath        string
-	initrdPath        string
-	kernelArgs        string
-	kvmDevice         string
-	defaultVCPUs      uint32
-	defaultMem        uint32
-	defaultDisk       uint64
-	ociLoader         runtimecore.OciLoader
-	virtiofsdPath     string
-	virtioFSEnabled   bool
+	checkpointCgroup    string
+	checkpointMemoryMax int64
+
+	sealedHelper          string
+	sealedScratch         string
+	sealedReadonlyScratch string
+	writableIOEngine      string
+	writableCacheType     string
+	binary                string
+	sandboxRoot           string
+	storageRoot           string
+	runtimeRoot           string
+	kernelPath            string
+	initrdPath            string
+	kernelArgs            string
+	kvmDevice             string
+	defaultVCPUs          uint32
+	defaultMem            uint32
+	defaultDisk           uint64
+	ociLoader             runtimecore.OciLoader
+	virtiofsdPath         string
+	virtioFSEnabled       bool
 
 	mu        sync.RWMutex
 	instances map[string]*firecrackerInstance
@@ -386,6 +393,9 @@ func NewHandlerForRuntime(
 		)
 	}
 	applyFirecrackerDefaults(&firecrackerConfig)
+	if err := validateSealedConfig(firecrackerConfig, runtimeName); err != nil {
+		return nil, err
+	}
 	if err := validateFirecrackerWritablePolicy(firecrackerConfig); err != nil {
 		return nil, err
 	}
@@ -443,6 +453,9 @@ func NewHandlerForRuntime(
 		sandboxRoot:            sandboxRoot,
 		storageRoot:            storageRoot,
 		runtimeRoot:            firecrackerproto.HostRuntimeRoot,
+		sealedHelper:           firecrackerConfig.SealedCheckpointHelper,
+		sealedScratch:          firecrackerConfig.SealedCheckpointScratch,
+		sealedReadonlyScratch:  firecrackerConfig.SealedCheckpointReadonlyScratch,
 		writableIOEngine:       firecrackerConfig.WritableIOEngine,
 		writableCacheType:      firecrackerConfig.WritableCacheType,
 		kernelPath:             firecrackerConfig.KernelImagePath,
@@ -544,6 +557,12 @@ func NewHandlerForRuntime(
 			)
 		}
 	}
+	checkpointGroup, checkpointMax, err := configureCheckpointMemory(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("configure Firecracker checkpoint memory: %w", err)
+	}
+	handler.checkpointCgroup = checkpointGroup
+	handler.checkpointMemoryMax = checkpointMax
 	if _, err := handler.recoverInstances(context.Background()); err != nil {
 		logrus.WithError(err).Warnf("%s: initial inventory unavailable", handler.runtimeName)
 	}
@@ -832,6 +851,7 @@ func (handler *Handler) Start(
 		"--api-sock", apiPath,
 		"--id", startConfig.ID,
 	)
+	command.Env = sealedVMMEnv(false)
 	command.Dir = stateDir
 	command.Stdout = stdout
 	command.Stderr = stderr
@@ -1158,6 +1178,11 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 	instance.markDeleting()
 	if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
 		return err
+	}
+	if state.Sealed {
+		if err := handler.cleanSealedScratch(filepath.Dir(state.OverlayPath)); err != nil {
+			return err
+		}
 	}
 	// Both external directories can be cleaned independently. A retry,
 	// including after restart, still needs the validated instance record.
