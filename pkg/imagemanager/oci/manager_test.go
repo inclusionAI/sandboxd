@@ -2389,3 +2389,47 @@ func newTestManager(t *testing.T) *Manager {
 	})
 	return mgr
 }
+
+func TestMissingLowerDirDoesNotReplacePinnedReservation(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	const key lowerdirKey = materializedCachePrefix + "empty"
+	build := func(path string) error { return os.Mkdir(path, 0755) }
+	path, err := m.getOrCreateChainLowerDir(t.Context(), key, build)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(path))
+
+	_, err = m.getOrCreateChainLowerDir(t.Context(), key, build)
+	require.Error(t, err)
+	require.NoDirExists(t, path)
+	rec, err := m.store.getChain(string(key))
+	require.NoError(t, err)
+	require.Equal(t, 1, rec.RefCount)
+
+	m.rollbackReservedChainRefs([]string{string(key)})
+	rebuilt, err := m.getOrCreateChainLowerDir(t.Context(), key, build)
+	require.NoError(t, err)
+	require.Equal(t, path, rebuilt)
+	require.DirExists(t, rebuilt)
+}
+
+func TestStartupRetiredLayerRetryPreservesNewIndex(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	root := filepath.Join(m.layersDir, "fixture")
+	retired := filepath.Join(root, "tmp-gc-1")
+	require.NoError(t, os.MkdirAll(retired, 0755))
+	require.NoError(t, newDirectoryIndex().save(root))
+	m.removeAll = func(string) error { return syscall.EIO }
+	require.NoError(t, m.reconcileState())
+	require.NoFileExists(t, filepath.Join(root, directoryIndexName))
+	require.DirExists(t, retired)
+
+	tree := filepath.Join(root, "fs")
+	require.NoError(t, os.Mkdir(tree, 0755))
+	require.NoError(t, newDirectoryIndex().save(root))
+	m.removeAll = os.RemoveAll
+	require.NoError(t, m.gcLayers())
+	require.NoDirExists(t, retired)
+	require.True(t, layerReady(tree))
+}

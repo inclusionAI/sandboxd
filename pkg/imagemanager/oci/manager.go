@@ -960,6 +960,11 @@ func (m *Manager) ensureLayerExtractedWithContext(ctx context.Context, layer v1.
 	if err := os.MkdirAll(layerRoot, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create layer root %s: %w", layerRoot, err)
 	}
+	// Invalidate the old publication before removing any bytes. A transient
+	// index read error may have made an otherwise valid tree look stale.
+	if err := os.Remove(filepath.Join(layerRoot, directoryIndexName)); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("invalidate directory index for %s: %w", layerKey, err)
+	}
 	if err := os.RemoveAll(layerPath); err != nil {
 		return nil, fmt.Errorf("failed to cleanup old layer path %s: %w", layerPath, err)
 	}
@@ -1050,45 +1055,29 @@ func (m *Manager) getOrCreateChainLowerDir(ctx context.Context, key lowerdirKey,
 		return record.Path, nil
 	}
 
+	// A missing path cannot be republished while a mount or an in-flight
+	// reservation still refers to the previous tree.
+	if record != nil && record.RefCount > 0 {
+		return "", fmt.Errorf("missing OCI lowerdir %s still has %d references", chainID, record.RefCount)
+	}
 	chainDir, err := m.store.getOrCreateChainDir(chainID)
 	if err != nil {
 		return "", fmt.Errorf("failed to allocate lowerdir for chain %s: %w", chainID, err)
 	}
 	targetPath := filepath.Join(m.chainsDir, chainDir, "fs")
-	if pathExists(targetPath) {
-		recoveredRefCount := 1
-		if record == nil {
-			record = &ChainRecord{ChainID: chainID}
-		} else {
-			recoveredRefCount = record.RefCount + 1
+	// A complete tree may have been renamed before the Bolt write.
+	if _, err := os.Stat(targetPath); os.IsNotExist(err) {
+		if err := m.publishLowerDir(ctx, targetPath, build); err != nil {
+			return "", fmt.Errorf("failed to build lowerdir %s: %w", chainID, err)
 		}
-		record.Path = targetPath
-		record.RefCount = recoveredRefCount
-		record.RefZeroAtUnix = 0
-		record.LastUsedUnix = m.now().Unix()
-		if err := m.store.putChain(record); err != nil {
-			return "", fmt.Errorf("failed to persist recovered chain metadata %s: %w", chainID, err)
-		}
-		return targetPath, nil
+	} else if err != nil {
+		return "", fmt.Errorf("stat lowerdir %s: %w", chainID, err)
 	}
-
-	if err := m.publishLowerDir(ctx, targetPath, build); err != nil {
-		return "", fmt.Errorf("failed to build lowerdir %s: %w", chainID, err)
-	}
-
-	if record == nil {
-		record = &ChainRecord{
-			ChainID:       chainID,
-			Path:          targetPath,
-			RefCount:      1,
-			RefZeroAtUnix: 0,
-			LastUsedUnix:  m.now().Unix(),
-		}
-	} else {
-		record.Path = targetPath
-		record.RefCount++
-		record.LastUsedUnix = m.now().Unix()
-		record.RefZeroAtUnix = 0
+	record = &ChainRecord{
+		ChainID:      chainID,
+		Path:         targetPath,
+		RefCount:     1,
+		LastUsedUnix: m.now().Unix(),
 	}
 	if err := m.store.putChain(record); err != nil {
 		return "", fmt.Errorf("failed to persist chain metadata %s: %w", chainID, err)
@@ -1117,9 +1106,6 @@ func (m *Manager) publishLowerDir(ctx context.Context, targetPath string, build 
 
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if err := os.RemoveAll(targetPath); err != nil {
-		return fmt.Errorf("failed to cleanup chain lowerdir target %s: %w", targetPath, err)
 	}
 	if err := os.Rename(tmpDir, targetPath); err != nil {
 		return fmt.Errorf("failed to place chain lowerdir at %s: %w", targetPath, err)
