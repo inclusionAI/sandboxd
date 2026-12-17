@@ -56,8 +56,9 @@ const (
 	// DefaultLayerZeroRefTTL is the default TTL for unreferenced layers and lowerdirs.
 	DefaultLayerZeroRefTTL = 30 * time.Minute
 
-	diskUsageGCStart = 0.85
-	diskUsageGCStop  = 0.75
+	retiredTreePrefix = "tmp-gc-"
+	diskUsageGCStart  = 0.85
+	diskUsageGCStop   = 0.75
 )
 
 // Config holds the OCI configuration parsed from config file.
@@ -122,7 +123,12 @@ type Manager struct {
 	mountFn   func(target string, lowerDirs []string) error
 	unmountFn func(target string) error
 	diskUsage func(path string) (float64, error)
+	removeAll func(string) error
 	readMnts  func() (map[string]*mountinfo.Info, bool, error)
+
+	// Startup reconciliation hands these paths to the single GC loop.
+	// A replacement fs can reuse the record, so never retry its parent.
+	pendingRetiredTrees map[string]struct{}
 
 	layerWorkers  int
 	layerJobs     chan layerExtractJob
@@ -244,6 +250,7 @@ func NewManagerWithZeroRefTTL(rootWorkDir string, cfgTempPath string, zeroRefTTL
 		mountFn:    defaultOverlayMount,
 		unmountFn:  defaultOverlayUnmount,
 		diskUsage:  defaultDiskUsage,
+		removeAll:  os.RemoveAll,
 		readMnts: func() (map[string]*mountinfo.Info, bool, error) {
 			return readManagedMounts(mountsDir)
 		},
@@ -307,6 +314,14 @@ func (m *Manager) gcLayers() error {
 func (m *Manager) gcLayersWithContext(ctx context.Context) error {
 	timing, _ := StartOCITimedOperation(ctx, "oci.GCLayers", m.root)
 	defer timing.End()
+
+	for path := range m.pendingRetiredTrees {
+		if err := m.removeAll(path); err != nil {
+			logrus.WithError(err).Warnf("failed to remove retired cache tree %s", path)
+			continue
+		}
+		delete(m.pendingRetiredTrees, path)
+	}
 
 	stageStart := time.Now()
 	if err := m.gcChainsByTTL(); err != nil {
@@ -1917,8 +1932,8 @@ func (m *Manager) reconcileState() error {
 	defer m.mutex.Unlock()
 	m.containers = make(map[string]*ContainerInfo)
 
-	m.cleanupStaleLayerTempDirs()
-	m.cleanupStaleChainTempDirs()
+	m.cleanupStaleTempDirs(m.layersDir)
+	m.cleanupStaleTempDirs(m.chainsDir)
 
 	layers, err := m.store.listLayers()
 	if err != nil {
@@ -2250,56 +2265,45 @@ func (m *Manager) cleanupOrphanManagedMounts(managedMounts map[string]*mountinfo
 	}
 }
 
-func (m *Manager) cleanupStaleLayerTempDirs() {
-	layerRoots, err := os.ReadDir(m.layersDir)
+func (m *Manager) queueRetiredTree(path string) {
+	if m.pendingRetiredTrees == nil {
+		m.pendingRetiredTrees = make(map[string]struct{})
+	}
+	m.pendingRetiredTrees[path] = struct{}{}
+}
+
+func (m *Manager) cleanupStaleTempDirs(base string) {
+	roots, err := os.ReadDir(base)
 	if err != nil {
 		return
 	}
-	for _, layerRoot := range layerRoots {
-		if !layerRoot.IsDir() {
+	for _, root := range roots {
+		if !root.IsDir() {
 			continue
 		}
-		rootPath := filepath.Join(m.layersDir, layerRoot.Name())
+		rootPath := filepath.Join(base, root.Name())
 		entries, err := os.ReadDir(rootPath)
 		if err != nil {
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() && strings.HasPrefix(entry.Name(), "tmp-") {
-				_ = os.RemoveAll(filepath.Join(rootPath, entry.Name()))
-			}
 			// An index can outlive its tree after interrupted cache cleanup.
 			// Keep complete trees even before their database publication.
-			if entry.Name() == directoryIndexName && entry.Type().IsRegular() {
+			if base == m.layersDir && entry.Name() == directoryIndexName && entry.Type().IsRegular() {
 				if _, err := os.Lstat(filepath.Join(rootPath, "fs")); os.IsNotExist(err) {
 					if err := os.Remove(filepath.Join(rootPath, directoryIndexName)); err != nil {
 						logrus.WithError(err).Warnf("remove orphan directory index %s", rootPath)
 					}
 				}
 			}
-		}
-	}
-}
-
-func (m *Manager) cleanupStaleChainTempDirs() {
-	chainRoots, err := os.ReadDir(m.chainsDir)
-	if err != nil {
-		return
-	}
-	for _, chainRoot := range chainRoots {
-		if !chainRoot.IsDir() {
-			continue
-		}
-		rootPath := filepath.Join(m.chainsDir, chainRoot.Name())
-		entries, err := os.ReadDir(rootPath)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
 			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "tmp-") {
 				continue
 			}
-			_ = os.RemoveAll(filepath.Join(rootPath, entry.Name()))
+			path := filepath.Join(rootPath, entry.Name())
+			if err := m.removeAll(path); err != nil && strings.HasPrefix(entry.Name(), retiredTreePrefix) {
+				logrus.WithError(err).Warnf("failed to remove retired cache tree %s", path)
+				m.queueRetiredTree(path)
+			}
 		}
 	}
 }
@@ -2317,7 +2321,9 @@ func (m *Manager) cleanupOrphanChainDirs(validChainPaths map[string]struct{}) {
 		if _, ok := validChainPaths[filepath.Clean(chainPath)]; ok {
 			continue
 		}
-		_ = os.RemoveAll(filepath.Join(m.chainsDir, chainRoot.Name()))
+		if err := m.removeCachedTree(chainPath); err != nil {
+			logrus.WithError(err).Warnf("failed to remove orphan lowerdir %s", chainPath)
+		}
 	}
 }
 
@@ -2670,6 +2676,28 @@ func (m *Manager) snapshotExpiredChainCandidates(now time.Time, ttl time.Duratio
 	return candidates, nil
 }
 
+// Recovery treats an existing fs as a complete tree. Retire it in one
+// rename before recursive deletion so a restart can discard any tmp-*
+// remnants. Call only during startup or under the layer or chain lock.
+func (m *Manager) removeCachedTree(path string) error {
+	if path == "" {
+		return nil
+	}
+	parent := filepath.Dir(path)
+	retired := filepath.Join(parent, fmt.Sprintf("%s%d", retiredTreePrefix, m.now().UnixNano()))
+	renameErr := os.Rename(path, retired)
+	if renameErr != nil && !os.IsNotExist(renameErr) {
+		return renameErr
+	}
+	if err := m.removeAll(parent); err != nil {
+		if renameErr == nil {
+			m.queueRetiredTree(retired)
+		}
+		return err
+	}
+	return nil
+}
+
 func (m *Manager) tryDeleteLayerCandidate(candidate *LayerRecord, now time.Time, ttl time.Duration, requireExpiry bool, warningContext string) (bool, error) {
 	unlock := m.acquireLayerLock(candidate.Digest)
 	defer unlock()
@@ -2687,8 +2715,9 @@ func (m *Manager) tryDeleteLayerCandidate(candidate *LayerRecord, now time.Time,
 		}
 	}
 
-	if layer.Path != "" {
-		_ = os.RemoveAll(filepath.Dir(layer.Path))
+	if err := m.removeCachedTree(layer.Path); err != nil {
+		logrus.WithError(err).Warnf("failed to remove cached layer %s %s", layer.Path, warningContext)
+		return false, nil
 	}
 	if err := m.store.deleteLayer(candidate.Digest); err != nil {
 		logrus.Warnf("failed to delete layer metadata %s %s: %v", candidate.Digest, warningContext, err)
@@ -2714,8 +2743,9 @@ func (m *Manager) tryDeleteChainCandidate(candidate *ChainRecord, now time.Time,
 		}
 	}
 
-	if chain.Path != "" {
-		_ = os.RemoveAll(filepath.Dir(chain.Path))
+	if err := m.removeCachedTree(chain.Path); err != nil {
+		logrus.WithError(err).Warnf("failed to remove cached lowerdir %s %s", chain.Path, warningContext)
+		return false, nil
 	}
 	if err := m.store.deleteChain(candidate.ChainID); err != nil {
 		logrus.Warnf("failed to delete chain metadata %s %s: %v", candidate.ChainID, warningContext, err)

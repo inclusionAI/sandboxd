@@ -156,14 +156,14 @@ func TestStartupRemovesOnlyOrphanDirectoryIndexes(t *testing.T) {
 	if err := newDirectoryIndex().save(root); err != nil {
 		t.Fatal(err)
 	}
-	m.cleanupStaleLayerTempDirs()
+	m.cleanupStaleTempDirs(m.layersDir)
 	if !layerReady(tree) {
 		t.Fatal("cleanup removed an unpublished layer index")
 	}
 	if err := os.Remove(tree); err != nil {
 		t.Fatal(err)
 	}
-	m.cleanupStaleLayerTempDirs()
+	m.cleanupStaleTempDirs(m.layersDir)
 	if _, err := os.Stat(filepath.Join(root, directoryIndexName)); !os.IsNotExist(err) {
 		t.Fatalf("orphan index remained: %v", err)
 	}
