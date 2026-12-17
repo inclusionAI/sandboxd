@@ -47,7 +47,7 @@ func TestNewRunscHandlerUsesSharedLogFile(t *testing.T) {
 }
 
 func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
-	for _, mode := range []string{"full", "reflink"} {
+	for _, mode := range []string{"full", "reflink", "incremental"} {
 		for _, background := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mode=%s/background=%t", mode, background), func(t *testing.T) {
 				base := t.TempDir()
@@ -56,14 +56,17 @@ func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
 				cfg.RuntimeConfig.Runsc.CheckpointMode = mode
 				cfg.RuntimeConfig.Runsc.CheckpointDirectIO = true
 				cfg.RuntimeConfig.Runsc.BackgroundRestore = background
+				cfg.RuntimeConfig.Runsc.RestoreMapUnit = 65536
 				handler, err := NewHandler(cfg, "/usr/local/bin/runsc", nil)
 				if !assert.NoError(t, err) {
 					return
 				}
 				client := handler.runsc.(*Client)
 				assert.True(t, client.Options.CheckpointDirectIO)
+				assert.Equal(t, uint64(65536), client.Options.RestoreMapUnit)
 				assert.Equal(t, background, client.Options.BackgroundRestore)
 				assert.Equal(t, mode == "reflink", client.Options.ReflinkFilestores)
+				assert.Equal(t, mode == "incremental", client.Options.IncrementalFilestores)
 			})
 		}
 	}
@@ -298,4 +301,59 @@ func TestManagedHostsCheckpointDependencies(t *testing.T) {
 	assert.ErrorContains(t, rejected.Restore(ctx, badRestore), "SHA-256 mismatch")
 	_, err = os.Lstat(filepath.Join(rejectedBundle, runtimecore.RootfsSeedName))
 	assert.ErrorIs(t, err, os.ErrNotExist, "failed restore must not leave seed artifacts")
+}
+
+type startCleanupClient struct {
+	*Client
+	cancel    context.CancelFunc
+	createErr error
+}
+
+func (c *startCleanupClient) Create(context.Context, StartArgs) error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return c.createErr
+}
+
+func TestRunscStartForceDeletesAfterCanceledCreateAcknowledgement(t *testing.T) {
+	checkStartForceDelete(t, nil, true, context.Canceled)
+}
+
+func TestRunscStartForceDeletesAfterCreateFailure(t *testing.T) {
+	createErr := errors.New("runsc create failed")
+	t.Run("active RPC", func(t *testing.T) {
+		checkStartForceDelete(t, createErr, false, createErr)
+	})
+	t.Run("canceled RPC", func(t *testing.T) {
+		checkStartForceDelete(t, createErr, true, createErr)
+	})
+}
+
+func checkStartForceDelete(t *testing.T, createErr error, cancelRPC bool, wantErr error) {
+	t.Helper()
+	root := t.TempDir()
+	bundle := filepath.Join(root, "fresh")
+	assert.NoError(t, os.Mkdir(bundle, 0700))
+	binary := filepath.Join(root, "runsc")
+	t.Setenv("RUNSC_CALL", filepath.Join(root, "call"))
+	assert.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\necho \"$@\" > \"$RUNSC_CALL\"\n"), 0700))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := &startCleanupClient{Client: NewClientWithOptions(binary, root, Options{}), createErr: createErr}
+	if cancelRPC {
+		client.cancel = cancel
+	}
+	h := &Handler{
+		runsc:                  client,
+		ociLoader:              staticOciLoader{bundlePath: bundle, spec: &runtimecore.Spec{Root: &runtimecore.Root{Path: t.TempDir()}}},
+		rootfsOverlayTmpfsSize: "10G",
+		filestoreDir:           t.TempDir(),
+		sandboxRoot:            root,
+	}
+	err := h.Start(ctx, runtimecore.StartConfig{ID: "fresh", Network: &networkmanager.NetResource{}})
+	assert.ErrorIs(t, err, wantErr)
+	call, err := os.ReadFile(os.Getenv("RUNSC_CALL"))
+	assert.NoError(t, err)
+	assert.Contains(t, string(call), "delete --force fresh\n")
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +89,68 @@ func TestObserveRestoreCreate(t *testing.T) {
 	timeout, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer stop()
 	require.ErrorIs(t, createObserved(timeout, exec.Command("sleep", "10"), state, bundle), context.DeadlineExceeded)
+}
+
+func TestObserverReapsLateHelper(t *testing.T) {
+	bundle := t.TempDir()
+	state := filepath.Join(bundle, "native.state")
+	gate := filepath.Join(bundle, "release")
+	defer os.WriteFile(gate, nil, 0600)
+	// The helper must still belong to the observer after the sentry exits.
+	const create = `(i=0; while [ ! -e "$2" ] && [ "$i" -lt 500 ]; do sleep .01; i=$((i+1)); done) &
+echo "$! $PPID" > "$1.pids"
+(exit 37) & printf '{"sandbox":{"pid":%d}}' "$!" > "$1"`
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, createObserved(ctx, exec.Command("sh", "-c", create, "create", state, gate), state, bundle))
+	data, err := os.ReadFile(state + ".pids")
+	require.NoError(t, err)
+	pids := strings.Fields(string(data))
+	require.Len(t, pids, 2)
+	helper := filepath.Join("/proc", pids[0], "status")
+	observer := filepath.Join("/proc", pids[1])
+	require.Eventually(t, func() bool {
+		exit, err := restoredSentryExit(bundle)
+		return err == nil && exit.ExitCode == 37
+	}, 3*time.Second, 10*time.Millisecond)
+	data, err = os.ReadFile(helper)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "PPid:\t"+pids[1]+"\n")
+	require.NoError(t, os.WriteFile(gate, nil, 0600))
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(observer)
+		return os.IsNotExist(err)
+	}, 4*time.Second, 10*time.Millisecond)
+	require.NoFileExists(t, helper)
+	exit, err := restoredSentryExit(bundle)
+	require.NoError(t, err)
+	require.Equal(t, 37, exit.ExitCode)
+}
+
+// Run the test binary under unshare --fork --pid --mount-proc to exercise
+// the ordinary create path with sandboxd as the namespace init.
+func TestPID1ReapsRunscCreate(t *testing.T) {
+	if os.Getpid() != 1 {
+		t.Skip("requires a private PID namespace")
+	}
+	root := t.TempDir()
+	client := NewClientWithOptions(filepath.Join(root, "runsc"), root, Options{FilestoreDir: root})
+	t.Setenv("STATE", client.stateFilePath("fresh"))
+	const script = `#!/bin/sh
+(sleep .1) &
+echo "$!" > "$STATE.helper"
+(exit 0) &
+printf '{"sandbox":{"pid":%d}}' "$!" > "$STATE"
+`
+	require.NoError(t, os.WriteFile(client.Binary, []byte(script), 0700))
+	require.NoError(t, client.Create(t.Context(), StartArgs{ID: "fresh", BundleDir: root}))
+	data, err := os.ReadFile(client.stateFilePath("fresh") + ".helper")
+	require.NoError(t, err)
+	helper := filepath.Join("/proc", strings.TrimSpace(string(data)))
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(helper)
+		return os.IsNotExist(err)
+	}, 3*time.Second, 10*time.Millisecond)
 }
 
 type unavailableWaitClient struct{ successfulRunscClient }
