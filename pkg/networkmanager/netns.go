@@ -26,6 +26,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -160,6 +161,11 @@ func setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, r
 		return "", fmt.Errorf("configure ephemeral default route: %w", err)
 	}
 
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(namespace), &stat); err != nil {
+		return "", fmt.Errorf("identify created network namespace: %w", err)
+	}
+	resource.NetNSInode = stat.Ino
 	keepNamespace = true
 	return path, nil
 }
@@ -182,6 +188,27 @@ func createNamedNetNS(name string) (netns.NsHandle, error) {
 		return netns.None(), fmt.Errorf("restore current network namespace: %w", err)
 	}
 	return namespace, nil
+}
+
+// A successful setup transfers ownership of this exact mount to the lease.
+// Older records have no inode and need the startup ownership index.
+func (m *InterfaceManager) deleteLeasedNamespace(r *NetResource) error {
+	if r.NetNSPath == "" {
+		return nil
+	}
+	if r.NetNSInode != 0 {
+		var stat unix.Stat_t
+		if err := unix.Stat(r.NetNSPath, &stat); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if stat.Ino != r.NetNSInode {
+			return fmt.Errorf("refuse to unmount replaced network namespace %s", r.NetNSPath)
+		}
+	}
+	return m.deleteEphemeral(r.NetNSPath)
 }
 
 func deleteEphemeralNetNS(path string) error {

@@ -87,6 +87,7 @@ const (
 	ResourceNameInterface = "interface"
 
 	ResourceAnnotationKeyPrefix = "sandbox.akernel.dev/resource-"
+	XPUStartPendingLabel        = "sandbox.akernel.dev/xpu-start-pending"
 	CgroupPathPrefix            = "/sandbox/"
 )
 

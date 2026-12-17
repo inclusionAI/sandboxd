@@ -48,6 +48,10 @@ to configure cooperative workloads and reject unsupported requests early, but
 the `Checkpoint` and restore `Start` RPCs remain authoritative and validate the
 runtime again when they execute.
 
+### Retrying teardown
+
+Start and Restore record the sandbox owner and a per-checkout identity for pooled resources. Delete can return an error after releasing only some resources. Retrying teardown checks the original cgroup lease before a timeout drain or recycle and the exact interface lease before deactivation or release. On restart the daemon uses the highest published checkout serial for a shared cgroup path. Pre-upgrade bundles without serials require a unique owner. Conflicting unversioned claims stop recovery so an operator can reconcile the bundles without draining a live guest. The daemon reserves the `sandbox.akernel.dev/cgroup-lease` label and `sandbox.akernel.dev/resource-` prefix.
+
 ## Checkpoint API
 
 `CheckpointRequest` contains:
@@ -127,7 +131,7 @@ The two restore settings in `[plugin.resource]` apply independently to hardware 
 
 The automatic pool uses the smaller of GOMAXPROCS and 128 at first use. It does not track subsequent CPU or memory pressure. Other values are rejected at startup. Permits cover manifest inspection through backend cleanup after filesystem, network and cgroup preparation. At most four readers decode v2 manifests concurrently. A manifest must be a regular file of at most 1 MiB, with no final symlink. The server uses one decoded manifest for admission and execution. Keep all input components immutable throughout restore and for as long as guests reference them.
 
-The server takes restore and any required checkpoint slots and reserves node capacity before taking the runtime recovery lock. For ordinary v2 overlays, it checks the requested or default disk limit and attempts a reflink in private staging storage. Unsupported reflinks use a separate process-wide permit for one full overlay copy at a time before recovery. Cancellation is checked between 256 KiB chunks. This bounds concurrent copy work, though dirty pages can outlive the permit. A queued Firecracker capture binds to the original instance generation. Delete can retire that generation while the capture waits. Reusing the ID then causes the old capture to fail before preparing output, changing cgroups or calling the runtime.
+The server takes restore and any required checkpoint slots and reserves node capacity before taking the runtime recovery lock. For ordinary v2 overlays, it checks the requested or default disk limit and attempts a reflink in private staging storage. Unsupported reflinks use a separate process-wide permit for one full overlay copy at a time before recovery. Cancellation is checked between 256 KiB chunks. This bounds concurrent copy work, though dirty pages can outlive the permit. A queued Firecracker capture binds to the original instance generation. Delete can retire that generation while the capture waits. Reusing the ID then causes the old capture to fail before preparing output, changing cgroups or calling the runtime. On v1 and hybrid hierarchies, sandboxd also verifies the cgroup path, owner and checkout serial under the path lock before each limit read and update. If a partial Delete has already returned the group to the pool, the queued capture fails without touching the next owner’s limits.
 
 ## runsc background restore
 
@@ -534,6 +538,8 @@ If that save fails, shutdown logs the error, leaves cgroup state dirty for a pos
 Already in-flight `Start` requests are not drained by this shutdown path. A request that passed admission before shutdown can still allocate resources or finish after the explicit save, and that save cannot include later allocations. Closing readiness, retaining dirty state and periodic saving do not guarantee persistence of this late state before process exit. These limits also mean that bounded RPC waiting does not force stuck kernel operations to complete or establish a fully drained shutdown.
 
 ## Restore through Start
+
+Concurrent network lease persistence barriers may share one committed active-set snapshot when their mutations precede that snapshot. A lease is still handed to a runtime only after a successful durable commit covering its barrier; an earlier or failed commit cannot acknowledge a later mutation. The stored lease format, recovery ownership, rollback and quarantine behavior remain unchanged.
 
 To restore, the caller sends a normal `StartRequest` for the target sandbox and
 sets:

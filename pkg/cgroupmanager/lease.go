@@ -15,12 +15,14 @@
 package cgroupmanager
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/containerd/cgroups/v3"
 	"github.com/containerd/cgroups/v3/cgroup2"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
@@ -62,6 +64,42 @@ func (c *CgroupManager) WorkloadsEmpty(sibling string) (bool, error) {
 	return err == nil && !populated, err
 }
 
+// Unified reports whether checkpoint writers use the separate v2 subtree.
+func (c *CgroupManager) Unified() bool {
+	return c.ops.mode() == cgroups.Unified
+}
+
+var ErrStaleLease = errors.New("stale cgroup lease")
+
+// Hold the same path lock as RecycleLease until the actual control-file
+// operation finishes. A prior read does not authorize a later write.
+func (c *CgroupManager) lockLease(name string, expected Lease) (func(), error) {
+	unlock, _ := c.leaseLocks.Acquire(context.Background(), name)
+	if active, ok := c.usingID.Get(name); !ok || expected.OwnerID == "" || active != expected {
+		unlock()
+		return nil, fmt.Errorf("%w for %s", ErrStaleLease, name)
+	}
+	return unlock, nil
+}
+
+func (c *CgroupManager) ReadMemoryLimitForLease(name string, expected Lease) (int64, error) {
+	unlock, err := c.lockLease(name, expected)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	return c.ReadMemoryLimit(name)
+}
+
+func (c *CgroupManager) PrepareForLease(name string, expected Lease, resource *runtime.LinuxSandboxResources) error {
+	unlock, err := c.lockLease(name, expected)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return c.Prepare(name, resource)
+}
+
 // Prepare applies the per-sandbox controls to an allocated, already-clean
 // cgroup. Cleanup and OOM state reset happen when the previous owner recycles
 // the cgroup.
@@ -69,7 +107,7 @@ func (c *CgroupManager) Prepare(
 	name string,
 	resource *runtime.LinuxSandboxResources,
 ) error {
-	if !belongsToRoot(name, c.rootName) || !c.usingID.Has(name) {
+	if active, ok := c.usingID.Get(name); !belongsToRoot(name, c.rootName) || !ok || active.OwnerID == "" {
 		return fmt.Errorf("cgroup %s is not an allocated child of %s", name, c.rootName)
 	}
 	if err := c.ops.update(name, sandboxResources(resource)); err != nil {
@@ -99,7 +137,7 @@ var ErrStaleOOMLease = errors.New("stale cgroup OOM lease")
 // OOMEvent closes on the first OOM of this lease, independently of runtime
 // exit. Cached cgroups receive a fresh event channel when reset.
 func (c *CgroupManager) OOMEvent(name string) (<-chan struct{}, error) {
-	if !belongsToRoot(name, c.rootName) || !c.usingID.Has(name) {
+	if active, ok := c.usingID.Get(name); !belongsToRoot(name, c.rootName) || !ok || active.OwnerID == "" {
 		return nil, fmt.Errorf("cgroup %s is not active", name)
 	}
 	w, ok := c.oom.(oomLeaseWatcher)
@@ -116,12 +154,33 @@ func (c *CgroupManager) KillOnOOM(name string, event <-chan struct{}) error {
 	if !ok {
 		return fmt.Errorf("cgroup OOM notifications unavailable")
 	}
-	return w.killOnOOM(name, event, func() error { return c.Kill(name) })
+	return w.killOnOOM(name, event, func() error { return c.killActive(name) })
 }
 
-// Kill drains only an allocated child. It does not release the lease; runtime
+// KillLease serializes timeout escalation with checkout consumption. It
+// must never drain a successor even if the runtime timed out on a retry.
+func (c *CgroupManager) KillLease(name string, expected Lease) error {
+	unlock, err := c.lockLease(name, expected)
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	return c.killActive(name)
+}
+
+// OOMEventFor rejects a stale bundle before it can bind a successor's event.
+func (c *CgroupManager) OOMEventFor(name string, expected Lease) (<-chan struct{}, error) {
+	unlock, err := c.lockLease(name, expected)
+	if err != nil {
+		return nil, ErrStaleOOMLease
+	}
+	defer unlock()
+	return c.OOMEvent(name)
+}
+
+// killActive drains only an allocated child. It does not release the lease; runtime
 // cleanup must succeed before resource accounting can be recycled.
-func (c *CgroupManager) Kill(name string) error {
+func (c *CgroupManager) killActive(name string) error {
 	if !belongsToRoot(name, c.rootName) || !c.cgroups.Has(name) || !c.usingID.Has(name) {
 		return fmt.Errorf("cgroup %s is not an active child of %s", name, c.rootName)
 	}

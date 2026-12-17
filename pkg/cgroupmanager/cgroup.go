@@ -15,6 +15,7 @@
 package cgroupmanager
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
 	"github.com/inclusionAI/sandboxd/internal/metrics"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
@@ -41,6 +43,18 @@ const (
 
 var errCgroupManagerStopped = errors.New("cgroup manager is stopped")
 
+// Lease identifies one checkout. Serial zero is reserved for pre-upgrade
+// bundles. A path-only pool snapshot never authorizes sandbox teardown.
+type Lease struct {
+	OwnerID string
+	Serial  uint64
+}
+
+type PublishedLease struct {
+	Path string
+	Lease
+}
+
 type CgroupManager struct {
 	// max is the pool ceiling: using + idle + in-flight creates never exceed it.
 	max       int
@@ -49,8 +63,10 @@ type CgroupManager struct {
 	pidsMax   int64
 	memoryMax int64
 
-	usingID cmap.ConcurrentMap[string, struct{}]
-	idleID  *util.Queue[string]
+	usingID    cmap.ConcurrentMap[string, Lease]
+	leaseLocks keyedlock.Locks
+	nextLease  atomic.Uint64
+	idleID     *util.Queue[string]
 
 	// cgroups contains every physical child owned by this manager, including
 	// active and cached cgroups.
@@ -206,11 +222,15 @@ func (c *CgroupManager) Status() ([]string, []string) {
 	return c.usingID.Keys(), c.idleID.List()
 }
 
-// Recycle synchronously returns an active cgroup to the clean idle cache.
-// Runtime teardown has already run, so draining and restoring the small set of
-// controls managed by sandboxd belongs on this release path, not Start.
-func (c *CgroupManager) Recycle(id string) error {
-	if _, active := c.usingID.Pop(id); !active {
+// RecycleLease consumes the matching checkout before starting cleanup.
+// Nothing can borrow the child until cleanForReuse has completed.
+func (c *CgroupManager) RecycleLease(id string, expected Lease) error {
+	unlock, _ := c.leaseLocks.Acquire(context.Background(), id)
+	active := c.usingID.RemoveCb(id, func(_ string, current Lease, exists bool) bool {
+		return exists && expected.OwnerID != "" && current == expected
+	})
+	unlock()
+	if !active {
 		return nil
 	}
 	c.storeDirty.Store(true)
@@ -256,22 +276,30 @@ func (c *CgroupManager) cleanForReuse(name string) error {
 	return nil
 }
 
-// Allocate hands out an idle cgroup name (e.g. "/sandbox/<id>"). On a cache
-// miss, creation remains serialized by the maintenance goroutine.
-func (c *CgroupManager) Allocate() (string, error) {
+// AllocateFor returns the identity to persist alongside the path in the OCI spec.
+func (c *CgroupManager) AllocateFor(owner string) (string, Lease, error) {
+	if owner == "" {
+		return "", Lease{}, errors.New("empty cgroup owner")
+	}
+	// Order checkouts after obtaining exclusive possession of the child.
+	// Start order can differ from checkout order when allocation stalls.
+	checkout := func(id string) (string, Lease, error) {
+		lease := Lease{OwnerID: owner, Serial: c.nextLease.Add(1)}
+		c.usingID.Set(id, lease)
+		c.storeDirty.Store(true)
+		return id, lease, nil
+	}
 	if c.stopped.Load() {
-		return "", errCgroupManagerStopped
+		return "", Lease{}, errCgroupManagerStopped
 	}
 	if id := c.idleID.Pop(); id != "" {
-		c.usingID.Set(id, struct{}{})
-		c.storeDirty.Store(true)
-		return id, nil
+		return checkout(id)
 	}
 
 	c.mu.Lock()
 	if c.total >= c.max {
 		c.mu.Unlock()
-		return "", errord.ErrResourceExhausted
+		return "", Lease{}, errord.ErrResourceExhausted
 	}
 	c.total++
 	c.mu.Unlock()
@@ -283,19 +311,17 @@ func (c *CgroupManager) Allocate() (string, error) {
 		c.mu.Lock()
 		c.total--
 		c.mu.Unlock()
-		return "", errCgroupManagerStopped
+		return "", Lease{}, errCgroupManagerStopped
 	}
 
 	select {
 	case res := <-req.result:
 		if res.err != nil {
-			return "", res.err
+			return "", Lease{}, res.err
 		}
-		c.usingID.Set(res.id, struct{}{})
-		c.storeDirty.Store(true)
-		return res.id, nil
+		return checkout(res.id)
 	case <-c.stopCh:
-		return "", errCgroupManagerStopped
+		return "", Lease{}, errCgroupManagerStopped
 	}
 }
 
@@ -399,11 +425,32 @@ func (c *CgroupManager) deleteCgroup(id string) {
 	}
 }
 
+// Resolve the complete set before choosing a checkout. A higher serial
+// cannot disambiguate any legacy claimant or a fork in the sequence.
+// An empty Lease pins the child without granting teardown authority.
+func resolveLeases(candidates []Lease) Lease {
+	var latest Lease
+	owners := make(map[uint64]string, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.OwnerID == "" || (len(candidates) > 1 && candidate.Serial == 0) {
+			return Lease{}
+		}
+		if owner, found := owners[candidate.Serial]; found && owner != candidate.OwnerID {
+			return Lease{}
+		}
+		owners[candidate.Serial] = candidate.OwnerID
+		if candidate.Serial >= latest.Serial {
+			latest = candidate
+		}
+	}
+	return latest
+}
+
 func NewCgroupManager(
 	db store.DbStore,
 	cfg config.ResourceConfig,
 	max int,
-	bundleLeases ...string,
+	bundleLeases ...PublishedLease,
 ) (*CgroupManager, error) {
 	if cfg.PidsMax < 0 {
 		return nil, fmt.Errorf("pids_max must be non-negative")
@@ -441,6 +488,10 @@ func NewCgroupManager(
 	if err != nil {
 		return nil, err
 	}
+	return recoverCgroupManager(db, cfg, max, rootName, memoryMax, ops, bundleLeases)
+}
+
+func recoverCgroupManager(db store.DbStore, cfg config.ResourceConfig, max int, rootName string, memoryMax int64, ops cgroupOps, bundleLeases []PublishedLease) (*CgroupManager, error) {
 	oom, err := ops.newOOMWatcher()
 	if err != nil {
 		return nil, err
@@ -479,7 +530,7 @@ func NewCgroupManager(
 		logrus.Infof("load existing cgroup num: %d", cgroups.Count())
 	}
 
-	usingIDs := cmap.New[struct{}]()
+	usingIDs := cmap.New[Lease]()
 	recoveryDirty := false
 	for _, id := range persisted.Items {
 		if !belongsToRoot(id, rootName) || !cgroups.Has(id) {
@@ -487,15 +538,33 @@ func NewCgroupManager(
 			recoveryDirty = true
 			continue
 		}
-		usingIDs.Set(id, struct{}{})
+		usingIDs.Set(id, Lease{})
 	}
 	// A daemon crash can leave the pool snapshot behind an acknowledged
 	// Start. Its published OCI bundle already identifies the live lease.
-	for _, id := range bundleLeases {
-		if belongsToRoot(id, rootName) && cgroups.Has(id) && !usingIDs.Has(id) {
-			usingIDs.Set(id, struct{}{})
+	var serial uint64
+	candidates := make(map[string][]Lease)
+	for _, published := range bundleLeases {
+		if published.Serial > serial {
+			serial = published.Serial
+		}
+		id := published.Path
+		if belongsToRoot(id, rootName) && cgroups.Has(id) {
+			candidates[id] = append(candidates[id], published.Lease)
+		}
+	}
+	for id, leases := range candidates {
+		if !usingIDs.Has(id) {
 			recoveryDirty = true
 		}
+		active := resolveLeases(leases)
+		if active.OwnerID == "" {
+			logrus.Warnf("quarantine cgroup %s with ambiguous bundle ownership", id)
+		}
+		usingIDs.Set(id, active)
+	}
+	if serial == ^uint64(0) {
+		return nil, errors.New("invalid cgroup lease sequence")
 	}
 
 	c := &CgroupManager{
@@ -517,7 +586,12 @@ func NewCgroupManager(
 		stopCh:     make(chan struct{}),
 	}
 
+	c.nextLease.Store(serial)
 	for id := range cgroups.Items() {
+		if active, inUse := usingIDs.Get(id); inUse && active.OwnerID == "" {
+			// Unknown ownership: preserve all controls and OOM state.
+			continue
+		}
 		if err := ops.setPidsLimit(id, cfg.PidsMax); err != nil {
 			return nil, fmt.Errorf("restore pids limit for cgroup %s: %w", id, err)
 		}

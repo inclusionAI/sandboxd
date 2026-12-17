@@ -5,7 +5,6 @@ import (
 	"os"
 	"testing"
 
-	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
@@ -36,10 +35,9 @@ func newTapRecoveryFixture(t *testing.T, tap *netlink.Tuntap) *tapRecoveryFixtur
 		listLinks: func() ([]net.Interface, error) {
 			return []net.Interface{{Name: tap.Attrs().Name, Index: tap.Attrs().Index}}, nil
 		},
-		listNetNS:       func() ([]os.DirEntry, error) { return nil, nil },
-		interfaces:      util.New(""),
-		usingInterfaces: cmap.New[struct{}](),
-		idleIp:          util.New(""),
+		listNetNS:  func() ([]os.DirEntry, error) { return nil, nil },
+		interfaces: util.New(""),
+		idleIp:     util.New(""),
 	}
 	return &tapRecoveryFixture{manager: m, linkOps: linkOps, tapName: tap.Attrs().Name}
 }
@@ -88,7 +86,7 @@ func activeLeaseWithIfindex(t *testing.T, ifindex int) string {
 func TestRecoveryRejectsExternallyReplacedActiveTap(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	lease := activeLeaseWithIfindex(t, 7)
-	f.manager.usingInterfaces.Set(lease, struct{}{})
+	f.manager.usingInterfaces.add(lease)
 
 	err := f.manager.load(sets.New[string]())
 	require.Error(t, err)
@@ -96,7 +94,7 @@ func TestRecoveryRejectsExternallyReplacedActiveTap(t *testing.T) {
 	assert.Contains(t, err.Error(), "ifindex 13, durable lease records 7")
 
 	// The durable lease is left untouched for the operator to resolve.
-	assert.True(t, f.manager.usingInterfaces.Has(lease))
+	assert.True(t, f.manager.usingInterfaces.has(lease))
 	assert.Zero(t, f.linkOps.setUpCount,
 		"a replaced endpoint must not be adopted (no LinkSetUp)")
 }
@@ -138,11 +136,11 @@ func TestAllocationRefreshKeepsLeaseAndExternalStringConsistent(t *testing.T) {
 	// consumer); markUsing is the post-pop validation Allocate runs.
 	stale := activeLeaseWithIfindex(t, 7)
 
-	handedOut, err := f.manager.markUsing(stale)
+	handedOut, err := f.manager.markUsing(stale, "sbox-owner")
 	require.NoError(t, err)
 
 	// The stored key IS the handed-out string (with current bookkeeping).
-	assert.True(t, f.manager.usingInterfaces.Has(handedOut))
+	assert.True(t, f.manager.usingInterfaces.has(handedOut))
 	refreshed, err := NewNetResource(handedOut)
 	require.NoError(t, err)
 	assert.EqualValues(t, 13, refreshed.Interface.Index)

@@ -15,22 +15,34 @@
 package networkmanager
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 
+	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
+
+type ephemeralClaim struct {
+	key      string
+	resource *NetResource
+}
 
 // load reconciles durable leases against the versioned endpoint schema. Pooled
 // runtimes recover only TAPs. runc's explicitly ephemeral veth/netns leases
 // retain their independent lifecycle.
 func (m *InterfaceManager) load(ips sets.Set[string]) error {
+	return m.loadLeases(ips, m.usingInterfaces.snapshot())
+}
+
+func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error {
 	_, ipv4Net, err := net.ParseCIDR(m.IpRange)
 	if err != nil {
 		return err
@@ -65,8 +77,10 @@ func (m *InterfaceManager) load(ips sets.Set[string]) error {
 	}
 
 	activeTapByIP := make(map[string]string)
-	ephemeralLeases := make(map[string]*NetResource)
-	for _, id := range m.usingInterfaces.Keys() {
+	var ephemeralLeases []ephemeralClaim
+	namespaces := make(map[string]int)
+	livePaths := make(map[string]string)
+	for _, id := range keys {
 		resource, parseErr := NewNetResource(id)
 		if parseErr != nil {
 			return fmt.Errorf("decode durable network lease: %w", parseErr)
@@ -75,7 +89,15 @@ func (m *InterfaceManager) load(ips sets.Set[string]) error {
 			return fmt.Errorf("durable network lease is missing interface metadata: %s", id)
 		}
 		if resource.Lifecycle == InterfaceLifecycleEphemeral {
-			ephemeralLeases[id] = resource
+			ephemeralLeases = append(ephemeralLeases, ephemeralClaim{id, resource})
+			path := filepath.Clean(resource.NetNSPath)
+			namespaces[path]++
+			if resource.NetNSPath != "" && hostIPs.Has(resource.Ip.String()) {
+				if other := livePaths[path]; other != "" && other != id {
+					return fmt.Errorf("conflicting live ephemeral leases for %s", path)
+				}
+				livePaths[path] = id
+			}
 			continue
 		}
 		if resource.EndpointType == "" &&
@@ -106,50 +128,80 @@ func (m *InterfaceManager) load(ips sets.Set[string]) error {
 		ips.Delete(ip.String())
 	}
 
-	// Ephemeral peers live in named namespaces, so host net.Interfaces cannot
-	// see them. Reconcile their durable leases against the host end, which stays
-	// visible and whose deterministic name encodes the allocated IP.
-	ephemeralByIP := make(map[string]string)
+	// Index every claimant before cleaning any missing host end. An old
+	// durable key may share a legacy path with a different, live token.
+	published, err := m.publishedEphemeral()
+	if err != nil {
+		return err
+	}
 	knownNetNS := sets.New[string]()
-	for id, resource := range ephemeralLeases {
-		ip := resource.Ip.String()
+	ephemeralByIP := make(map[string]string)
+	for path := range namespaces {
+		knownNetNS.Insert(path)
+	}
+	for path, claim := range published {
+		knownNetNS.Insert(path)
+		if other := livePaths[path]; other != "" && other != claim.key {
+			return fmt.Errorf("conflicting published and live ephemeral leases for %s", path)
+		}
+		ip := claim.resource.Ip.String()
+		if other := ephemeralByIP[ip]; other != "" && other != claim.key {
+			return fmt.Errorf("conflicting published ephemeral devices for %s", ip)
+		}
+		ephemeralByIP[ip] = claim.key
+		ips.Delete(ip)
+	}
+	for _, claim := range ephemeralLeases {
+		ip := claim.resource.Ip.String()
 		if !hostIPs.Has(ip) {
-			m.usingInterfaces.Pop(id)
+			continue
+		}
+		if other := ephemeralByIP[ip]; other != "" && other != claim.key {
+			return fmt.Errorf("conflicting ephemeral devices for %s", ip)
+		}
+		ephemeralByIP[ip] = claim.key
+	}
+	for _, claim := range ephemeralLeases {
+		id, resource := claim.key, claim.resource
+		ip := resource.Ip.String()
+		path := filepath.Clean(resource.NetNSPath)
+		unclaimed := published[path].key == "" && namespaces[path] == 1
+		if !hostIPs.Has(ip) {
+			m.usingInterfaces.remove(id)
 			m.storeMark.Store(true)
-			if deleteErr := m.deleteEphemeral(resource.NetNSPath); deleteErr != nil {
-				logrus.Warnf("drop stale ephemeral lease %s: %v", id, deleteErr)
+			if unclaimed {
+				if err := m.deleteLeasedNamespace(resource); err != nil {
+					logrus.Warnf("drop stale ephemeral lease %s: %v", id, err)
+				}
 			}
 			continue
 		}
-		if m.sandboxRoot != "" {
-			sandboxID, idErr := sandboxIDFromEphemeralNetNSPath(resource.NetNSPath)
+		// A failed setup may have quarantined only a veth, with no mount.
+		orphan := resource.NetNSPath == ""
+		if !orphan && m.sandboxRoot != "" && unclaimed {
+			sandboxID, idErr := sandboxIDFromEphemeralNetNSPath(path)
 			if idErr != nil {
-				ips.Delete(ip)
-				logrus.Warnf("retain invalid ephemeral lease %s: %v", id, idErr)
-				continue
+				return idErr
 			}
-			metadataPath := filepath.Join(m.sandboxRoot, sandboxID, config.SandboxMetaFile)
-			if _, statErr := os.Stat(metadataPath); os.IsNotExist(statErr) {
-				if destroyErr := m.destroyDevice(*resource.Interface); destroyErr != nil {
-					ips.Delete(ip)
-					logrus.Warnf("retain orphaned ephemeral lease %s: %v", id, destroyErr)
-					continue
-				}
+			_, statErr := os.Stat(filepath.Join(m.sandboxRoot, sandboxID, config.SandboxMetaFile))
+			orphan = os.IsNotExist(statErr)
+		}
+		if orphan {
+			if destroyErr := m.destroyDevice(*resource.Interface); destroyErr == nil {
 				hostIPs.Delete(ip)
-				m.usingInterfaces.Pop(id)
+				delete(ephemeralByIP, ip)
+				m.usingInterfaces.remove(id)
 				m.storeMark.Store(true)
-				if deleteErr := m.deleteEphemeral(resource.NetNSPath); deleteErr != nil {
-					logrus.Warnf("delete orphaned ephemeral namespace %s: %v", resource.NetNSPath, deleteErr)
+				if unclaimed {
+					if err := m.deleteLeasedNamespace(resource); err != nil {
+						logrus.Warnf("delete orphaned ephemeral namespace %s: %v", path, err)
+					}
 				}
 				continue
-			} else if statErr != nil {
-				ips.Delete(ip)
-				logrus.Warnf("retain ephemeral lease %s after metadata check failed: %v", id, statErr)
-				continue
+			} else {
+				logrus.Warnf("retain orphaned ephemeral lease %s: %v", id, destroyErr)
 			}
 		}
-		ephemeralByIP[ip] = id
-		knownNetNS.Insert(filepath.Clean(resource.NetNSPath))
 		ips.Delete(ip)
 	}
 
@@ -256,8 +308,67 @@ func (m *InterfaceManager) load(ips sets.Set[string]) error {
 	logrus.Debugf(
 		"load network interface idle num: %v, using num: %v, idle ip: %v",
 		m.interfaces.Length(),
-		m.usingInterfaces.Count(),
+		m.usingInterfaces.count(),
 		m.idleIp.Length(),
 	)
 	return nil
+}
+
+// publishedEphemeral also protects mounts and host devices absent from
+// the pool snapshot. Read only the network annotation from each bundle.
+func (m *InterfaceManager) publishedEphemeral() (map[string]ephemeralClaim, error) {
+	byPath := make(map[string]ephemeralClaim)
+	if m.sandboxRoot == "" {
+		return byPath, nil
+	}
+	entries, err := os.ReadDir(m.sandboxRoot)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !config.IsValidSandboxID(entry.Name()) {
+			continue
+		}
+		dir := filepath.Join(m.sandboxRoot, entry.Name())
+		var spec struct{ Annotations map[string]string }
+		data, err := os.ReadFile(filepath.Join(dir, config.SandboxSpecFile))
+		if os.IsNotExist(err) {
+			data, err = os.ReadFile(filepath.Join(dir, config.SandboxMetaFile))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			var meta runtime.SandboxMetadata
+			if err := proto.Unmarshal(data, &meta); err != nil {
+				return nil, err
+			}
+			if meta.Labels[config.XPUStartPendingLabel] != "true" {
+				continue
+			}
+			spec.Annotations = meta.Labels
+		} else if err != nil {
+			return nil, err
+		} else if err := json.Unmarshal(data, &spec); err != nil {
+			return nil, err
+		}
+		key := spec.Annotations[config.ResourceAnnotationKeyPrefix+config.ResourceNameInterface]
+		if key == "" {
+			continue
+		}
+		resource, err := NewNetResource(key)
+		if err != nil {
+			return nil, err
+		}
+		if resource.Lifecycle != InterfaceLifecycleEphemeral || resource.NetNSPath == "" {
+			continue
+		}
+		path := filepath.Clean(resource.NetNSPath)
+		if other := byPath[path].key; other != "" && other != key {
+			return nil, fmt.Errorf("conflicting published ephemeral leases for %s", path)
+		}
+		byPath[path] = ephemeralClaim{key, resource}
+	}
+	return byPath, nil
 }

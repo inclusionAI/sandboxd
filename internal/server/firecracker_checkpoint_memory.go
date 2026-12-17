@@ -25,6 +25,7 @@ import (
 	"github.com/containerd/cgroups/v3"
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/inclusionAI/sandboxd/pkg/runtime/firecracker"
@@ -98,7 +99,7 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 	ctx context.Context,
 	runtimeName string,
 	sandboxID string,
-	cgroupPath string,
+	checkout cgroupmanager.PublishedLease,
 	guestResources *runtime.LinuxSandboxResources,
 	handler svc.Handler,
 	operation func() error,
@@ -107,10 +108,30 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 		return operation()
 	}
 	// On cgroup v2 the paused writer moves to the budgeted sibling.
-	if cgroups.Mode() == cgroups.Unified {
+	if h.cgroupMgr == nil {
+		if cgroups.Mode() == cgroups.Unified {
+			return operation()
+		}
+		return errors.New("Firecracker checkpoint requires a managed cgroup")
+	}
+	if h.cgroupMgr.Unified() {
 		return operation()
 	}
-	return h.firecrackerMemory().withHeadroom(ctx, sandboxID, cgroupPath, guestResources, handler, "checkpoint", false, operation)
+	if checkout.OwnerID != sandboxID {
+		return cgroupmanager.ErrStaleLease
+	}
+	memory := firecrackerMemory{
+		readLimit: func(path string) (int64, error) {
+			return h.cgroupMgr.ReadMemoryLimitForLease(path, checkout.Lease)
+		},
+		prepare: func(path string, r *runtime.LinuxSandboxResources) error {
+			return h.cgroupMgr.PrepareForLease(path, checkout.Lease, r)
+		},
+	}
+	if h.resourceMod != nil {
+		memory.reserve = h.resourceMod.ReserveTransientMemory
+	}
+	return memory.withHeadroom(ctx, sandboxID, checkout.Path, guestResources, handler, "checkpoint", false, operation)
 }
 
 // Private File mappings fault guest pages inside the normal VMM cgroup.

@@ -26,6 +26,7 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
@@ -190,7 +191,7 @@ func (h *sandboxService) checkpoint(
 	}
 	defer releaseManagedCapture()
 
-	cgroupPath := ""
+	var checkout cgroupmanager.PublishedLease
 	var resources *runtime.LinuxSandboxResources
 	if config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
 		resource, resourceErr := h.sandboxManager.CollectResourceByID(request.ID)
@@ -198,7 +199,7 @@ func (h *sandboxService) checkpoint(
 			_ = directory.cleanup()
 			return nil, errord.ToGRPC(resourceErr)
 		}
-		cgroupPath = resource.Resources[config.ResourceNameCgroup]
+		checkout = cgroupmanager.PublishedLease{Path: resource.Resources[config.ResourceNameCgroup], Lease: resource.CgroupLease}
 		resources = checkpointGuestMemoryResources(sandbox.Spec)
 		if resources == nil {
 			resources = sandbox.Status.Get().Resources
@@ -218,14 +219,14 @@ func (h *sandboxService) checkpoint(
 		checkpointCtx,
 		sandbox.Metadata.RuntimeHandler,
 		request.ID,
-		cgroupPath,
+		checkout,
 		resources,
 		handler,
 		func() error {
 			return checkpointHandler.Checkpoint(checkpointCtx, svc.CheckpointConfig{
 				ID:           request.ID,
 				Directory:    directory.path,
-				CgroupPath:   cgroupPath,
+				CgroupPath:   checkout.Path,
 				Compress:     request.Compress,
 				LeaveRunning: request.LeaveRunning,
 				SnapshotType: request.SnapshotType,

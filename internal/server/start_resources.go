@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/sirupsen/logrus"
@@ -40,8 +41,8 @@ func (h *sandboxService) prepareStartResources(runtimeName, sandboxID string) (*
 	return prepareRequiredStartResources(
 		sandboxID,
 		required,
-		func(name string) (string, *networkmanager.NetResource, error) {
-			return h.allocateStartResource(runtimeName, sandboxID, name)
+		func(name string, lease *cgroupmanager.Lease) (string, *networkmanager.NetResource, error) {
+			return h.allocateStartResource(runtimeName, sandboxID, name, lease)
 		},
 		h.releaseStartResources,
 	)
@@ -50,15 +51,16 @@ func (h *sandboxService) prepareStartResources(runtimeName, sandboxID string) (*
 func prepareRequiredStartResources(
 	sandboxID string,
 	required []string,
-	allocate func(string) (string, *networkmanager.NetResource, error),
+	allocate func(string, *cgroupmanager.Lease) (string, *networkmanager.NetResource, error),
 	release func(sandbox.OccupiedResource) error,
 ) (*preparedStartResources, error) {
 	results := make([]resourceResult, len(required))
 	var wg sync.WaitGroup
 	for i, name := range required {
 		wg.Go(func() {
-			value, network, err := allocate(name)
-			results[i] = resourceResult{name: name, value: value, network: network, err: err}
+			var lease cgroupmanager.Lease
+			value, network, err := allocate(name, &lease)
+			results[i] = resourceResult{lease: lease, name: name, value: value, network: network, err: err}
 		})
 	}
 	wg.Wait()
@@ -79,6 +81,9 @@ func prepareRequiredStartResources(
 			continue
 		}
 		resources.Resources[result.name] = result.value
+		if result.name == config.ResourceNameCgroup {
+			resources.CgroupLease = result.lease
+		}
 		if result.network != nil {
 			resources.network = result.network
 			resources.sandboxIP = result.network.Ip.String()
@@ -112,6 +117,7 @@ func requiredStartResources(runtimeName string, disableCgroup bool) ([]string, e
 }
 
 type resourceResult struct {
+	lease   cgroupmanager.Lease
 	name    string
 	value   string
 	network *networkmanager.NetResource
@@ -122,6 +128,7 @@ func (h *sandboxService) allocateStartResource(
 	runtimeName,
 	sandboxID,
 	name string,
+	lease *cgroupmanager.Lease,
 ) (string, *networkmanager.NetResource, error) {
 	started := time.Now()
 	defer func() {
@@ -138,7 +145,8 @@ func (h *sandboxService) allocateStartResource(
 		if h.cgroupMgr == nil {
 			return "", nil, fmt.Errorf("cgroup manager not configured")
 		}
-		value, err := h.cgroupMgr.Allocate()
+		value, checkout, err := h.cgroupMgr.AllocateFor(sandboxID)
+		*lease = checkout
 		return value, nil, err
 	case config.ResourceNameInterface:
 		if h.networkMgr == nil {
@@ -164,7 +172,7 @@ func (h *sandboxService) deactivateStartNetwork(resources sandbox.OccupiedResour
 	if h.networkMgr == nil {
 		return fmt.Errorf("network manager not configured")
 	}
-	if err := h.networkMgr.Deactivate(resource); err != nil {
+	if err := h.networkMgr.withLease(resources.ID, resource, endpointPool.Deactivate); err != nil {
 		return fmt.Errorf("deactivate sandbox network endpoint: %w", err)
 	}
 	return nil
@@ -173,7 +181,7 @@ func (h *sandboxService) deactivateStartNetwork(resources sandbox.OccupiedResour
 func (h *sandboxService) releaseStartResources(resources sandbox.OccupiedResource) error {
 	var errs []error
 	for name, value := range resources.Resources {
-		if err := h.releaseStartResource(name, value); err != nil {
+		if err := h.releaseStartResource(resources, name, value); err != nil {
 			errs = append(errs, fmt.Errorf("release resource %s[%s] failed: %w", name, value, err))
 			continue
 		}
@@ -182,18 +190,21 @@ func (h *sandboxService) releaseStartResources(resources sandbox.OccupiedResourc
 	return errors.Join(errs...)
 }
 
-func (h *sandboxService) releaseStartResource(name, value string) error {
+func (h *sandboxService) releaseStartResource(resources sandbox.OccupiedResource, name, value string) error {
 	switch name {
 	case config.ResourceNameCgroup:
 		if h.cgroupMgr == nil {
 			return fmt.Errorf("cgroup manager not configured")
 		}
-		return h.cgroupMgr.Recycle(value)
+		if resources.CgroupLease.OwnerID != resources.ID || resources.ID == "" {
+			return nil
+		}
+		return h.cgroupMgr.RecycleLease(value, resources.CgroupLease)
 	case config.ResourceNameInterface:
 		if h.networkMgr == nil {
 			return fmt.Errorf("network manager not configured")
 		}
-		return h.networkMgr.Release(value)
+		return h.networkMgr.withLease(resources.ID, value, endpointPool.Release)
 	default:
 		return fmt.Errorf("resource %s is not registered", name)
 	}
