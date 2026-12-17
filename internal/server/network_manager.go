@@ -40,6 +40,7 @@ type endpointPool interface {
 	Recycle(string) error
 	Deactivate(string) error
 	Release(string) error
+	ReleaseAfterRuncDelete(string) error
 	Discard(string) error
 }
 

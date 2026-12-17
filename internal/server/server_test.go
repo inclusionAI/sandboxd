@@ -1651,6 +1651,47 @@ func (m *retryTAP) Release(string) error {
 	return nil
 }
 
+type runcDeletePool struct {
+	retryTAP
+	confirmed []string
+}
+
+func (m *runcDeletePool) ReleaseAfterRuncDelete(key string) error {
+	m.confirmed = append(m.confirmed, key)
+	if len(m.confirmed) == 1 {
+		return syscall.EBUSY
+	}
+	return nil
+}
+
+func TestRuncNetworkReleaseRequiresSuccessfulDelete(t *testing.T) {
+	const id = "sbox-runc-retry"
+	handler := &retryXPUStartDelete{fail: true}
+	s := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunc: handler})
+	pool := &runcDeletePool{}
+	s.networkMgr.iface = pool
+	key := (&networkmanager.NetResource{Lifecycle: networkmanager.InterfaceLifecycleEphemeral, OwnerID: id, LeaseID: "token"}).ToString()
+	res := sandbox.OccupiedResource{ID: id, Resources: map[string]string{config.ResourceNameInterface: key}}
+	require.NoError(t, s.releaseStartResources(res))
+	require.Equal(t, 1, pool.calls)
+	dir := filepath.Join(s.config.RootDir, "containers", id)
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	spec, err := json.Marshal(map[string]any{"linux": map[string]string{}, "annotations": res.ToLabels()})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, config.SandboxSpecFile), spec, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "runtime.json"), []byte(`{"runtime":"runc"}`), 0644))
+	require.NoError(t, s.sandboxManager.StoreMetadata(id, &runtime.SandboxMetadata{ID: id, RuntimeHandler: config.RuntimeNameRunc}))
+
+	require.ErrorContains(t, s.deleteSandboxRuntime(t.Context(), id), "runtime still live")
+	require.Empty(t, pool.confirmed)
+	handler.fail = false
+	require.ErrorIs(t, s.deleteSandboxRuntime(t.Context(), id), syscall.EBUSY)
+	require.FileExists(t, filepath.Join(dir, "runtime.json"))
+	require.NoError(t, s.deleteSandboxRuntime(t.Context(), id))
+	require.Equal(t, []string{key, key}, pool.confirmed)
+	require.NoDirExists(t, dir)
+}
+
 // Exercise the real Delete worker, OCI recovery, lease cache and kernel OOM
 // subscription. Only the runtime and second TAP lookup are simulated.
 func TestPartialDeleteRetryPreservesLiveCgroupIntegration(t *testing.T) {

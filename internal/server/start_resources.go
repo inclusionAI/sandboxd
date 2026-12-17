@@ -179,9 +179,13 @@ func (h *sandboxService) deactivateStartNetwork(resources sandbox.OccupiedResour
 }
 
 func (h *sandboxService) releaseStartResources(resources sandbox.OccupiedResource) error {
+	return h.releaseResources(resources, endpointPool.Release)
+}
+
+func (h *sandboxService) releaseResources(resources sandbox.OccupiedResource, releaseNetwork func(endpointPool, string) error) error {
 	var errs []error
 	for name, value := range resources.Resources {
-		if err := h.releaseStartResource(resources, name, value); err != nil {
+		if err := h.releaseStartResource(resources, name, value, releaseNetwork); err != nil {
 			errs = append(errs, fmt.Errorf("release resource %s[%s] failed: %w", name, value, err))
 			continue
 		}
@@ -190,7 +194,7 @@ func (h *sandboxService) releaseStartResources(resources sandbox.OccupiedResourc
 	return errors.Join(errs...)
 }
 
-func (h *sandboxService) releaseStartResource(resources sandbox.OccupiedResource, name, value string) error {
+func (h *sandboxService) releaseStartResource(resources sandbox.OccupiedResource, name, value string, releaseNetwork func(endpointPool, string) error) error {
 	switch name {
 	case config.ResourceNameCgroup:
 		if h.cgroupMgr == nil {
@@ -204,7 +208,7 @@ func (h *sandboxService) releaseStartResource(resources sandbox.OccupiedResource
 		if h.networkMgr == nil {
 			return fmt.Errorf("network manager not configured")
 		}
-		return h.networkMgr.withLease(resources.ID, value, endpointPool.Release)
+		return h.networkMgr.withLease(resources.ID, value, releaseNetwork)
 	default:
 		return fmt.Errorf("resource %s is not registered", name)
 	}

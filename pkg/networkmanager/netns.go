@@ -190,6 +190,15 @@ func createNamedNetNS(name string) (netns.NsHandle, error) {
 	return namespace, nil
 }
 
+func (m *InterfaceManager) namespaceInode(path string) (uint64, error) {
+	if m.statNetNS != nil {
+		return m.statNetNS(path)
+	}
+	var stat unix.Stat_t
+	err := unix.Stat(path, &stat)
+	return stat.Ino, err
+}
+
 // A successful setup transfers ownership of this exact mount to the lease.
 // Older records have no inode and need the startup ownership index.
 func (m *InterfaceManager) deleteLeasedNamespace(r *NetResource) error {
@@ -197,14 +206,14 @@ func (m *InterfaceManager) deleteLeasedNamespace(r *NetResource) error {
 		return nil
 	}
 	if r.NetNSInode != 0 {
-		var stat unix.Stat_t
-		if err := unix.Stat(r.NetNSPath, &stat); err != nil {
+		inode, err := m.namespaceInode(r.NetNSPath)
+		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 			return err
 		}
-		if stat.Ino != r.NetNSInode {
+		if inode != r.NetNSInode {
 			return fmt.Errorf("refuse to unmount replaced network namespace %s", r.NetNSPath)
 		}
 	}

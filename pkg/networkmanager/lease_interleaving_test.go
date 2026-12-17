@@ -71,8 +71,18 @@ func TestEveryTAPSnapshotRecoversAcrossTokenHandoff(t *testing.T) {
 	<-started
 	close(finishCopy)
 	<-db.entered
-	// B has installed its replacement key while the periodic commit is
-	// still blocked in StoreRaw. No part of that commit may observe B.
+	// Recycle cannot make A's TAP reusable until its removal commits.
+	require.True(t, m.usingInterfaces.has(a))
+	require.Zero(t, m.interfaces.Length())
+	db.proceed <- nil
+	require.NoError(t, <-saved)
+	var retiring storedInterfaceIDs
+	require.NoError(t, json.Unmarshal(<-db.entered, &retiring))
+	require.Empty(t, retiring.Items)
+	require.Zero(t, m.interfaces.Length())
+	recoverCommit(a)
+	db.proceed <- nil
+	<-db.entered
 	require.Eventually(t, func() bool { return m.storeRequest.Load() == 3 }, time.Second, time.Millisecond)
 	keys := m.usingInterfaces.snapshot()
 	require.Len(t, keys, 1)
@@ -84,10 +94,10 @@ func TestEveryTAPSnapshotRecoversAcrossTokenHandoff(t *testing.T) {
 	require.Equal(t, old.Ip, next.Ip)
 	require.NotEqual(t, old.LeaseID, next.LeaseID)
 	require.Equal(t, "sbox-b", next.OwnerID)
-	db.proceed <- nil
-	require.NoError(t, <-saved)
-	<-db.entered
-	recoverCommit(a)
+	stored, err := db.LoadRaw(config.BridgeIpBucket)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(stored, &retiring))
+	require.Empty(t, retiring.Items)
 	select {
 	case <-handedOut:
 		t.Fatal("handoff before B committed")

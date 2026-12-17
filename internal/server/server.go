@@ -394,6 +394,10 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		}
 		return errord.ToGRPC(err)
 	}
+	releaseNetwork := endpointPool.Release
+	if err == nil && c.Metadata.RuntimeHandler == config.RuntimeNameRunc {
+		releaseNetwork = endpointPool.ReleaseAfterRuncDelete
+	}
 	metrics.RecordRuntimeCallResult("delete", "success", c.Metadata.RuntimeHandler)
 	if h.resourceMod != nil {
 		h.resourceMod.ReleaseTransientMemory(
@@ -423,7 +427,7 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 			return fmt.Errorf("remove network ACL for sandbox %s: %w", sandboxID, aclErr)
 		}
 	}
-	if err := h.releaseStartResources(resource); err != nil {
+	if err := h.releaseResources(resource, releaseNetwork); err != nil {
 		return err
 	}
 

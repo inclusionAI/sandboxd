@@ -16,14 +16,17 @@ package networkmanager
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/internal/runcshim"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/proto"
@@ -78,8 +81,9 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 
 	activeTapByIP := make(map[string]string)
 	var ephemeralLeases []ephemeralClaim
-	namespaces := make(map[string]int)
-	livePaths := make(map[string]string)
+	durableIPs := make(map[string]int)
+	durablePaths := make(map[string]int)
+	livePaths := make(map[string]int)
 	for _, id := range keys {
 		resource, parseErr := NewNetResource(id)
 		if parseErr != nil {
@@ -91,12 +95,10 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		if resource.Lifecycle == InterfaceLifecycleEphemeral {
 			ephemeralLeases = append(ephemeralLeases, ephemeralClaim{id, resource})
 			path := filepath.Clean(resource.NetNSPath)
-			namespaces[path]++
+			durableIPs[resource.Ip.String()]++
+			durablePaths[path]++
 			if resource.NetNSPath != "" && hostIPs.Has(resource.Ip.String()) {
-				if other := livePaths[path]; other != "" && other != id {
-					return fmt.Errorf("conflicting live ephemeral leases for %s", path)
-				}
-				livePaths[path] = id
+				livePaths[path]++
 			}
 			continue
 		}
@@ -125,85 +127,79 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 			return fmt.Errorf("duplicate active TAP leases for %s: %s and %s", ip, previous, id)
 		}
 		activeTapByIP[ip.String()] = id
-		ips.Delete(ip.String())
+		if !m.retiring[id] {
+			ips.Delete(ip.String())
+		} else if resource.Interface.Name != util.IpToTap(ip.String()) {
+			return fmt.Errorf("invalid retiring TAP identity for %s", ip)
+		}
 	}
 
-	// Index every claimant before cleaning any missing host end. An old
-	// durable key may share a legacy path with a different, live token.
-	published, err := m.publishedEphemeral()
+	// Index all bundles and active keys before acting on any one of them.
+	bundles, err := m.ephemeralBundles("")
 	if err != nil {
 		return err
 	}
-	knownNetNS := sets.New[string]()
-	ephemeralByIP := make(map[string]string)
-	for path := range namespaces {
+	knownNetNS := bundles.uncertain.Clone()
+	held := bundles.uncertainIPs.Clone()
+	for path, owner := range bundles.published {
 		knownNetNS.Insert(path)
-	}
-	for path, claim := range published {
-		knownNetNS.Insert(path)
-		if other := livePaths[path]; other != "" && other != claim.key {
-			return fmt.Errorf("conflicting published and live ephemeral leases for %s", path)
+		// A matching durable key is accounted for below, after recovery.
+		if !m.usingInterfaces.has(owner.key) {
+			held.Insert(owner.resource.Ip.String())
 		}
-		ip := claim.resource.Ip.String()
-		if other := ephemeralByIP[ip]; other != "" && other != claim.key {
-			return fmt.Errorf("conflicting published ephemeral devices for %s", ip)
-		}
-		ephemeralByIP[ip] = claim.key
-		ips.Delete(ip)
 	}
 	for _, claim := range ephemeralLeases {
-		ip := claim.resource.Ip.String()
-		if !hostIPs.Has(ip) {
-			continue
+		r := claim.resource
+		ip, path := r.Ip.String(), filepath.Clean(r.NetNSPath)
+		knownNetNS.Insert(path)
+		_, peerOnHost := peerByIP[ip]
+		_, tapOnHost := tapByIP[ip]
+		live := hostIPs.Has(ip)
+		// Missing old host ends sharing a successor's path can be forgotten
+		// without ever touching the mount, even for pre-inode records.
+		owner := bundles.published[path].key
+		shared := !live && (livePaths[path] > 0 || (owner != "" && owner != claim.key))
+		var err error
+		switch {
+		case durableIPs[ip] != 1 || activeTapByIP[ip] != "":
+			err = fmt.Errorf("multiple durable leases")
+		case tapOnHost || m.retiring[claim.key]:
+			err = fmt.Errorf("conflicting TAP or discard intent")
+		case bundles.uncertainIPs.Has(ip):
+			err = fmt.Errorf("ambiguous ephemeral IP ownership")
+		case shared:
+			err = m.retireLease(claim.key)
+		case !live && durablePaths[path] > 1 && r.NetNSPath != "":
+			err = fmt.Errorf("multiple stale leases for namespace")
+		case bundles.uncertain.Has(path) || livePaths[path] > 1 || (peerOnHost && r.NetNSPath != ""):
+			err = fmt.Errorf("ambiguous namespace ownership")
+		default:
+			err = m.recoverEphemeral(claim, bundles, live)
 		}
-		if other := ephemeralByIP[ip]; other != "" && other != claim.key {
-			return fmt.Errorf("conflicting ephemeral devices for %s", ip)
+		if err != nil {
+			logrus.Warnf("quarantine ephemeral lease for %s (%s): %v", ip, path, err)
+			if m.quarantined == nil {
+				m.quarantined = make(map[string]error)
+			}
+			m.quarantined[claim.key] = err
 		}
-		ephemeralByIP[ip] = claim.key
+		if m.usingInterfaces.has(claim.key) {
+			held.Insert(ip)
+		} else if live {
+			hostIPs.Delete(ip)
+		}
 	}
-	for _, claim := range ephemeralLeases {
-		id, resource := claim.key, claim.resource
-		ip := resource.Ip.String()
-		path := filepath.Clean(resource.NetNSPath)
-		unclaimed := published[path].key == "" && namespaces[path] == 1
-		if !hostIPs.Has(ip) {
-			m.usingInterfaces.remove(id)
-			m.storeMark.Store(true)
-			if unclaimed {
-				if err := m.deleteLeasedNamespace(resource); err != nil {
-					logrus.Warnf("drop stale ephemeral lease %s: %v", id, err)
-				}
-			}
-			continue
-		}
-		// A failed setup may have quarantined only a veth, with no mount.
-		orphan := resource.NetNSPath == ""
-		if !orphan && m.sandboxRoot != "" && unclaimed {
-			sandboxID, idErr := sandboxIDFromEphemeralNetNSPath(path)
-			if idErr != nil {
-				return idErr
-			}
-			_, statErr := os.Stat(filepath.Join(m.sandboxRoot, sandboxID, config.SandboxMetaFile))
-			orphan = os.IsNotExist(statErr)
-		}
-		if orphan {
-			if destroyErr := m.destroyDevice(*resource.Interface); destroyErr == nil {
-				hostIPs.Delete(ip)
-				delete(ephemeralByIP, ip)
-				m.usingInterfaces.remove(id)
-				m.storeMark.Store(true)
-				if unclaimed {
-					if err := m.deleteLeasedNamespace(resource); err != nil {
-						logrus.Warnf("delete orphaned ephemeral namespace %s: %v", path, err)
-					}
-				}
-				continue
-			} else {
-				logrus.Warnf("retain orphaned ephemeral lease %s: %v", id, destroyErr)
+	// A damaged bundle can also outlive its DB key. If its mount is still
+	// present, unidentified host ends cannot safely be swept as orphans.
+	for path := range bundles.uncertain {
+		if livePaths[path] == 0 {
+			if _, err := m.namespaceInode(path); !os.IsNotExist(err) {
+				held = held.Union(hostIPs)
+				break
 			}
 		}
-		ips.Delete(ip)
 	}
+	ips.Delete(held.UnsortedList()...)
 
 	for ip, dev := range tapByIP {
 		link, linkErr := m.links().LinkByName(dev.Name)
@@ -232,10 +228,19 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 					dev.Name, link.Attrs().Index, stored.Interface.Index,
 				)
 			}
+			if m.retiring[activeID] {
+				if stored.Interface.Index <= 0 || link.Attrs().Name != stored.Interface.Name || link.Type() != "tuntap" {
+					return fmt.Errorf("cannot verify retiring TAP %s", dev.Name)
+				}
+				if err := m.links().LinkDel(link); err != nil {
+					return fmt.Errorf("delete retiring TAP %s: %w", dev.Name, err)
+				}
+				continue
+			}
 			if stateErr := m.setTapState(stored, true); stateErr != nil {
 				return fmt.Errorf("recover active pooled TAP %s: %w", dev.Name, stateErr)
 			}
-		} else {
+		} else if !held.Has(ip) {
 			if stateErr := m.setTapState(current, false); stateErr != nil {
 				return fmt.Errorf("recover idle pooled TAP %s: %w", dev.Name, stateErr)
 			}
@@ -244,6 +249,14 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		ips.Delete(ip)
 	}
 	for ip, id := range activeTapByIP {
+		// Only a durable discard intent permits a missing TAP. The IP
+		// remains in the candidate set until all removals have committed.
+		if m.retiring[id] {
+			if err := m.retireLease(id); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, found := tapByIP[ip]; !found {
 			return fmt.Errorf("active pooled TAP for %s is missing (lease %s)", ip, id)
 		}
@@ -255,8 +268,8 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		if !hostIPs.Has(ip) {
 			continue
 		}
-		if _, active := ephemeralByIP[ip]; active {
-			return fmt.Errorf("ephemeral veth peer %s unexpectedly remains in the host namespace", dev.Name)
+		if held.Has(ip) {
+			continue
 		}
 		if destroyErr := m.destroyDevice(dev); destroyErr != nil {
 			ips.Delete(ip)
@@ -270,7 +283,7 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 	// A host end without a durable ephemeral lease can only be left by an
 	// interrupted allocation. Delete it rather than making its IP allocatable.
 	for ip := range hostIPs {
-		if _, active := ephemeralByIP[ip]; active {
+		if held.Has(ip) {
 			continue
 		}
 		_, peerName := util.IpToVeth(ip)
@@ -314,61 +327,306 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 	return nil
 }
 
-// publishedEphemeral also protects mounts and host devices absent from
-// the pool snapshot. Read only the network annotation from each bundle.
-func (m *InterfaceManager) publishedEphemeral() (map[string]ephemeralClaim, error) {
-	byPath := make(map[string]ephemeralClaim)
+// Publication and path protection are separate. A complete spec written
+// before meta.pb can corroborate a durable key but cannot claim the lease.
+type ephemeralBundles struct {
+	published    map[string]ephemeralClaim
+	byIP         map[string][]ephemeralClaim
+	written      map[string]string
+	writtenIPs   sets.Set[string]
+	uncertain    sets.Set[string]
+	uncertainIPs sets.Set[string]
+}
+
+func (m *InterfaceManager) ephemeralBundles(retryKey string) (*ephemeralBundles, error) {
+	b := &ephemeralBundles{
+		published:    make(map[string]ephemeralClaim),
+		byIP:         make(map[string][]ephemeralClaim),
+		written:      make(map[string]string),
+		writtenIPs:   sets.New[string](),
+		uncertain:    sets.New[string](),
+		uncertainIPs: sets.New[string](),
+	}
 	if m.sandboxRoot == "" {
-		return byPath, nil
+		return b, nil
 	}
 	entries, err := os.ReadDir(m.sandboxRoot)
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || !config.IsValidSandboxID(entry.Name()) {
+		id := entry.Name()
+		if !entry.IsDir() || !config.IsValidSandboxID(id) {
 			continue
 		}
-		dir := filepath.Join(m.sandboxRoot, entry.Name())
-		var spec struct{ Annotations map[string]string }
-		data, err := os.ReadFile(filepath.Join(dir, config.SandboxSpecFile))
-		if os.IsNotExist(err) {
-			data, err = os.ReadFile(filepath.Join(dir, config.SandboxMetaFile))
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			var meta runtime.SandboxMetadata
-			if err := proto.Unmarshal(data, &meta); err != nil {
-				return nil, err
-			}
-			if meta.Labels[config.XPUStartPendingLabel] != "true" {
-				continue
-			}
-			spec.Annotations = meta.Labels
-		} else if err != nil {
-			return nil, err
-		} else if err := json.Unmarshal(data, &spec); err != nil {
-			return nil, err
-		}
-		key := spec.Annotations[config.ResourceAnnotationKeyPrefix+config.ResourceNameInterface]
-		if key == "" {
+		path := ephemeralNetNSPath(id)
+		dir := filepath.Join(m.sandboxRoot, id)
+		claim, published, err := readEphemeralBundle(dir, id)
+		// Missing or unreadable metadata for the exact retry key prevents
+		// release without proving that another lease owns the IP.
+		if retryKey != "" && claim.key == retryKey && !published {
 			continue
 		}
-		resource, err := NewNetResource(key)
 		if err != nil {
-			return nil, err
-		}
-		if resource.Lifecycle != InterfaceLifecycleEphemeral || resource.NetNSPath == "" {
+			logrus.Warnf("protect ephemeral namespace for %s: %v", id, err)
+			b.uncertain.Insert(path)
+			// A contradictory bundle can protect its IP but cannot prove ownership.
+			if claim.resource != nil && claim.resource.Ip.To4() != nil {
+				b.uncertainIPs.Insert(claim.resource.Ip.String())
+			}
 			continue
 		}
-		path := filepath.Clean(resource.NetNSPath)
-		if other := byPath[path].key; other != "" && other != key {
-			return nil, fmt.Errorf("conflicting published ephemeral leases for %s", path)
+		if !published {
+			if claim.key != "" {
+				b.written[path] = claim.key
+				b.writtenIPs.Insert(claim.resource.Ip.String())
+			}
+			// The shim can start before metadata publication. Keep the
+			// unpublished IP claim even when a marker protects its path.
+			if err := checkRuntimeMarkers(dir); err != nil {
+				b.uncertain.Insert(path)
+			}
+			continue
 		}
-		byPath[path] = ephemeralClaim{key, resource}
+		if claim.key == "" {
+			b.uncertain.Insert(path)
+			continue
+		}
+		b.published[path] = claim
+		ip := claim.resource.Ip.String()
+		b.byIP[ip] = append(b.byIP[ip], claim)
 	}
-	return byPath, nil
+	return b, nil
+}
+
+func readEphemeralBundle(dir, id string) (ephemeralClaim, bool, error) {
+	var meta runtime.SandboxMetadata
+	data, err := os.ReadFile(filepath.Join(dir, config.SandboxMetaFile))
+	published := !os.IsNotExist(err)
+	// Even with damaged metadata, the OCI spec may identify an IP to protect.
+	var metaErr error
+	if published {
+		metaErr = err
+		if metaErr == nil {
+			metaErr = proto.Unmarshal(data, &meta)
+		}
+	}
+	var spec struct{ Annotations map[string]string }
+	data, err = os.ReadFile(filepath.Join(dir, config.SandboxSpecFile))
+	switch {
+	case os.IsNotExist(err) && !published:
+		return ephemeralClaim{}, false, nil
+	case os.IsNotExist(err) && metaErr == nil && meta.Labels[config.XPUStartPendingLabel] == "true":
+		spec.Annotations = meta.Labels
+	case err != nil:
+		return ephemeralClaim{}, false, err
+	default:
+		if err := json.Unmarshal(data, &spec); err != nil {
+			return ephemeralClaim{}, false, err
+		}
+	}
+	if metaErr == nil && meta.ID != "" && meta.ID != id {
+		metaErr = fmt.Errorf("metadata owner mismatch")
+	}
+	key := spec.Annotations[config.ResourceAnnotationKeyPrefix+config.ResourceNameInterface]
+	if key == "" {
+		return ephemeralClaim{}, published, metaErr
+	}
+	r, err := NewNetResource(key)
+	if err != nil {
+		return ephemeralClaim{}, false, err
+	}
+	if r.Lifecycle != InterfaceLifecycleEphemeral {
+		return ephemeralClaim{}, published, metaErr
+	}
+	if metaErr != nil {
+		var readErr *os.PathError
+		if errors.As(metaErr, &readErr) && r.matchesEphemeralOwner(id) {
+			return ephemeralClaim{key, r}, false, metaErr
+		}
+		return ephemeralClaim{resource: r}, false, metaErr
+	}
+	if !r.matchesEphemeralOwner(id) || (meta.RuntimeHandler != "" && meta.RuntimeHandler != config.RuntimeNameRunc) {
+		return ephemeralClaim{resource: r}, false, fmt.Errorf("invalid ephemeral identity")
+	}
+	return ephemeralClaim{key, r}, published, nil
+}
+
+var errAwaitRuncDelete = errors.New("cannot exclude running sandbox (runtime.json)")
+
+func checkRuntimeMarkers(dir string) error {
+	// runc Delete can leave both PID files alongside its ownership marker.
+	// A foreign or damaged marker must never authorize a retry.
+	data, err := os.ReadFile(filepath.Join(dir, "runtime.json"))
+	if !os.IsNotExist(err) {
+		var marker struct{ Runtime string }
+		if err == nil && json.Unmarshal(data, &marker) == nil && marker.Runtime == config.RuntimeNameRunc {
+			return errAwaitRuncDelete
+		}
+		return fmt.Errorf("cannot verify runc runtime marker")
+	}
+	for _, marker := range []string{runcshim.ShimPIDFile, runcshim.InitPIDFile} {
+		if _, err := os.Stat(filepath.Join(dir, marker)); !os.IsNotExist(err) {
+			return fmt.Errorf("cannot exclude running sandbox (%s)", marker)
+		}
+	}
+	return nil
+}
+
+func (r *NetResource) matchesEphemeralOwner(id string) bool {
+	_, peer := util.IpToVeth(r.Ip.String())
+	return r.Ip.To4() != nil && r.Interface != nil && r.Interface.Name == peer &&
+		(r.OwnerID == "" || r.OwnerID == id) && r.NetNSPath == ephemeralNetNSPath(id)
+}
+
+// With a unique DB key and host end, a competing published claim is
+// historical only when the current token owns the live inode and every
+// competing mount has disappeared. Never pick a winner by directory order.
+func (m *InterfaceManager) recoverEphemeral(claim ephemeralClaim, b *ephemeralBundles, live bool) error {
+	r := claim.resource
+	path, ip := r.NetNSPath, r.Ip.String()
+	owner := b.published[path]
+	var markerErr error
+	if path != "" {
+		id, err := sandboxIDFromEphemeralNetNSPath(path)
+		if err != nil || !r.matchesEphemeralOwner(id) {
+			return fmt.Errorf("invalid durable identity")
+		}
+		if key := b.written[path]; key != "" && key != claim.key {
+			return fmt.Errorf("unpublished token mismatch")
+		}
+		if owner.key != "" && owner.key != claim.key {
+			return fmt.Errorf("published token mismatch")
+		}
+		if !live && owner.key == claim.key {
+			markerErr = checkRuntimeMarkers(filepath.Join(m.sandboxRoot, id))
+		}
+	}
+	if len(b.byIP[ip]) != 0 && owner.key == "" {
+		return fmt.Errorf("device claimed by another sandbox")
+	}
+	// Check identity before destroying the host end. The unmount checks
+	// the inode again, after link deletion. Legacy keys have no inode.
+	if path != "" && (r.NetNSInode != 0 || b.written[path] != "") {
+		inode, err := m.namespaceInode(path)
+		if err != nil {
+			if !os.IsNotExist(err) || (live && r.NetNSInode != 0) {
+				return fmt.Errorf("cannot verify namespace: %w", err)
+			}
+		} else if inode != r.NetNSInode {
+			return fmt.Errorf("namespace inode mismatch")
+		}
+	}
+	if len(b.byIP[ip]) > 1 {
+		if !live || r.LeaseID == "" || r.NetNSInode == 0 {
+			return fmt.Errorf("cannot verify current device owner")
+		}
+		for _, other := range b.byIP[ip] {
+			if other.key != claim.key {
+				if _, err := m.namespaceInode(other.resource.NetNSPath); !os.IsNotExist(err) {
+					return fmt.Errorf("competing namespace may still exist")
+				}
+			}
+		}
+	}
+	// Classify a runtime-only hold only after ruling out competing claims
+	// and replacement mounts. An ambiguous lease stays quarantined even
+	// if the competing evidence disappears before the next Delete.
+	if markerErr != nil {
+		if r.OwnerID == "" || r.LeaseID == "" || r.NetNSInode == 0 || b.writtenIPs.Has(ip) {
+			return fmt.Errorf("cannot verify exclusive marked lease")
+		}
+		return markerErr
+	}
+	if !live && owner.key == claim.key && r.NetNSInode == 0 {
+		// A legacy key cannot prove ownership of a surviving mount.
+		if _, err := m.namespaceInode(path); !os.IsNotExist(err) {
+			return fmt.Errorf("cannot verify legacy namespace ownership")
+		}
+		return m.retireLease(claim.key)
+	}
+	if live && path != "" && (m.sandboxRoot == "" || owner.key != "") {
+		return nil
+	}
+	if live {
+		if err := m.destroyDevice(*r.Interface); err != nil {
+			return err
+		}
+	}
+	if err := m.deleteLeasedNamespace(r); err != nil {
+		return err
+	}
+	return m.retireLease(claim.key)
+}
+
+// Caller holds leaseMu. The host end was absent at startup. Never delete
+// a link that has appeared since then, even if it has the expected name.
+func (m *InterfaceManager) retryRuncDelete(key string, r *NetResource) error {
+	ip := r.Ip.String()
+	b, err := m.ephemeralBundles(key)
+	if err != nil {
+		return err
+	}
+	// A competing bundle can disappear while its namespace remains mounted.
+	quarantineConflict := func() error {
+		m.quarantined[key] = fmt.Errorf("conflicting network lease for %s", ip)
+		return m.quarantined[key]
+	}
+	if b.uncertainIPs.Has(ip) || b.writtenIPs.Has(ip) ||
+		slices.ContainsFunc(b.byIP[ip], func(c ephemeralClaim) bool { return c.key != key }) {
+		return quarantineConflict()
+	}
+	if b.published[r.NetNSPath].key != key ||
+		checkRuntimeMarkers(filepath.Join(m.sandboxRoot, r.OwnerID)) != errAwaitRuncDelete {
+		return fmt.Errorf("cannot verify exclusive runc bundle for %s", ip)
+	}
+	if m.db == nil {
+		return fmt.Errorf("missing network lease store")
+	}
+	data, err := m.db.LoadRaw(config.BridgeIpBucket)
+	if err != nil {
+		return err
+	}
+	var state storedInterfaceIDs
+	if err := json.Unmarshal(data, &state); err != nil {
+		return err
+	}
+	if !slices.Contains(state.Items, key) || slices.Contains(state.Retiring, key) {
+		return fmt.Errorf("cannot verify durable lease for %s", ip)
+	}
+	for _, other := range append(state.Items, m.usingInterfaces.snapshot()...) {
+		if other == key {
+			continue
+		}
+		next, err := NewNetResource(other)
+		if err == nil && next.Ip.Equal(r.Ip) {
+			return quarantineConflict()
+		}
+		if err != nil || filepath.Clean(next.NetNSPath) == r.NetNSPath {
+			return fmt.Errorf("cannot exclude competing lease for %s", ip)
+		}
+	}
+	devs, err := m.interfacesOnHost()
+	if err != nil {
+		return err
+	}
+	host, peer := util.IpToVeth(ip)
+	tap := util.IpToTap(ip)
+	for _, dev := range devs {
+		if dev.Name == host || dev.Name == peer || dev.Name == tap {
+			return fmt.Errorf("replacement device for %s", ip)
+		}
+	}
+	if err := m.deleteLeasedNamespace(r); err != nil {
+		return err
+	}
+	if _, err := m.namespaceInode(r.NetNSPath); !os.IsNotExist(err) {
+		return fmt.Errorf("cannot confirm removal of namespace %s", r.NetNSPath)
+	}
+	if err := m.retireLease(key); err != nil {
+		return err
+	}
+	delete(m.quarantined, key)
+	m.returnDestroyed(key, ip)
+	return nil
 }

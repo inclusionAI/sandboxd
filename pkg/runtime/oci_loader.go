@@ -241,9 +241,12 @@ func (r *BundleLoader) GenerateOci(options OciLoadOptions) (string, *Spec, error
 		}
 	}
 
-	buf, _ := util.UnescapedMarshal(ociSpec)
+	buf, err := util.UnescapedMarshal(ociSpec)
+	if err != nil {
+		return "", ociSpec, err
+	}
 	logrus.Debugf("write spec to %v, content: %v", ociFile, string(buf))
-	return bundleDir, ociSpec, os.WriteFile(ociFile, buf, 0644)
+	return bundleDir, ociSpec, util.AtomicWriteFile(ociFile, buf, 0644)
 }
 
 func applyProviderDevicesAndMounts(spec *Spec, updates *SpecUpdates) error {

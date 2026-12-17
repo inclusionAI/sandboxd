@@ -52,6 +52,7 @@ type InterfaceManager struct {
 	linkOps     linkOperations
 	listLinks   func() ([]net.Interface, error)
 	listNetNS   func() ([]os.DirEntry, error)
+	statNetNS   func(string) (uint64, error)
 	setupNetNS  func(string, *NetResource) (string, error)
 	deleteNetNS func(string) error
 	natBackend  string
@@ -74,6 +75,14 @@ type InterfaceManager struct {
 	// leaseMu makes Recycle and Discard mutually exclusive for one leased
 	// resource so it can never be both cached and destroyed.
 	leaseMu sync.Mutex
+	// A retry after teardown must only retry the commit. The old namespace
+	// path may already belong to another token. Guarded by leaseMu.
+	tornDown map[string]string // key -> IP awaiting durable removal
+	// Exact pooled keys with durable discard intent. Guarded by leaseMu.
+	retiring map[string]bool
+	// Quarantine reason by exact key. Only errAwaitRuncDelete can be cleared
+	// by a confirmed runtime deletion. Guarded by leaseMu after startup.
+	quarantined map[string]error
 	// createReqs delivers on-demand create requests to the single maintenance
 	// goroutine. Buffered to size so a reserved Allocate never blocks on submit.
 	createReqs chan *createRequest
@@ -211,7 +220,8 @@ type deviceIPNet struct {
 }
 
 type storedInterfaceIDs struct {
-	Items []string `json:"items"`
+	Items    []string `json:"items"`
+	Retiring []string `json:"retiring,omitempty"`
 }
 
 // CacheSizeLimit exposes the configured cache target for metrics reporting.
@@ -577,7 +587,9 @@ func (m *InterfaceManager) finishEphemeral(sandboxID, created string) (string, e
 	m.usingInterfaces.add(created)
 	m.storeMark.Store(true)
 	if err := m.store(); err != nil {
-		return "", errors.Join(err, m.destroyEphemeral(created, resource))
+		m.leaseMu.Lock()
+		defer m.leaseMu.Unlock()
+		return "", errors.Join(err, m.releaseDestroyed(created, resource))
 	}
 	return created, nil
 }
@@ -653,17 +665,21 @@ func (m *InterfaceManager) Recycle(id string) error {
 	if err != nil {
 		return fmt.Errorf("parse net resource for recycle: %w", err)
 	}
+	if netResource.Lifecycle == InterfaceLifecycleEphemeral || m.retiring[id] || m.tornDown[id] != "" {
+		return m.releaseDestroyed(id, netResource)
+	}
 	if err := m.setTapState(netResource, false); err != nil {
 		return err
 	}
-	m.usingInterfaces.remove(id)
+	if err := m.retireLease(id); err != nil {
+		return err
+	}
 	logrus.Infof("parse interface when recycle: %s ", netResource.ToString())
 	// using -> idle, total unchanged. Queue the serialization refreshed by
 	// setTapState rather than the caller's copy, so the idle lease carries
 	// current bookkeeping (ifindex).
 	netResource.OwnerID, netResource.LeaseID = "", ""
 	m.interfaces.Push(netResource.ToString())
-	m.storeMark.Store(true)
 
 	return nil
 }
@@ -680,7 +696,7 @@ func (m *InterfaceManager) Deactivate(id string) error {
 	m.leaseMu.Lock()
 	defer m.leaseMu.Unlock()
 
-	if !m.usingInterfaces.has(id) {
+	if !m.usingInterfaces.has(id) || m.tornDown[id] != "" {
 		return nil
 	}
 	resource, err := NewNetResource(id)
@@ -696,17 +712,27 @@ func (m *InterfaceManager) Deactivate(id string) error {
 // Release applies the lifecycle encoded in the lease. Legacy resources omit
 // Lifecycle and retain the historical pooled Recycle behavior.
 func (m *InterfaceManager) Release(id string) error {
+	return m.release(id, false)
+}
+
+// ReleaseAfterRuncDelete is only for an explicit, successful runc Delete.
+// Start rollback has no authority to clear a recovered runtime marker.
+func (m *InterfaceManager) ReleaseAfterRuncDelete(id string) error {
+	return m.release(id, true)
+}
+
+func (m *InterfaceManager) release(id string, runcDeleted bool) error {
 	resource, err := NewNetResource(id)
 	if err != nil {
 		return err
 	}
 	if resource.Lifecycle == InterfaceLifecycleEphemeral {
-		return m.releaseEphemeral(id, resource)
+		return m.discardLease(id, resource, runcDeleted)
 	}
 	return m.Recycle(id)
 }
 
-func (m *InterfaceManager) releaseEphemeral(id string, resource *NetResource) error {
+func (m *InterfaceManager) discardLease(id string, resource *NetResource, runcDeleted bool) error {
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 	if m.closed {
@@ -718,30 +744,59 @@ func (m *InterfaceManager) releaseEphemeral(id string, resource *NetResource) er
 	if !m.usingInterfaces.has(id) {
 		return nil
 	}
-	if err := m.destroyEphemeral(id, resource); err != nil {
-		return err
+	if runcDeleted && m.quarantined[id] == errAwaitRuncDelete {
+		return m.retryRuncDelete(id, resource)
 	}
-	return m.store()
+	return m.releaseDestroyed(id, resource)
 }
 
-// Keep the active key and IP until both operations succeed. A missing
-// host end is a successful retry. Only then can another allocation use
-// the IP, and no later retry of this token can unmount its successor.
-func (m *InterfaceManager) destroyEphemeral(id string, resource *NetResource) error {
-	m.deviceMu.Lock()
-	err := m.destroyDevice(*resource.Interface)
-	m.deviceMu.Unlock()
-	if err != nil {
+// Caller holds leaseMu. Keep the slot and IP reserved through the durable
+// removal, including retries after the device and mount are already gone.
+func (m *InterfaceManager) releaseDestroyed(id string, resource *NetResource) error {
+	if reason := m.quarantined[id]; reason != nil {
+		return fmt.Errorf("ephemeral lease for %s is quarantined: %w", resource.Ip, reason)
+	}
+	if resource.EndpointType == EndpointTypeTap && resource.Lifecycle != InterfaceLifecycleEphemeral && !m.retiring[id] {
+		if m.retiring == nil {
+			m.retiring = make(map[string]bool)
+		}
+		m.retiring[id] = true
+		if err := m.commitLeases(0, ""); err != nil {
+			delete(m.retiring, id)
+			return err
+		}
+	}
+	if m.tornDown[id] == "" {
+		m.deviceMu.Lock()
+		err := m.destroyDevice(*resource.Interface)
+		m.deviceMu.Unlock()
+		if err != nil {
+			return err
+		}
+		if resource.Lifecycle == InterfaceLifecycleEphemeral {
+			if err := m.deleteLeasedNamespace(resource); err != nil {
+				return err
+			}
+		}
+	}
+	if err := m.retireLease(id); err != nil {
+		if m.tornDown == nil {
+			m.tornDown = make(map[string]string)
+		}
+		m.tornDown[id] = resource.Ip.String()
+		if m.retiring[id] {
+			m.storeMark.Store(true)
+		}
 		return err
 	}
-	if err := m.deleteLeasedNamespace(resource); err != nil {
-		return err
-	}
-	m.usingInterfaces.remove(id)
-	m.idleIp.Push(resource.Ip.String())
-	m.releaseReservedSlot()
-	m.storeMark.Store(true)
+	m.returnDestroyed(id, resource.Ip.String())
 	return nil
+}
+
+func (m *InterfaceManager) returnDestroyed(id, ip string) {
+	delete(m.tornDown, id)
+	m.idleIp.Push(ip)
+	m.releaseReservedSlot()
 }
 
 // Discard destroys an active interface instead of returning it to the idle
@@ -753,29 +808,7 @@ func (m *InterfaceManager) Discard(id string) error {
 	if err != nil {
 		return err
 	}
-	if resource.Lifecycle == InterfaceLifecycleEphemeral {
-		return m.releaseEphemeral(id, resource)
-	}
-	m.lifecycleMu.RLock()
-	defer m.lifecycleMu.RUnlock()
-	if m.closed {
-		return errord.ErrUnavailable
-	}
-	m.leaseMu.Lock()
-	defer m.leaseMu.Unlock()
-
-	if !m.usingInterfaces.remove(id) {
-		return nil
-	}
-	if err := m.doDestroy(id); err != nil {
-		m.usingInterfaces.add(id)
-		return err
-	}
-	m.mu.Lock()
-	m.total--
-	m.mu.Unlock()
-	m.storeMark.Store(true)
-	return nil
+	return m.discardLease(id, resource, false)
 }
 
 func (m *InterfaceManager) Status() ([]string, []string) {
@@ -811,11 +844,48 @@ func (m *InterfaceManager) store() error {
 		return nil
 	}
 	requested := m.storeRequest.Add(1)
+	m.leaseMu.Lock()
+	defer m.leaseMu.Unlock()
+	return m.commitLeases(requested, "")
+}
+
+func (m *InterfaceManager) retireLease(id string) error {
+	return m.commitLeases(0, id)
+}
+
+// Caller holds leaseMu or has exclusive startup access. Intent and removal
+// commits (request zero) can never share an earlier durability barrier.
+func (m *InterfaceManager) commitLeases(requested uint64, omit string) error {
 	m.storeMu.Lock()
-	defer m.storeMu.Unlock()
-	if requested <= m.storedRequest {
+	if requested != 0 && requested <= m.storedRequest {
+		m.storeMu.Unlock()
 		return nil
 	}
+	var err error
+	if m.db != nil {
+		err = m.storeLocked(omit)
+	}
+	m.storeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if omit != "" {
+		m.usingInterfaces.remove(omit)
+		delete(m.retiring, omit)
+	}
+	// A failed Discard may have no caller left to retry it. Only hand
+	// back its IP and slot after a commit that excluded the destroyed TAP.
+	for id, ip := range m.tornDown {
+		if m.retiring[id] {
+			m.usingInterfaces.remove(id)
+			delete(m.retiring, id)
+			m.returnDestroyed(id, ip)
+		}
+	}
+	return nil
+}
+
+func (m *InterfaceManager) storeLocked(omit string) error {
 	// Capture the covered requests before enumerating the active set. Every
 	// covered caller completed its mutation before publishing its request, so
 	// this snapshot includes that mutation. Requests arriving later must wait
@@ -826,7 +896,17 @@ func (m *InterfaceManager) store() error {
 		logrus.Debugf("store network interface %v using id cost: %v ms", m.usingInterfaces.count(), time.Since(start).Milliseconds())
 	}()
 	items := m.usingInterfaces.snapshot()
-	dataToStore, err := json.Marshal(storedInterfaceIDs{Items: items})
+	state := storedInterfaceIDs{Items: items[:0]}
+	for _, key := range items {
+		if key == omit || (m.retiring[key] && m.tornDown[key] != "") {
+			continue
+		}
+		state.Items = append(state.Items, key)
+		if m.retiring[key] {
+			state.Retiring = append(state.Retiring, key)
+		}
+	}
+	dataToStore, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("encode network interface using id: %w", err)
 	}
@@ -847,7 +927,7 @@ func (m *InterfaceManager) cleanup() error {
 	seen := make(map[string]struct{}, len(interfaces))
 	var errs []error
 	for _, devStr := range interfaces {
-		if devStr == "" {
+		if devStr == "" || m.quarantined[devStr] != nil || m.tornDown[devStr] != "" {
 			continue
 		}
 		dev, err := NewNetResource(devStr)
@@ -924,6 +1004,16 @@ func (m *InterfaceManager) cleanupNetworkInfrastructure() error {
 		errs = append(errs, fmt.Errorf("delete bridge %s: %w", BridgeName, err))
 	}
 	return errors.Join(errs...)
+}
+
+func (m *InterfaceManager) restoreLeases(state storedInterfaceIDs) {
+	for _, key := range state.Items {
+		m.usingInterfaces.add(key)
+	}
+	m.retiring = make(map[string]bool, len(state.Retiring))
+	for _, key := range state.Retiring {
+		m.retiring[key] = true
+	}
 }
 
 func NewInterfaceManager(
@@ -1004,9 +1094,7 @@ func NewInterfaceManager(
 		storeDoneCh: make(chan struct{}),
 	}
 
-	for _, key := range usingID.Items {
-		manager.usingInterfaces.add(key)
-	}
+	manager.restoreLeases(usingID)
 	if err = manager.load(ips); err != nil {
 		// Never tear down endpoints owned by running sandboxes merely because
 		// recovery or a schema migration failed. The operator must drain or fix
@@ -1247,6 +1335,9 @@ func (m *InterfaceManager) destroyDevice(dev net.Interface) error {
 			return fmt.Errorf("get TAP device %s failed: %w", dev.Name, err)
 		}
 		if tap != nil {
+			if dev.Index != 0 && (tap.Attrs().Index != dev.Index || tap.Type() != "tuntap") {
+				return fmt.Errorf("refuse to delete replaced TAP %s", dev.Name)
+			}
 			if err := m.links().LinkDel(tap); err != nil {
 				return fmt.Errorf("delete TAP device %s: %w", dev.Name, err)
 			}
