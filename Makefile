@@ -290,3 +290,11 @@ managed-registry-test: ## test managed HTTP hostname preparation with a real Reg
 	  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
 	    SANDBOXD_MANAGED_REGISTRY_TEST=1 NO_PROXY="*" no_proxy="*" \
 	    "$(ROOTDIR)output/managed-registry.test" -test.v -test.timeout 120s -test.run "^TestManagedHTTPRegistryMountIntegration$$"'
+
+.PHONY: oci-mount-test
+oci-mount-test: ## verify OCI layer semantics on ext4 and reflink XFS
+	@set -eu; \
+	tmpdir="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	$(GO) test -race ${GO_TAGS} -c -o "$$tmpdir/oci.test" ./pkg/imagemanager/oci; \
+	sudo unshare --mount --propagation private bash test/oci-mount.sh "$$tmpdir"

@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -198,6 +200,23 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 				release := &OCIUmountRequest{ImageURL: req.ImageURL}
 				volume, err := worker.MountOCI(t.Context(), req)
 				require.NoError(t, err)
+				// A repeated layer has one extra storage tree, but the public
+				// response must report both OCI layers and their full ancestry.
+				w := httptest.NewRecorder()
+				worker.prepareHttp().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/list_oci_mount_details", nil))
+				require.Equal(t, http.StatusOK, w.Code)
+				var listed struct {
+					Mounts []oci.OciMountRecord `json:"mounts"`
+				}
+				require.NoError(t, json.NewDecoder(w.Body).Decode(&listed))
+				require.Len(t, listed.Mounts, 1)
+				blob, err := layer.Digest()
+				require.NoError(t, err)
+				parent := cfg.RootFS.DiffIDs[0].String()
+				chain := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(parent+" "+cfg.RootFS.DiffIDs[1].String())))
+				require.Equal(t, []string{blob.String(), blob.String()}, listed.Mounts[0].LayerDigests)
+				require.Equal(t, []string{parent, chain}, listed.Mounts[0].ChainIDs)
+
 				worker.mgr = newMockManager()
 				worker.nydusSuffix = "_nydus_v3"
 				sibling := req.ImageURL + worker.nydusSuffix

@@ -2,9 +2,29 @@
 
 Multi-layer OCI root filesystems use a read-only OverlayFS mount. Sandboxd checks the serialized options against the running kernel's legacy `mount(2)` limit of one page minus one byte. Larger lists use the kernel's `fsconfig` `lowerdir+` interface with one path per layer in priority order. The kernel and the sandboxd mountinfo reader must be able to represent the full list. If they cannot, preparation fails with the applicable limit. Sandboxd verifies the mounted layer order before publishing the mount or adopting it on restart.
 
-Single-layer images use read-only bind mounts. Sandboxd verifies the mount's read-only flag before publishing or reusing it, including when recovering a mount interrupted during its initial setup.
+Single-layer images normally use read-only bind mounts. When a layer contains whiteout nodes, Sandboxd adds a shared empty lowerdir so OverlayFS consumes those nodes. An opaque root excludes all earlier layers from the mount while preserving root attribute inheritance. Sandboxd verifies the mount's read-only flag before publishing or reusing it, including when recovering a mount interrupted during its initial setup.
 
 If cleanup of an unpublished mount fails, sandboxd retains its transaction and holds its layer references. A later request for that image retries cleanup before allocating another mount. Teardown leaves stacked mount targets and their records in place until the stack is resolved, and removes only empty mount directories. Sandboxd releases the mount record and its layer references together after detaching the mount. If the metadata update fails, teardown can retry while the detached path remains unavailable for reuse.
+
+## Layer sharing and upgrades
+
+Sandboxd shares each extracted layer across images. OverlayFS requires distinct paths when a layer repeats within an image. The second and later occurrences use separate trees keyed by layer digest and occurrence number. For example, images with layers A/B/A and A/C/A can share the same two instances of A. Sandboxd tries a reflink for each regular file and falls back to copying its contents. Hard links connect names within one tree only.
+
+Sandboxd restores explicit directory entries, including the root, after extracting all children. This preserves ownership, sticky and set-ID bits and modification times independently of archive order. Regular files keep permissions and the sticky bit. Sandboxd continues to clear setuid and setgid on regular files in the host cache.
+
+A file or whiteout can require a parent directory without specifying that directory's attributes. The v7 cache records these implicit directories and opaque boundaries in a checksummed index outside the mounted tree. New reservations validate the index. A missing or damaged index triggers re-extraction only after existing references drain. An implicit directory inherits the nearest visible declaration in the ordered layers. A whiteout or non-directory stops inheritance at that path. An opaque directory hides older children but can inherit its own attributes. Whiteouts affect only earlier layers. When a file or symlink replaces a directory in the same layer, Sandboxd ignores deletion markers beneath that path. A directory recreated alongside its whiteout hides the old children and starts with new attributes regardless of tar order.
+
+When inheritance requires an override, Sandboxd normally adds a small directory-only lowerdir keyed by the ordered layer digests. It contains no image files and does not change the shared layers. At the 500-layer limit or near the legacy mount option byte limit, Sandboxd can instead apply the overrides to a private copy of the top layer. Allow space for that copy on filesystems without reflinks.
+
+The mount details API reports the original ordered OCI blob digests and chain IDs, including repeated layers. Sandboxd saves these identifiers and the image process configuration at mount preparation so recovery does not need to resolve a moved tag. For older development builds that saved only storage keys, unavailable chain IDs are omitted unless the immutable image index matches the ordered blobs. Mounts and pending transactions persist the exact versioned storage keys they own, with one layer reference per occurrence and one lowerdir reference per additional tree. The full ordered list of paths determines mount verification.
+
+After an upgrade, requests for an image with an existing verified mount keep sharing it until the last user releases it, including after a service restart. To use the corrected layout immediately, drain that image's users before remounting. New mounts never reuse older layer trees. The first new mount may need registry access and space for both versions until GC can remove the old data. No database reset is required.
+
+Before switching writers, deploy a rollback version that reads the optional `oci_identity` field and preserves the full pending transaction. An older manager can expose storage keys through the mount details API and drop process settings when recovering an unpublished mount. To roll back to such a version, stop new admissions, finish any pending mount transactions and drain all mounts created with the new layout first. Keep the registry accessible for cold mounts.
+
+Run `make oci-mount-test` on Linux with sudo, loop devices, OverlayFS, ext4 and XFS tools to test real mounts on both filesystems in a private mount namespace.
+
+## Retention
 
 The sandboxd startup configuration controls the node-wide zero-reference TTL for extracted OCI layers and lowerdir chains:
 

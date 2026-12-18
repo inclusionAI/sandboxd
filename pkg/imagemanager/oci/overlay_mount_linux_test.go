@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
 )
 
@@ -98,12 +99,16 @@ func TestReadonlyOCIOverlayKernelMount(t *testing.T) {
 				t.Fatal(err)
 			}
 			layerCount := tc.layerCount
+			// Exceed one page in aggregate without making any single
+			// fsconfig value depend on the length of the test temp root.
+			const minPathBytes = 128
+			padding := strings.Repeat("x", max(0, minPathBytes-len(work)))
 			if tc.structured {
-				layerCount = os.Getpagesize()/128 + 1
+				layerCount = os.Getpagesize()/minPathBytes + 1
 			}
 			layers := make([]string, 0, layerCount)
 			for i := range layerCount {
-				name := fmt.Sprintf("layer-%03d-%s", i, strings.Repeat("x", 128))
+				name := fmt.Sprintf("layer-%03d-%s", i, padding)
 				if i == layerCount-1 {
 					name += `:,\`
 				}
@@ -154,5 +159,72 @@ func TestReadonlyOCIOverlayKernelMount(t *testing.T) {
 				t.Fatalf("expected empty mountpoint after unmount, got %v, %v", entries, err)
 			}
 		})
+	}
+}
+
+// Exercise the actual bind/overlay, restart and release paths with shared bytes.
+func TestOCIDirectAndRepeatedKernelMounts(t *testing.T) {
+	if os.Getenv("SANDBOXD_OCI_OVERLAY_MOUNT_TEST") != "1" {
+		t.Skip("requires explicit opt-in inside a private mount namespace")
+	}
+	m := newTestManager(t)
+	defer m.Close()
+	m.mountFn, m.unmountFn = defaultOverlayMount, defaultOverlayUnmount
+	m.readMnts = func() (map[string]*mountinfo.Info, bool, error) { return readManagedMounts(m.mountsDir) }
+	single := "registry.example/base@sha256:" + strings.Repeat("1", 64)
+	repeated := "registry.example/repeated@sha256:" + strings.Repeat("2", 64)
+	seedImmutable(t, m, single, 1)
+	r := seedImmutable(t, m, repeated, 3)
+	r.LayerDigests[2] = r.LayerDigests[0]
+	if err := m.store.putImmutableImage(r); err != nil {
+		t.Fatal(err)
+	}
+	key := r.LayerDigests[0].key()
+	layer, err := m.store.getLayer(key)
+	if err != nil || layer == nil {
+		t.Fatalf("shared layer: %+v %v", layer, err)
+	}
+	if err := os.Link(filepath.Join(layer.Path, "original"), filepath.Join(layer.Path, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(layer.Path, "model"), []byte("weights"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, image := range []string{single, repeated} {
+		path, _, err := m.MountImage(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]uint64{"model": 1, "original": 2, "alias": 2} {
+			var st unix.Stat_t
+			if err := unix.Stat(filepath.Join(path, name), &st); err != nil || uint64(st.Nlink) != want {
+				t.Fatalf("stat %s: nlink=%d want %d err=%v", name, st.Nlink, want, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(path, "new"), nil, 0644); !errors.Is(err, unix.EROFS) {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	if err := m.reconcileState(); err != nil {
+		t.Fatal(err)
+	}
+	rec := m.getContainer(repeated)
+	if rec == nil || len(rec.ChainIDs) != 1 || len(rec.LowerDirs) != 3 || rec.LowerDirs[2] != layer.Path || rec.LowerDirs[0] == layer.Path {
+		t.Fatalf("recovered mount: %+v", rec)
+	}
+	for i, want := range []int{3, 2, 0} {
+		got, err := m.store.getLayer(key)
+		if err != nil || got == nil || got.RefCount != want {
+			t.Fatalf("layer refs: %+v want %d err=%v", got, want, err)
+		}
+		if i < 2 {
+			if err := m.UnmountImage([]string{single, repeated}[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	chain, err := m.store.getChain(rec.ChainIDs[0])
+	if err != nil || chain == nil || chain.RefCount != 0 {
+		t.Fatalf("chain refs: %+v err=%v", chain, err)
 	}
 }

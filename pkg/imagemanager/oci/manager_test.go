@@ -296,8 +296,8 @@ func TestExtractLayerTar_HandlesOCIWhiteouts(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dst, "etc", ".wh.config")); !os.IsNotExist(err) {
 		t.Fatalf(".wh.config should not exist as plain whiteout marker, err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dst, "etc", "config")); err != nil {
-		t.Fatalf("whiteout target should exist after conversion, err=%v", err)
+	if data, err := os.ReadFile(filepath.Join(dst, "etc", "config")); err != nil || string(data) != "v1" {
+		t.Fatalf("whiteout removed same-layer file: %q, err=%v", data, err)
 	}
 	if _, err := os.Stat(filepath.Join(dst, "var", ".wh..wh..opq")); !os.IsNotExist(err) {
 		t.Fatalf(".wh..wh..opq should not exist as plain file, err=%v", err)
@@ -355,6 +355,51 @@ func TestExtractLayerTar_PreservesModeRegardlessOfUmask(t *testing.T) {
 	}
 	if got, want := fileInfo.Mode().Perm(), os.FileMode(0777); got != want {
 		t.Fatalf("file mode mismatch: got %04o want %04o", got, want)
+	}
+}
+
+func TestOCILowerDirPreservesArchiveModesAndLinks(t *testing.T) {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	for _, hdr := range []tar.Header{
+		{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 01777},
+		{Name: "group/", Typeflag: tar.TypeDir, Mode: 03775},
+		{Name: "group/config", Typeflag: tar.TypeReg, Mode: 0640},
+		{Name: "alias", Typeflag: tar.TypeLink, Linkname: "group/config"},
+		{Name: "program", Typeflag: tar.TypeReg, Mode: 06755},
+		{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0600},
+	} {
+		hdr.Uid, hdr.Gid = os.Getuid(), os.Getgid()
+		if err := writer.WriteHeader(&hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	extracted, chain := t.TempDir(), t.TempDir()
+	if _, err := extractLayerTar(&archive, extracted); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyLayerTree(t.Context(), extracted, chain); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{extracted, chain} {
+		for name, want := range map[string]uint32{"tmp": 01777, "group": 03775, "program": 0755, "group/config": 0640, "alias": 0640, "pipe": 0600} {
+			var st syscall.Stat_t
+			if err := syscall.Stat(filepath.Join(dir, name), &st); err != nil {
+				t.Fatal(err)
+			}
+			if got := uint32(st.Mode) & 07777; got != want {
+				t.Errorf("%s/%s mode = %#o, want %#o", dir, name, got, want)
+			}
+			if (name == "alias" || name == "group/config") && st.Nlink != 2 {
+				t.Errorf("%s/%s nlink = %d", dir, name, st.Nlink)
+			}
+			if name == "pipe" && st.Nlink != 1 {
+				t.Errorf("%s/pipe nlink = %d", dir, st.Nlink)
+			}
+		}
 	}
 }
 
@@ -1004,6 +1049,9 @@ func TestReconcileState_CleansStaleLayerTmpDirs(t *testing.T) {
 	if err := os.MkdirAll(fsPath, 0755); err != nil {
 		t.Fatalf("mkdir fs path: %v", err)
 	}
+	if err := newDirectoryIndex().save(layerRoot); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := mgr.reconcileState(); err != nil {
 		t.Fatalf("reconcileState() error: %v", err)
@@ -1012,8 +1060,8 @@ func TestReconcileState_CleansStaleLayerTmpDirs(t *testing.T) {
 	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
 		t.Fatalf("stale layer tmp dir should be removed, err=%v", err)
 	}
-	if _, err := os.Stat(fsPath); err != nil {
-		t.Fatalf("layer fs dir should remain, err=%v", err)
+	if !layerReady(fsPath) {
+		t.Fatal("complete tree and index should remain recoverable")
 	}
 }
 
@@ -1054,7 +1102,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("new hash: %v", err)
 	}
 
-	layerDir, err := mgr.store.getOrCreateLayerDir(hash.String())
+	layerDir, err := mgr.store.getOrCreateLayerDir(layerDigest(hash.String()).key())
 	if err != nil {
 		t.Fatalf("getOrCreateLayerDir: %v", err)
 	}
@@ -1067,6 +1115,9 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
+	if err := newDirectoryIndex().save(filepath.Dir(layerPath)); err != nil {
+		t.Fatal(err)
+	}
 	rec, err := mgr.ensureLayerExtracted(panicUncompressedLayer{digest: hash})
 	if err != nil {
 		t.Fatalf("ensureLayerExtracted() error: %v", err)
@@ -1081,7 +1132,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 		t.Fatalf("expected recovered layer size > 0, got %d", rec.SizeBytes)
 	}
 
-	stored, err := mgr.store.getLayer(hash.String())
+	stored, err := mgr.store.getLayer(layerDigest(hash.String()).key())
 	if err != nil {
 		t.Fatalf("get recovered layer: %v", err)
 	}
@@ -1096,7 +1147,7 @@ func TestEnsureLayerExtracted_RecoversMetadataFromExistingPath(t *testing.T) {
 	}
 }
 
-func TestEnsureLayerExtracted_KeepLegacyLayerPathNoMigration(t *testing.T) {
+func TestEnsureLayerExtracted_KeepRecordedLayerPath(t *testing.T) {
 	mgr := newTestManager(t)
 	defer mgr.store.close()
 
@@ -1113,14 +1164,15 @@ func TestEnsureLayerExtracted_KeepLegacyLayerPathNoMigration(t *testing.T) {
 		t.Fatalf("write legacy file: %v", err)
 	}
 
-	layerDir, err := mgr.store.getOrCreateLayerDir(hash.String())
+	key := layerDigest(hash.String()).key()
+	layerDir, err := mgr.store.getOrCreateLayerDir(key)
 	if err != nil {
 		t.Fatalf("getOrCreateLayerDir: %v", err)
 	}
 	mappedPath := filepath.Join(mgr.layersDir, layerDir, "fs")
 
 	if err := mgr.store.putLayer(&LayerRecord{
-		Digest:        hash.String(),
+		Digest:        key,
 		Path:          legacyPath,
 		RefCount:      0,
 		RefZeroAtUnix: 0,
@@ -1129,6 +1181,9 @@ func TestEnsureLayerExtracted_KeepLegacyLayerPathNoMigration(t *testing.T) {
 		t.Fatalf("put legacy layer: %v", err)
 	}
 
+	if err := newDirectoryIndex().save(filepath.Dir(legacyPath)); err != nil {
+		t.Fatal(err)
+	}
 	rec, err := mgr.ensureLayerExtracted(panicUncompressedLayer{digest: hash})
 	if err != nil {
 		t.Fatalf("ensureLayerExtracted() error: %v", err)
@@ -1172,7 +1227,7 @@ func TestExtractLayersWithWorkers_RollsBackReservedRefsOnError(t *testing.T) {
 		t.Fatalf("extractLayersWithWorkers() error = nil, want non-nil")
 	}
 
-	layer, err := mgr.store.getLayer(goodHash.String())
+	layer, err := mgr.store.getLayer(layerDigest(goodHash.String()).key())
 	if err != nil {
 		t.Fatalf("get good layer: %v", err)
 	}
@@ -1200,7 +1255,7 @@ func TestExtractLayersWithWorkers_ConcurrentAndOrdered(t *testing.T) {
 	releaseFirst := func() { release.Do(func() { close(firstGate) }) }
 
 	layers := make([]v1.Layer, 0, layerCount)
-	wantDigests := make([]string, 0, layerCount)
+	wantDigests := make([]layerDigest, 0, layerCount)
 	started := make([]chan struct{}, layerCount)
 	for i := 0; i < layerCount; i++ {
 		hash, err := v1.NewHash(fmt.Sprintf("sha256:%064x", i+1))
@@ -1217,11 +1272,11 @@ func TestExtractLayersWithWorkers_ConcurrentAndOrdered(t *testing.T) {
 			started: started[i],
 			unblock: gate,
 		})
-		wantDigests = append(wantDigests, hash.String())
+		wantDigests = append(wantDigests, layerDigest(hash.String()))
 	}
 
 	type extractionResult struct {
-		digests []string
+		digests []layerDigest
 		paths   []string
 		err     error
 	}
@@ -1368,11 +1423,11 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 		t.Fatalf("expected duplicate layer occurrence to produce distinct chainIDs, got %s", chainIDs[1])
 	}
 
-	gotPaths, err := mgr.ensureChainLowerDirs(t.Context(), chainIDs, layerPaths)
+	gotPaths, refs, err := mgr.ensureChainLowerDirs(t.Context(), layerDigests, layerPaths)
 	if err != nil {
 		t.Fatalf("ensureChainLowerDirs() error: %v", err)
 	}
-	gotPathsAgain, err := mgr.ensureChainLowerDirs(t.Context(), chainIDs, layerPaths)
+	gotPathsAgain, _, err := mgr.ensureChainLowerDirs(t.Context(), layerDigests, layerPaths)
 	if err != nil {
 		t.Fatalf("ensureChainLowerDirs() second call error: %v", err)
 	}
@@ -1380,11 +1435,11 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 		t.Fatalf("expected stable chain lowerdir mapping, got %v then %v", gotPaths, gotPathsAgain)
 	}
 
-	if gotPaths[0] == layerPaths[0] {
-		t.Fatalf("expected chain lowerdir path to differ from source layer path, got %s", gotPaths[0])
+	if gotPaths[0] != layerPaths[0] || gotPaths[1] != layerPaths[1] {
+		t.Fatalf("first occurrences must reuse extracted paths, got %v", gotPaths)
 	}
-	if gotPaths[1] == layerPaths[1] {
-		t.Fatalf("expected chain lowerdir path to differ from source layer path, got %s", gotPaths[1])
+	if len(refs) != 1 || refs[0] != string(layerDigests[2].repeatKey(2)) {
+		t.Fatalf("unexpected reservations: %v", refs)
 	}
 	if gotPaths[2] == layerPaths[2] {
 		t.Fatalf("expected repeated occurrence to use chain lowerdir path, got %s", gotPaths[2])
@@ -1399,12 +1454,12 @@ func TestEnsureChainLowerDirs_CreatesDockerStyleLowerdirs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat source config: %v", err)
 	}
-	targetInfo, err := os.Stat(filepath.Join(gotPaths[1], "etc", "config"))
+	targetInfo, err := os.Stat(filepath.Join(gotPaths[2], "etc", "config"))
 	if err != nil {
 		t.Fatalf("stat chain config: %v", err)
 	}
-	if !os.SameFile(sourceInfo, targetInfo) {
-		t.Fatalf("expected chain lowerdir file to be hardlinked from source layer")
+	if os.SameFile(sourceInfo, targetInfo) {
+		t.Fatal("chain file shares its inode with the extracted layer")
 	}
 }
 
@@ -1429,16 +1484,23 @@ func TestEnsureChainLowerDirs_RollsBackReservedRefsOnError(t *testing.T) {
 		t.Fatalf("write first config: %v", err)
 	}
 
-	chainIDs, err := buildChainIDs([]v1.Hash{firstHash, secondHash})
-	if err != nil {
-		t.Fatalf("buildChainIDs() error: %v", err)
+	first, second := layerDigest(firstHash.String()), layerDigest(secondHash.String())
+	missing := filepath.Join(mgr.layersDir, "missing", "fs")
+	// Both indexes must be readable to reach the second copy failure
+	// after the first repeat has been reserved.
+	for _, layer := range []string{firstPath, missing} {
+		if err := os.MkdirAll(filepath.Dir(layer), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := newDirectoryIndex().save(filepath.Dir(layer)); err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	if _, err := mgr.ensureChainLowerDirs(t.Context(), chainIDs, []string{firstPath, filepath.Join(mgr.layersDir, "missing", "fs")}); err == nil {
+	if _, _, err := mgr.ensureChainLowerDirs(t.Context(), []layerDigest{first, first, second, second}, []string{firstPath, firstPath, missing, missing}); err == nil {
 		t.Fatalf("ensureChainLowerDirs() error = nil, want non-nil")
 	}
 
-	firstChain, err := mgr.store.getChain(chainIDs[0])
+	firstChain, err := mgr.store.getChain(string(first.repeatKey(2)))
 	if err != nil {
 		t.Fatalf("get first chain: %v", err)
 	}
@@ -1450,6 +1512,50 @@ func TestEnsureChainLowerDirs_RollsBackReservedRefsOnError(t *testing.T) {
 	}
 	if firstChain.RefZeroAtUnix == 0 {
 		t.Fatalf("expected first chain ref-zero timestamp to be set after rollback")
+	}
+}
+
+func TestMaterializeChainLowerDirPreservesLogicalLinkCounts(t *testing.T) {
+	mgr := newTestManager(t)
+	defer mgr.store.close()
+	source, target := filepath.Join(t.TempDir(), "layer"), filepath.Join(t.TempDir(), "chain")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"model", "config"} {
+		if err := os.WriteFile(filepath.Join(source, name), []byte(name), 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(filepath.Join(source, "config"), filepath.Join(source, "config-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.materializeChainLowerDir(t.Context(), source, target); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct {
+		name, content string
+		links         uint64
+	}{
+		{"model", "model", 1},
+		{"config", "config", 2},
+		{"config-alias", "config", 2},
+	} {
+		path := filepath.Join(target, entry.name)
+		content, err := os.ReadFile(path)
+		if err != nil || string(content) != entry.content {
+			t.Fatalf("read %s: got %q, err = %v, want %q", path, content, err, entry.content)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := uint64(info.Sys().(*syscall.Stat_t).Nlink); got != entry.links {
+			t.Errorf("%s link count = %d, want %d", path, got, entry.links)
+		}
+		if mode := info.Mode().Perm(); mode != 0640 {
+			t.Errorf("%s mode = %v, want 0640", path, mode)
+		}
 	}
 }
 
@@ -2282,4 +2388,48 @@ func newTestManager(t *testing.T) *Manager {
 		mgr.layerPoolMu.Unlock()
 	})
 	return mgr
+}
+
+func TestMissingLowerDirDoesNotReplacePinnedReservation(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	const key lowerdirKey = materializedCachePrefix + "empty"
+	build := func(path string) error { return os.Mkdir(path, 0755) }
+	path, err := m.getOrCreateChainLowerDir(t.Context(), key, build)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(path))
+
+	_, err = m.getOrCreateChainLowerDir(t.Context(), key, build)
+	require.Error(t, err)
+	require.NoDirExists(t, path)
+	rec, err := m.store.getChain(string(key))
+	require.NoError(t, err)
+	require.Equal(t, 1, rec.RefCount)
+
+	m.rollbackReservedChainRefs([]string{string(key)})
+	rebuilt, err := m.getOrCreateChainLowerDir(t.Context(), key, build)
+	require.NoError(t, err)
+	require.Equal(t, path, rebuilt)
+	require.DirExists(t, rebuilt)
+}
+
+func TestStartupRetiredLayerRetryPreservesNewIndex(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	root := filepath.Join(m.layersDir, "fixture")
+	retired := filepath.Join(root, "tmp-gc-1")
+	require.NoError(t, os.MkdirAll(retired, 0755))
+	require.NoError(t, newDirectoryIndex().save(root))
+	m.removeAll = func(string) error { return syscall.EIO }
+	require.NoError(t, m.reconcileState())
+	require.NoFileExists(t, filepath.Join(root, directoryIndexName))
+	require.DirExists(t, retired)
+
+	tree := filepath.Join(root, "fs")
+	require.NoError(t, os.Mkdir(tree, 0755))
+	require.NoError(t, newDirectoryIndex().save(root))
+	m.removeAll = os.RemoveAll
+	require.NoError(t, m.gcLayers())
+	require.NoDirExists(t, retired)
+	require.True(t, layerReady(tree))
 }

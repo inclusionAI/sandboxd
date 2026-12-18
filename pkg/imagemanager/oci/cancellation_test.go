@@ -17,6 +17,8 @@ package oci
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -68,7 +70,7 @@ func TestMountImageRetriesUnpublishedMountCleanup(t *testing.T) {
 	if layers, err := m.store.listLayers(); err != nil || len(layers) != 1 || layers[0].RefCount != 1 {
 		t.Fatalf("successful retry leaked layer references: %v, %v", layers, err)
 	}
-	if chains, err := m.store.listChains(); err != nil || len(chains) != 1 || chains[0].RefCount != 1 {
+	if chains, err := m.store.listChains(); err != nil || len(chains) != 0 {
 		t.Fatalf("successful retry leaked chain references: %v, %v", chains, err)
 	}
 }
@@ -190,19 +192,81 @@ func waitForCancellationLockWaiter(t *testing.T, m *Manager, locks map[string]*i
 	t.Fatal("second consumer did not reach shared lock")
 }
 
+func TestCanceledDuplicateWaiterReleasesAllReservations(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	image := "registry.example/base@sha256:" + strings.Repeat("1", 64)
+	record := seedImmutable(t, m, image, 3)
+	record.LayerDigests[1], record.LayerDigests[2] = record.LayerDigests[0], record.LayerDigests[0]
+	if err := m.store.putImmutableImage(record); err != nil {
+		t.Fatal(err)
+	}
+	key := string(record.LayerDigests[0].repeatKey(3))
+	unlock := m.acquireChainLock(key)
+	defer unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, _, err := m.MountImageWithContext(ctx, image); done <- err }()
+	waitForCancellationLockWaiter(t, m, m.chainLocks, key)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled request blocked behind chain owner")
+	}
+	layer, err := m.store.getLayer(record.LayerDigests[0].key())
+	if err != nil || layer == nil || layer.RefCount != 0 {
+		t.Fatalf("layer reservations: %+v, %v", layer, err)
+	}
+	chains, err := m.store.listChains()
+	if err != nil || len(chains) != 1 || chains[0].RefCount != 0 {
+		t.Fatalf("chain reservations: %+v, %v", chains, err)
+	}
+}
+
+func TestCanceledMaterializationLeavesNoTree(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	source := t.TempDir()
+	if err := os.WriteFile(filepath.Join(source, "model"), []byte("weights"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	target := filepath.Join(m.chainsDir, "c1", "fs")
+	if err := m.materializeChainLowerDir(ctx, source, target); !errors.Is(err, context.Canceled) {
+		t.Fatalf("materialize: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(target)); err != nil || len(entries) != 0 {
+		t.Fatalf("partial lowerdirs %v: %v", entries, err)
+	}
+}
+
 func TestCancelSharedChainWait(t *testing.T) {
 	m := newTestManager(t)
 	defer m.store.close()
-	unlock := m.acquireChainLock("shared")
+	// Single layers with whiteouts share an empty OverlayFS base.
+	root := t.TempDir()
+	index := newDirectoryIndex()
+	index.hasWhiteout = true
+	if err := index.save(root); err != nil {
+		t.Fatal(err)
+	}
+	const key = materializedCachePrefix + "empty"
+	unlock := m.acquireChainLock(key)
 	defer unlock()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := m.ensureChainLowerDirs(ctx, []string{"shared"}, []string{"layer"})
+		_, _, err := m.ensureChainLowerDirs(ctx, []layerDigest{"layer"}, []string{filepath.Join(root, "fs")})
 		done <- err
 	}()
-	waitForCancellationLockWaiter(t, m, m.chainLocks, "shared")
+	waitForCancellationLockWaiter(t, m, m.chainLocks, key)
 	cancel()
 	select {
 	case err := <-done:
