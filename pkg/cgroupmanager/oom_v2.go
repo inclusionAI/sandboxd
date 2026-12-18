@@ -16,6 +16,7 @@ package cgroupmanager
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -28,6 +29,9 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
+	"github.com/sirupsen/logrus"
 )
 
 const v2OOMEventSettleTimeout = time.Second
@@ -40,6 +44,7 @@ type v2OOMEntry struct {
 	cgroupWD    int
 	mu          sync.Mutex
 	removed     bool
+	waiting     bool
 	ready       chan struct{}
 	readyClosed bool
 	baseline    uint64
@@ -64,8 +69,16 @@ type v2OOMWatcher struct {
 	byName map[string]*v2OOMEntry
 	byWD   map[int]*v2OOMEntry
 
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	watchLifetime
+	names keyedlock.Locks
+	// Old kernels without IN_MASK_CREATE require serialization until
+	// the two descriptors are visible in byWD. Revocation holds the
+	// read side until rm_watch completes to exclude alias installation.
+	legacy   sync.RWMutex
+	step     func(string, string)
+	addWatch func(int, string, uint32) (int, error)
+	rmWatch  func(int, uint32) (int, error)
+	wg       sync.WaitGroup
 }
 
 func newV2OOMWatcher(mountpoint string) (*v2OOMWatcher, error) {
@@ -100,7 +113,8 @@ func newV2OOMWatcher(mountpoint string) (*v2OOMWatcher, error) {
 	}
 
 	watcher := &v2OOMWatcher{
-		mountpoint:  mountpoint,
+		mountpoint: mountpoint,
+		addWatch:   unix.InotifyAddWatch, rmWatch: unix.InotifyRmWatch,
 		inotifyFD:   inotifyFD,
 		epollFD:     epollFD,
 		wakeFD:      wakeFD,
@@ -113,65 +127,157 @@ func newV2OOMWatcher(mountpoint string) (*v2OOMWatcher, error) {
 	return watcher, nil
 }
 
-func (w *v2OOMWatcher) Add(name string) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed.Load() {
-		return errors.New("cgroup v2 OOM watcher is closed")
+func (w *v2OOMWatcher) Add(name string) error      { return w.install(name, false) }
+func (w *v2OOMWatcher) AddFresh(name string) error { return w.install(name, true) }
+
+func (w *v2OOMWatcher) phase(name, step string) {
+	if w.step != nil {
+		w.step(name, step)
 	}
-	if _, exists := w.byName[name]; exists {
+}
+
+func (w *v2OOMWatcher) unwatch(wd int) {
+	if _, err := w.rmWatch(w.inotifyFD, uint32(wd)); err != nil {
+		w.fail(fmt.Errorf("remove OOM watch %d: %w", wd, err))
+	}
+}
+
+// Publish both WD mappings before the verification read. An event
+// consumed before publication is covered by that read. Later events
+// operate on the same entry under its own lock, even before byName.
+func (w *v2OOMWatcher) install(name string, fresh bool) error {
+	w.life.RLock()
+	defer w.life.RUnlock()
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name {
+		return errOwnership
+	}
+	unlock, _ := w.names.Acquire(context.Background(), name)
+	defer unlock()
+	if !w.healthy() {
+		return errWatchUnavailable
+	}
+	w.mu.RLock()
+	existing := w.byName[name]
+	w.mu.RUnlock()
+	if existing != nil {
+		if fresh {
+			return errOwnership
+		}
 		return nil
 	}
-	memoryPath := filepath.Join(w.mountpoint, name, "memory.events")
-	baseline, err := readOOMKillCount(memoryPath)
+	e := &v2OOMEntry{name: name, memoryPath: filepath.Join(w.mountpoint, name, "memory.events"),
+		cgroupPath: filepath.Join(w.mountpoint, name, "cgroup.events"), ready: make(chan struct{}),
+		oomEvent: make(chan struct{})}
+	baseline, err := readOOMKillCount(e.memoryPath)
 	if err != nil {
 		return fmt.Errorf("read OOM baseline for %s: %w", name, err)
 	}
-	memoryWD, err := unix.InotifyAddWatch(
-		w.inotifyFD,
-		memoryPath,
-		unix.IN_MODIFY|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF,
-	)
+	e.baseline = baseline
+	w.phase(name, "baseline")
+	const mask = unix.IN_MODIFY | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF
+	owned := make([]int, 0, 2)
+	committed := false
+	legacy := false
+	defer func() {
+		if !committed {
+			if !legacy {
+				w.legacy.RLock()
+				defer w.legacy.RUnlock()
+			}
+			w.mu.Lock()
+			for _, wd := range owned {
+				if w.byWD[wd] == e {
+					delete(w.byWD, wd)
+				}
+			}
+			w.mu.Unlock()
+			e.mu.Lock()
+			e.removed = true
+			e.signalReady()
+			e.mu.Unlock()
+			for i := len(owned) - 1; i >= 0; i-- {
+				w.unwatch(owned[i])
+			}
+		}
+		if legacy {
+			w.legacy.Unlock()
+		}
+	}()
+	for i, path := range []string{e.memoryPath, e.cgroupPath} {
+		wd, err := w.addWatch(w.inotifyFD, path, mask|unix.IN_MASK_CREATE)
+		if errors.Is(err, unix.EINVAL) {
+			if !legacy {
+				w.legacy.Lock()
+				legacy = true
+			}
+			wd, err = w.addWatch(w.inotifyFD, path, mask)
+		}
+		if err != nil {
+			if errors.Is(err, unix.EEXIST) {
+				w.fail(err)
+			}
+			return fmt.Errorf("watch %s: %w", path, err)
+		}
+		w.mu.RLock()
+		conflict := w.byWD[wd] != nil
+		w.mu.RUnlock()
+		if conflict || i == 1 && wd == owned[0] {
+			w.fail(errOwnership)
+			return errOwnership
+		}
+		owned = append(owned, wd)
+		w.phase(name, filepath.Base(path))
+	}
+	e.memoryWD, e.cgroupWD = owned[0], owned[1]
+	w.mu.Lock()
+	if w.byName[name] != nil || w.byWD[e.memoryWD] != nil || w.byWD[e.cgroupWD] != nil {
+		w.mu.Unlock()
+		owned = nil // ambiguous ownership, only Close may release these
+		w.fail(errOwnership)
+		return errOwnership
+	}
+	if !w.healthy() {
+		w.mu.Unlock()
+		return errWatchUnavailable
+	}
+	w.byWD[e.memoryWD], w.byWD[e.cgroupWD] = e, e
+	w.mu.Unlock()
+	w.phase(name, "mapped")
+	e.mu.Lock()
+	current, err := readOOMKillCount(e.memoryPath)
+	if err == nil && current > baseline {
+		e.markOOM()
+	}
+	if err == nil && fresh {
+		var populated bool
+		populated, err = readCgroupPopulated(e.cgroupPath)
+		if err == nil && (populated || current != 0 || baseline != 0 || e.triggered.Load()) {
+			err = fmt.Errorf("unexpected activity in fresh cgroup %s", name)
+		}
+	}
+	e.mu.Unlock()
 	if err != nil {
-		return fmt.Errorf("watch memory.events for %s: %w", name, err)
+		return fmt.Errorf("verify OOM subscription for %s: %w", name, err)
 	}
-	cgroupPath := filepath.Join(w.mountpoint, name, "cgroup.events")
-	cgroupWD, err := unix.InotifyAddWatch(
-		w.inotifyFD,
-		cgroupPath,
-		unix.IN_MODIFY|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF,
-	)
-	if err != nil {
-		_, _ = unix.InotifyRmWatch(w.inotifyFD, uint32(memoryWD))
-		return fmt.Errorf("watch cgroup.events for %s: %w", name, err)
+	w.phase(name, "verified")
+	w.mu.Lock()
+	if !w.healthy() || w.byName[name] != nil || fresh && e.triggered.Load() {
+		w.mu.Unlock()
+		return errWatchUnavailable
 	}
-	current, err := readOOMKillCount(memoryPath)
-	if err != nil {
-		_, _ = unix.InotifyRmWatch(w.inotifyFD, uint32(memoryWD))
-		_, _ = unix.InotifyRmWatch(w.inotifyFD, uint32(cgroupWD))
-		return fmt.Errorf("verify OOM baseline for %s: %w", name, err)
-	}
-	entry := &v2OOMEntry{
-		name:       name,
-		memoryPath: memoryPath,
-		cgroupPath: cgroupPath,
-		memoryWD:   memoryWD,
-		cgroupWD:   cgroupWD,
-		ready:      make(chan struct{}),
-		oomEvent:   make(chan struct{}),
-		baseline:   baseline,
-	}
-	if current > baseline {
-		entry.markOOM()
-		entry.signalReady()
-	}
-	w.byName[name] = entry
-	w.byWD[memoryWD] = entry
-	w.byWD[cgroupWD] = entry
+	w.byName[name] = e
+	committed = true
+	w.mu.Unlock()
 	return nil
 }
 
 func (w *v2OOMWatcher) Remove(name string) {
+	w.life.RLock()
+	defer w.life.RUnlock()
+	unlock, _ := w.names.Acquire(context.Background(), filepath.Clean(name))
+	defer unlock()
+	w.legacy.RLock()
+	defer w.legacy.RUnlock()
 	w.mu.Lock()
 	entry, exists := w.byName[name]
 	if exists {
@@ -187,12 +293,16 @@ func (w *v2OOMWatcher) Remove(name string) {
 	entry.mu.Lock()
 	entry.removed = true
 	entry.signalReady()
-	_, _ = unix.InotifyRmWatch(w.inotifyFD, uint32(entry.memoryWD))
-	_, _ = unix.InotifyRmWatch(w.inotifyFD, uint32(entry.cgroupWD))
 	entry.mu.Unlock()
+	w.unwatch(entry.cgroupWD)
+	w.unwatch(entry.memoryWD)
 }
 
 func (w *v2OOMWatcher) Reset(name string) error {
+	w.life.RLock()
+	defer w.life.RUnlock()
+	unlock, _ := w.names.Acquire(context.Background(), filepath.Clean(name))
+	defer unlock()
 	entry, err := w.entry(name)
 	if err != nil {
 		return err
@@ -213,12 +323,15 @@ func (w *v2OOMWatcher) Reset(name string) error {
 	entry.triggered.Store(false)
 	entry.oomEvent = make(chan struct{})
 	entry.oomClosed = false
+	entry.waiting = false
 	entry.ready = make(chan struct{})
 	entry.readyClosed = false
 	return nil
 }
 
 func (w *v2OOMWatcher) OOMKilled(name string) (bool, error) {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	entry, err := w.entry(name)
 	if err != nil {
 		return false, err
@@ -232,14 +345,20 @@ func (w *v2OOMWatcher) OOMKilled(name string) (bool, error) {
 		entry.mu.Unlock()
 		return false, fmt.Errorf("OOM watcher for cgroup %s was removed", name)
 	}
-	if entry.triggered.Load() || entry.readyClosed {
-		killed := entry.triggered.Load()
+	// Only the runtime's exit check can arm empty-group completion.
+	// Retry failed reads on the next notification or once at the deadline.
+	entry.waiting = true
+	if !entry.triggered.Load() {
+		_ = entry.sample()
+	}
+	if entry.triggered.Load() {
 		entry.mu.Unlock()
-		return killed, nil
+		return true, nil
 	}
 	ready := entry.ready
 	entry.mu.Unlock()
 
+	w.phase(name, "waiting")
 	timer := time.NewTimer(v2OOMEventSettleTimeout)
 	defer timer.Stop()
 	select {
@@ -251,6 +370,14 @@ func (w *v2OOMWatcher) OOMKilled(name string) (bool, error) {
 	defer entry.mu.Unlock()
 	if entry.removed {
 		return false, fmt.Errorf("OOM watcher for cgroup %s was removed", name)
+	}
+	if entry.ready != ready {
+		return false, ErrStaleOOMLease
+	}
+	if !entry.triggered.Load() {
+		if err := entry.sample(); err != nil && !entry.triggered.Load() {
+			return false, fmt.Errorf("verify final OOM state for %s: %w", name, err)
+		}
 	}
 	return entry.triggered.Load(), nil
 }
@@ -268,12 +395,13 @@ func (w *v2OOMWatcher) entry(name string) (*v2OOMEntry, error) {
 func (w *v2OOMWatcher) run() {
 	defer w.wg.Done()
 	events := make([]unix.EpollEvent, 2)
-	for {
-		count, err := unix.EpollWait(w.epollFD, events, -1)
+	for !w.closed.Load() {
+		count, err := unix.EpollWait(w.epollFD, events, 1000)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
 		if err != nil {
+			w.fail(err)
 			return
 		}
 		for _, event := range events[:count] {
@@ -285,6 +413,7 @@ func (w *v2OOMWatcher) run() {
 				continue
 			}
 			if err := w.drainEvents(); err != nil {
+				w.fail(err)
 				return
 			}
 		}
@@ -317,25 +446,76 @@ func (w *v2OOMWatcher) handleEvents(buffer []byte) {
 		raw := (*unix.InotifyEvent)(unsafe.Pointer(&buffer[offset]))
 		offset += unix.SizeofInotifyEvent + int(raw.Len)
 
-		w.mu.RLock()
-		entry := w.byWD[int(raw.Wd)]
-		w.mu.RUnlock()
-		if entry == nil {
+		if raw.Mask&unix.IN_Q_OVERFLOW != 0 {
+			w.rescan()
 			continue
 		}
-		entry.mu.Lock()
-		if !entry.removed {
-			current, oomErr := readOOMKillCount(entry.memoryPath)
-			if oomErr == nil && current > entry.baseline {
-				entry.markOOM()
-				entry.signalReady()
-			} else if populated, eventErr := readCgroupPopulated(entry.cgroupPath); eventErr == nil &&
-				!populated {
-				entry.signalReady()
-			}
+		w.mu.RLock()
+		e := w.byWD[int(raw.Wd)]
+		w.mu.RUnlock()
+		if e != nil {
+			w.observe(e, raw.Mask, false)
 		}
-		entry.mu.Unlock()
 	}
+}
+
+// eventsMu serializes rescans with Reset and OOMKilled. New installs
+// verify their counters after publishing the watch descriptors, so only
+// a failed rescan needs to block checkouts.
+func (w *v2OOMWatcher) rescan() {
+	logrus.Warn("cgroup OOM inotify queue overflow, rescanning subscriptions")
+	w.mu.RLock()
+	entries := make([]*v2OOMEntry, 0, len(w.byName))
+	for wd, e := range w.byWD {
+		if wd == e.memoryWD {
+			entries = append(entries, e)
+		}
+	}
+	w.mu.RUnlock()
+	w.phase("", "rescan")
+	for _, e := range entries {
+		w.observe(e, 0, true)
+	}
+}
+func (w *v2OOMWatcher) observe(e *v2OOMEntry, mask uint32, strict bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.removed {
+		return
+	}
+	if mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF|unix.IN_IGNORED) != 0 {
+		w.fail(fmt.Errorf("lost OOM watch for %s", e.name))
+		return
+	}
+	if err := e.sample(); err != nil {
+		if strict {
+			w.fail(fmt.Errorf("unreliable OOM rescan for %s: %w", e.name, err))
+			return
+		}
+		// Retry a transient event read once, including before Wait. If
+		// still unreadable, leave ready open for the final deadline check.
+		_ = e.sample()
+	}
+}
+
+// Called with e.mu held. Read the counter after populated so an exit
+// between the two reads cannot hide an OOM behind a stale counter.
+func (e *v2OOMEntry) sample() error {
+	populated, popErr := readCgroupPopulated(e.cgroupPath)
+	count, err := readOOMKillCount(e.memoryPath)
+	if err != nil {
+		return err
+	}
+	if count < e.baseline {
+		return fmt.Errorf("oom_kill regressed from %d to %d", e.baseline, count)
+	}
+	if count > e.baseline {
+		e.markOOM()
+	}
+	if e.waiting && (e.triggered.Load() || popErr == nil && !populated) {
+		e.signalReady()
+	}
+	return popErr
 }
 
 func (e *v2OOMEntry) signalReady() {
@@ -347,10 +527,12 @@ func (e *v2OOMEntry) signalReady() {
 }
 
 func (w *v2OOMWatcher) Close() error {
-	if !w.closed.CompareAndSwap(false, true) {
-		return nil
+	w.life.Lock()
+	defer w.life.Unlock()
+	if w.closed.Swap(true) {
+		return w.closeErr
 	}
-	wakeEventFD(w.wakeFD)
+	wakeErr := wakeEventFD(w.wakeFD)
 	w.wg.Wait()
 
 	w.mu.Lock()
@@ -369,9 +551,8 @@ func (w *v2OOMWatcher) Close() error {
 		_, _ = unix.InotifyRmWatch(w.inotifyFD, uint32(entry.cgroupWD))
 		entry.mu.Unlock()
 	}
-	_ = unix.Close(w.wakeFD)
-	_ = unix.Close(w.inotifyFD)
-	return unix.Close(w.epollFD)
+	w.closeErr = errors.Join(wakeErr, unix.Close(w.wakeFD), unix.Close(w.inotifyFD), unix.Close(w.epollFD))
+	return w.closeErr
 }
 
 func (e *v2OOMEntry) markOOM() {
@@ -383,6 +564,8 @@ func (e *v2OOMEntry) markOOM() {
 }
 
 func (w *v2OOMWatcher) OOMEvent(name string) (<-chan struct{}, error) {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	e, err := w.entry(name)
 	if err != nil {
 		return nil, err
@@ -396,6 +579,8 @@ func (w *v2OOMWatcher) OOMEvent(name string) (<-chan struct{}, error) {
 }
 
 func (w *v2OOMWatcher) killOnOOM(name string, event <-chan struct{}, kill func() error) error {
+	w.life.RLock()
+	defer w.life.RUnlock()
 	e, err := w.entry(name)
 	if err != nil {
 		return err

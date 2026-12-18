@@ -423,7 +423,7 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		if !ok {
 			return fmt.Errorf("active sandbox %s has no managed network ACL state; drain the node before enabling ACL", sandboxID)
 		}
-		link, err := netlink.LinkByName(binding.HostVeth)
+		link, err := lookupHostLink(binding.HostVeth)
 		if err != nil {
 			return fmt.Errorf("restore network ACL for %s: find host endpoint %s: %w", sandboxID, binding.HostVeth, err)
 		}
@@ -496,7 +496,7 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 	if binding.SandboxID == "" || binding.IP.To4() == nil || binding.HostVeth == "" {
 		return fmt.Errorf("network ACL binding requires sandbox ID, IPv4 address, and host endpoint")
 	}
-	link, err := netlink.LinkByName(binding.HostVeth)
+	link, err := lookupHostLink(binding.HostVeth)
 	if err != nil {
 		return fmt.Errorf("find host endpoint %s: %w", binding.HostVeth, err)
 	}
@@ -555,7 +555,7 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 		}
 		// A link may have disappeared while waiting for storage. Revalidate before
 		// installing rules; a reused ifindex must not receive the old policy.
-		current, err := netlink.LinkByName(binding.HostVeth)
+		current, err := lookupHostLink(binding.HostVeth)
 		if err == nil && current.Attrs().Index != entry.IfIndex {
 			err = fmt.Errorf("network ACL endpoint changed during registration")
 		}
@@ -1737,4 +1737,13 @@ func networkPort(port uint16) uint16 {
 	var encoded [2]byte
 	binary.BigEndian.PutUint16(encoded[:], port)
 	return binary.LittleEndian.Uint16(encoded[:])
+}
+
+func lookupHostLink(name string) (netlink.Link, error) {
+	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	return h.LinkByName(name)
 }

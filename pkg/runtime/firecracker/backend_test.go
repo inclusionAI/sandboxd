@@ -161,7 +161,7 @@ func TestVerifyCheckpointCompatFull(t *testing.T) {
 		if err := finalizeFirecrackerCheckpointV2ForTest(files, manifest); err != nil {
 			t.Fatalf("finalize v2 checkpoint: %v", err)
 		}
-		artifact, err := openFirecrackerCheckpoint(dir)
+		artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 		if err != nil {
 			t.Fatalf("open sealed checkpoint: %v", err)
 		}
@@ -401,7 +401,7 @@ func TestCheckpointManifestBackendRoundTrip(t *testing.T) {
 	if err := os.WriteFile(manifestPath, encoded, 0600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
-	read, err := readFirecrackerCheckpointManifest(dir)
+	read, err := readFirecrackerCheckpointManifest(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}

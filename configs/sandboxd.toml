@@ -36,6 +36,19 @@ dns_proxy_concurrency_limit = 256
 dns_proxy_per_sandbox_concurrency_limit = 16
 
 [plugin.resource]
+# Optional cgroup v2 native snapshot-cache cap in page-aligned bytes; see doc/checkpoint-restore.md.
+firecracker_checkpoint_memory_max_bytes = 0
+# Zero uses one checkpoint slot. Positive values allow 1..1024 operations.
+# firecracker_checkpoint_concurrency = 0
+# Omit or use 0 to share checkpoint slots. Set 1..1024 for a separate pool.
+# -1 sizes that pool at first use to min(GOMAXPROCS, 128). Conservative
+# restores also take a checkpoint slot in this automatic mode.
+# firecracker_restore_concurrency = 0
+# Independent of slots, legacy (default) retains the 1.5x reservation
+# (minimum 512 MiB) and expanded host limit. Opt in to "private_file" only
+# after sizing node headroom and guest private writes for KVM or PVM.
+# Eligible v2 File restores then keep guest + 64 MiB and reserve 32 MiB.
+# firecracker_restore_memory_mode = "legacy"
 # EXPERIMENTAL/DEBUG ONLY. Set true when /sys/fs/cgroup is read-only.
 # Sandboxes then inherit the sandboxd process cgroup, and per-sandbox CPU,
 # memory, and pids limits are not enforced. Only runsc is available.
@@ -44,11 +57,26 @@ disable_cgroup = false
 # limit and lets runsc, Kata, and Firecracker derive CPU topology from it.
 cpu_limit_mode = "quota"
 cgroup_cache_size = 1
+# Auto uses up to 8 creation slots on v2 and 1 on v1/hybrid. Range 0..32.
+# cgroup_create_concurrency = 0
+# Omit to fill the idle cache at startup. Zero disables prewarming.
+# cgroup_prewarm_size = 1
+# Positive values refill to the cache limit after 250 ms of quiet.
+# cgroup_refill_low_watermark = 0
 # Maximum host tasks per sandbox, including runtime helper threads.
 # Budget for runtime startup as well as the workload; this is not a guest
 # process limit. Omit or set to 0 for unlimited.
 # pids_max = 4096
+# Zero disables the pool and requires all three options below to be zero or omitted.
 interface_cache_size = 1
+# Omit to inherit the CPU-capped cache size. Zero skips startup prewarming.
+# An explicit target up to the instance limit also raises idle retention,
+# even above interface_cache_size and the CPU cap.
+# interface_prewarm_size = 0
+# Refill to the effective idle target after 250ms of quiet. Zero disables.
+# interface_refill_low_watermark = 0
+# 0 = min(8, instance limit, GOMAXPROCS), 1 = serial, maximum 32.
+# interface_create_concurrency = 0
 cgroup_root_name = "/sandboxd"
 max_instance_num = 32
 
@@ -90,9 +118,19 @@ sync_output = false
 platform = "systrap"
 # Return before all checkpoint memory has loaded; retain restore input files.
 background_restore = false
+# Tune demand paging with a compatible runsc. Zero preserves runsc defaults.
+# lazy_demand_only = true
+# restore_map_unit = 65536
 # Use "reflink" only when live filestores and checkpoints share a filesystem
 # supporting FICLONE for the runtime's mount namespaces. See checkpoint-restore.md.
+# Experimental "incremental" uses local XFS and a shared JuiceFS generation directory.
 checkpoint_mode = "full"
+# Optional pair for incremental complete checkpoints. Both roots must expose
+# the same directory through independent RW and --read-only JuiceFS clients.
+# checkpoint_rw_root = "/mnt/checkpoints"
+# checkpoint_ro_root = "/mnt/checkpoints-ro"
+# Opt in to tenant-scoped CAS packs only with a shared cas_pool_dir.
+memory_cas_mode = "off"
 # Bypass the page cache for uncompressed checkpoint pages on storage supporting O_DIRECT.
 checkpoint_direct_io = false
 # Operator-owned create flags; omit to keep ["--net-raw=true"], or use [] for none.
@@ -119,6 +157,8 @@ runsc = ""
 # immutable boot artifacts validate. Its private sparse ext4 writable images
 # are stored below filestore_dir/.firecracker.
 #[plugin.runtime.firecracker]
+# Zero waits 2000 ms before host signals. Override with 1..10000 ms.
+#shutdown_grace_period_ms = 0
 #kernel_image_path = "/opt/firecracker/vmlinux"
 #initrd_path = "/opt/firecracker/initrd.img"
 #kernel_args = "console=ttyS0 reboot=k panic=1 pci=off init=/init random.trust_cpu=on"

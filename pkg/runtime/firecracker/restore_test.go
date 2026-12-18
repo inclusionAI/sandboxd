@@ -27,7 +27,7 @@ import (
 func sealV2ArtifactFixture(t *testing.T, dir string) *firecrackerCheckpointArtifact {
 	t.Helper()
 	sealV2ArtifactFixtureMemSize(t, dir, 1<<20)
-	artifact, err := openFirecrackerCheckpoint(dir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open sealed v2 checkpoint: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestInstantiateCheckpointV2UsesArtifactInPlace(t *testing.T) {
 		&checkpointDigestCache{},
 		filepath.Join(root, "gen1"),
 		filepath.Join(root, "state"),
-		overlayCopy,
+		overlayCopy, 1<<20,
 	)
 	if err != nil {
 		t.Fatalf("instantiate v2 checkpoint: %v", err)
@@ -99,7 +99,7 @@ func TestInstantiateCheckpointV2RejectsTamperedArtifact(t *testing.T) {
 		&checkpointDigestCache{},
 		dir,
 		filepath.Join(root, "state"),
-		filepath.Join(root, "overlay"),
+		filepath.Join(root, "overlay"), 1<<20,
 	)
 	if err == nil || !strings.Contains(err.Error(), "digest mismatch") {
 		t.Fatalf("tampered artifact passed verification: %v", err)
@@ -125,7 +125,7 @@ func TestInstantiateCheckpointV1ArchiveExtracts(t *testing.T) {
 	); err != nil {
 		t.Fatalf("create v1 archive: %v", err)
 	}
-	artifact, err := openFirecrackerCheckpoint(archiveDir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), archiveDir)
 	if err != nil {
 		t.Fatalf("open v1 checkpoint: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestInstantiateCheckpointV1ArchiveExtracts(t *testing.T) {
 	}
 	overlayPath := filepath.Join(root, "overlay")
 	files, memorySize, err := instantiateFirecrackerCheckpoint(
-		context.Background(), artifact, &checkpointDigestCache{}, archiveDir, stateDir, overlayPath,
+		context.Background(), artifact, &checkpointDigestCache{}, archiveDir, stateDir, overlayPath, 1<<20,
 	)
 	if err != nil {
 		t.Fatalf("instantiate v1 checkpoint: %v", err)
@@ -159,7 +159,7 @@ func TestInstantiateCheckpointRejectsUnalignedMemory(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "gen1")
 	sealV2ArtifactFixtureMemSize(t, dir, 64<<10)
-	artifact, err := openFirecrackerCheckpoint(dir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open v2 checkpoint: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestInstantiateCheckpointRejectsUnalignedMemory(t *testing.T) {
 		&checkpointDigestCache{},
 		dir,
 		filepath.Join(root, "state"),
-		filepath.Join(root, "overlay"),
+		filepath.Join(root, "overlay"), 1<<20,
 	)
 	if err == nil || !strings.Contains(err.Error(), "not MiB-aligned") {
 		t.Fatalf("sub-MiB memory accepted: %v", err)

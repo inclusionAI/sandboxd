@@ -56,8 +56,8 @@ type sandboxHostsPolicy struct {
 	checkpointDir string
 }
 
-func (h *sandboxService) validateRestoreTarget(runtimeName, id, checkpointDir string) error {
-	if runtimeName != config.RuntimeNameRunsc || checkpointDir == "" {
+func (h *sandboxService) validateRestoreTarget(id, checkpointDir string) error {
+	if checkpointDir == "" {
 		return nil
 	}
 	target, err := util.JoinWithinRoot(h.config.RootDir, "containers", id)

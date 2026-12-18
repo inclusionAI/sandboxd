@@ -1416,9 +1416,20 @@ func waitMainProcess(command *exec.Cmd, done chan struct{}) {
 }
 
 func powerOff() {
-	if err := unix.Reboot(unix.LINUX_REBOOT_CMD_POWER_OFF); err != nil {
+	if err := shutdownGuest(unix.Sync, unix.Reboot); err != nil {
 		log.Printf("power off guest: %v", err)
 	}
+}
+
+// Firecracker exits on reset (i8042 with reboot=k on x86, PSCI on arm64).
+// Power-off alone can leave a halted guest and a live VMM on x86.
+func shutdownGuest(syncFilesystems func(), reboot func(int) error) error {
+	syncFilesystems()
+	if err := reboot(unix.LINUX_REBOOT_CMD_RESTART); err != nil {
+		log.Printf("reset guest: %v, falling back to power off", err)
+		return reboot(unix.LINUX_REBOOT_CMD_POWER_OFF)
+	}
+	return nil
 }
 
 func startCommandInSandbox(mainPID int, command *exec.Cmd) error {

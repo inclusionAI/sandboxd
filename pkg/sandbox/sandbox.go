@@ -26,6 +26,7 @@ import (
 // Sandbox contains all resources associated with the sandbox. All methods to
 // mutate the internal state are thread-safe.
 type Sandbox struct {
+	generation uint64
 	// metadata stores the metadata of the sandbox. Can not be modified.
 	Metadata *runtime.SandboxMetadata
 	// Status stores the status of the sandbox.
@@ -36,6 +37,10 @@ type Sandbox struct {
 	// Captured before the attempt is published, while its cgroup is owned.
 	oomEvent <-chan struct{}
 }
+
+// Generation identifies a published instance within this manager. It survives
+// metadata refreshes but never ID reuse. In-flight calls end with the daemon.
+func (c *Sandbox) Generation() uint64 { return c.generation }
 
 type EventType string
 

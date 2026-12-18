@@ -1,17 +1,19 @@
 package networkmanager
 
 import (
+	"errors"
 	"net"
 	"os"
 	"testing"
 
-	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/inclusionAI/sandboxd/internal/util"
+	"github.com/inclusionAI/sandboxd/pkg/store"
 )
 
 // tapRecoveryFixture builds a manager around one host TAP whose exact state
@@ -28,6 +30,7 @@ func newTapRecoveryFixture(t *testing.T, tap *netlink.Tuntap) *tapRecoveryFixtur
 	bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: BridgeName, Index: 42}}
 	linkOps := &fakeLinkOperations{link: tap}
 	m := &InterfaceManager{
+		size:       1,
 		IpRange:    "10.88.0.1/16",
 		BridgeIp:   net.ParseIP("10.88.0.1"),
 		mask:       net.CIDRMask(16, 32),
@@ -36,10 +39,9 @@ func newTapRecoveryFixture(t *testing.T, tap *netlink.Tuntap) *tapRecoveryFixtur
 		listLinks: func() ([]net.Interface, error) {
 			return []net.Interface{{Name: tap.Attrs().Name, Index: tap.Attrs().Index}}, nil
 		},
-		listNetNS:       func() ([]os.DirEntry, error) { return nil, nil },
-		interfaces:      util.New(""),
-		usingInterfaces: cmap.New[struct{}](),
-		idleIp:          util.New(""),
+		listNetNS:  func() ([]os.DirEntry, error) { return nil, nil },
+		interfaces: util.New[*NetResource](nil),
+		idleIp:     util.New(""),
 	}
 	return &tapRecoveryFixture{manager: m, linkOps: linkOps, tapName: tap.Attrs().Name}
 }
@@ -88,7 +90,7 @@ func activeLeaseWithIfindex(t *testing.T, ifindex int) string {
 func TestRecoveryRejectsExternallyReplacedActiveTap(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	lease := activeLeaseWithIfindex(t, 7)
-	f.manager.usingInterfaces.Set(lease, struct{}{})
+	f.manager.usingInterfaces.add(lease)
 
 	err := f.manager.load(sets.New[string]())
 	require.Error(t, err)
@@ -96,7 +98,7 @@ func TestRecoveryRejectsExternallyReplacedActiveTap(t *testing.T) {
 	assert.Contains(t, err.Error(), "ifindex 13, durable lease records 7")
 
 	// The durable lease is left untouched for the operator to resolve.
-	assert.True(t, f.manager.usingInterfaces.Has(lease))
+	assert.True(t, f.manager.usingInterfaces.has(lease))
 	assert.Zero(t, f.linkOps.setUpCount,
 		"a replaced endpoint must not be adopted (no LinkSetUp)")
 }
@@ -128,21 +130,22 @@ func TestRecoveryRepairsIdleOrphanMacAndBridgeDrift(t *testing.T) {
 }
 
 // TestAllocationRefreshKeepsLeaseAndExternalStringConsistent covers the
-// remaining ifindex-refresh path: a lease re-handed out by markUsing (no
+// remaining ifindex-refresh path: a lease re-handed out by AllocateFor (no
 // external consumer yet). The refreshed serialization is what gets stored
 // AND what the caller persists as the sandbox annotation, so records and
 // external holders can never diverge.
 func TestAllocationRefreshKeepsLeaseAndExternalStringConsistent(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	// An idle lease whose device was externally recreated while idle (no
-	// consumer); markUsing is the post-pop validation Allocate runs.
+	// consumer); AllocateFor is the post-pop validation Allocate runs.
 	stale := activeLeaseWithIfindex(t, 7)
 
-	handedOut, err := f.manager.markUsing(stale)
+	f.manager.interfaces.Push(idleResource(stale))
+	handedOut, err := f.manager.AllocateFor("sbox-owner")
 	require.NoError(t, err)
 
 	// The stored key IS the handed-out string (with current bookkeeping).
-	assert.True(t, f.manager.usingInterfaces.Has(handedOut))
+	assert.True(t, f.manager.usingInterfaces.has(handedOut))
 	refreshed, err := NewNetResource(handedOut)
 	require.NoError(t, err)
 	assert.EqualValues(t, 13, refreshed.Interface.Index)
@@ -155,4 +158,181 @@ func TestAllocationRefreshKeepsLeaseAndExternalStringConsistent(t *testing.T) {
 	using, idle := f.manager.Status()
 	assert.Empty(t, using)
 	assert.Len(t, idle, 1)
+}
+
+func prepareTAPDiscard(t *testing.T, db store.DbStore) (*tapRecoveryFixture, string) {
+	t.Helper()
+	f := newTapRecoveryFixture(t, convergedTap(t, 13))
+	m := f.manager
+	m.db, m.total = db, 1
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
+	key, err := m.AllocateFor("sbox-tap")
+	require.NoError(t, err)
+	require.NoError(t, m.Deactivate(key))
+	return f, key
+}
+
+func TestDiscardPersistsRetiringIntentAndRecoversAfterCrashPostLinkDel(t *testing.T) {
+	leases := newEphemeralFixture(t)
+	f, key := prepareTAPDiscard(t, leases.db)
+	// Include a second live lease in the same bbolt snapshot.
+	m := f.manager
+	m.size, m.setupNetNS = 2, leases.manager().setupNetNS
+	other := leases.start(t, m, "sbox-other", "10.88.0.2", true)
+	db := &gatedLeaseStore{DbStore: leases.db, entered: make(chan []byte, 1), proceed: make(chan error, 1)}
+	m.db = db
+	done := make(chan error, 1)
+	go func() { done <- m.Discard(key) }()
+	<-db.entered
+	require.Nil(t, f.linkOps.deleted)
+	db.proceed <- nil
+	<-db.entered // LinkDel completed. Restart before the removal commits.
+	defer func() {
+		db.proceed <- errors.New("aborted commit")
+		require.ErrorContains(t, <-done, "aborted commit")
+	}()
+	require.NotNil(t, f.linkOps.deleted)
+	state := readLeaseSnapshot(t, leases.db)
+	require.ElementsMatch(t, []string{key, other}, state.Items)
+	require.Equal(t, []string{key}, state.Retiring)
+	restarted := leases.manager("10.88.0.2")
+	restarted.restoreLeases(state)
+	require.NoError(t, restarted.load(sets.New("10.88.0.2", "10.88.0.5")))
+	require.Equal(t, []string{other}, restarted.usingInterfaces.snapshot())
+	require.Equal(t, []string{"10.88.0.5"}, restarted.idleIp.List())
+	require.Equal(t, storedInterfaceIDs{Items: []string{other}}, readLeaseSnapshot(t, leases.db))
+}
+
+func TestDiscardSelfHealsOnSubsequentStoreSuccess(t *testing.T) {
+	leases := newEphemeralFixture(t)
+	f, key := prepareTAPDiscard(t, leases.db)
+	m := f.manager
+
+	db := &gatedLeaseStore{DbStore: leases.db, entered: make(chan []byte, 2), proceed: make(chan error, 2)}
+	m.db = db
+	db.proceed <- nil
+	db.proceed <- errors.New("retirement failed")
+	require.ErrorContains(t, m.Discard(key), "retirement failed")
+	require.NotNil(t, f.linkOps.deleted)
+	require.Equal(t, "10.88.0.5", m.tornDown[key])
+	require.True(t, m.usingInterfaces.has(key))
+	require.Empty(t, m.idleIp.List())
+	require.Equal(t, 1, m.total)
+	require.Equal(t, []string{key}, readLeaseSnapshot(t, leases.db).Retiring)
+
+	// A retry must keep the slot and the old key until StoreRaw returns.
+	<-db.entered
+	<-db.entered
+	done := make(chan error, 1)
+	go func() { done <- m.store() }()
+	<-db.entered
+	require.True(t, m.usingInterfaces.has(key))
+	require.Empty(t, m.idleIp.List())
+	require.Equal(t, 1, m.total)
+	db.proceed <- nil
+	require.NoError(t, <-done)
+	require.Equal(t, storedInterfaceIDs{Items: []string{}}, readLeaseSnapshot(t, leases.db))
+	require.Empty(t, m.usingInterfaces.snapshot())
+	require.Empty(t, m.tornDown)
+	require.Empty(t, m.retiring)
+	require.Zero(t, m.total)
+	require.NoError(t, m.Discard(key))
+	require.Equal(t, []string{"10.88.0.5"}, m.idleIp.List())
+	restarted := leases.manager()
+	restarted.restoreLeases(readLeaseSnapshot(t, leases.db))
+	require.NoError(t, restarted.load(sets.New("10.88.0.5")))
+	require.True(t, restarted.idleIp.Has("10.88.0.5"))
+}
+
+func TestDiscardFailsBeforeLinkDelWhenIntentStoreFails(t *testing.T) {
+	leases := newEphemeralFixture(t)
+	f, key := prepareTAPDiscard(t, leases.db)
+	db := &gatedLeaseStore{DbStore: leases.db, entered: make(chan []byte, 1), proceed: make(chan error, 1)}
+	f.manager.db = db
+	db.proceed <- errors.New("intent failed")
+	require.ErrorContains(t, f.manager.Discard(key), "intent failed")
+	require.Nil(t, f.linkOps.deleted)
+	require.True(t, f.manager.usingInterfaces.has(key))
+	require.Empty(t, f.manager.idleIp.List())
+	f.manager.db = leases.db
+	require.NoError(t, f.manager.store())
+	state := readLeaseSnapshot(t, leases.db)
+	require.Equal(t, storedInterfaceIDs{Items: []string{key}}, state)
+	restarted := newTapRecoveryFixture(t, convergedTap(t, 13))
+	restarted.manager.restoreLeases(state)
+	require.NoError(t, restarted.manager.load(sets.New("10.88.0.5")))
+	require.Equal(t, 1, restarted.linkOps.setUpCount)
+	require.False(t, restarted.manager.idleIp.Has("10.88.0.5"))
+}
+
+func TestLoadStillRejectsMissingNonRetiringActivePooledTAP(t *testing.T) {
+	leases := newEphemeralFixture(t)
+	_, key := prepareTAPDiscard(t, leases.db)
+	m := leases.manager()
+	m.restoreLeases(readLeaseSnapshot(t, leases.db))
+	require.ErrorContains(t, m.load(sets.New("10.88.0.5")), "active pooled TAP for 10.88.0.5 is missing")
+	require.Equal(t, []string{key}, leases.snapshot(t))
+	require.Empty(t, m.idleIp.List())
+}
+
+func TestLoadFinishesDiscardOnlyOnOriginalTAP(t *testing.T) {
+	leases := newEphemeralFixture(t)
+	f, key := prepareTAPDiscard(t, leases.db)
+	f.linkOps.deleteErr = errors.New("link still present")
+	require.ErrorContains(t, f.manager.Discard(key), "link still present")
+	require.NoError(t, f.manager.store())
+	state := readLeaseSnapshot(t, leases.db)
+	require.Equal(t, []string{key}, state.Retiring)
+	replacement := newTapRecoveryFixture(t, convergedTap(t, 14))
+	replacement.manager.db = leases.db
+	replacement.manager.restoreLeases(state)
+	require.ErrorContains(t, replacement.manager.load(sets.New("10.88.0.5")), "was replaced externally")
+	require.Nil(t, replacement.linkOps.deleted)
+	require.Equal(t, state, readLeaseSnapshot(t, leases.db))
+	original := newTapRecoveryFixture(t, convergedTap(t, 13))
+	original.manager.db = leases.db
+	original.manager.restoreLeases(state)
+	require.NoError(t, original.manager.load(sets.New("10.88.0.5")))
+	require.NotNil(t, original.linkOps.deleted)
+	require.Zero(t, original.linkOps.setUpCount)
+	require.Empty(t, original.manager.interfaces.List())
+	require.True(t, original.manager.idleIp.Has("10.88.0.5"))
+	require.Equal(t, storedInterfaceIDs{Items: []string{}}, readLeaseSnapshot(t, leases.db))
+}
+
+func TestDiscardBusyStillFencesOriginalTap(t *testing.T) {
+	f := newTapRecoveryFixture(t, convergedTap(t, 13))
+	m, ops := f.manager, f.linkOps
+	m.db, m.total = newEphemeralFixture(t).db, 1
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
+	key, err := m.AllocateFor("sbox-busy")
+	require.NoError(t, err)
+	ops.deleteErr = unix.EBUSY
+	require.ErrorIs(t, m.Discard(key), unix.EBUSY)
+	require.Equal(t, []string{key}, readLeaseSnapshot(t, m.db).Retiring)
+	ops.link.Attrs().Index++
+	require.Error(t, m.Deactivate(key))
+	require.Zero(t, ops.setDownCount)
+	ops.link.Attrs().Index--
+	ops.setDownErr = unix.EIO
+	require.ErrorIs(t, m.Deactivate(key), unix.EIO)
+	ops.setDownErr, ops.deleteErr = nil, nil
+	require.NoError(t, m.Deactivate(key))
+	require.NoError(t, m.Deactivate(key))
+	require.Equal(t, 2, ops.setDownCount)
+	require.NoError(t, m.Release(key))
+	require.Zero(t, m.interfaces.Length())
+	require.Zero(t, m.total)
+	require.Equal(t, "10.88.0.5", m.idleIp.Pop())
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
+	m.total++
+	next, err := m.AllocateFor("sbox-next")
+	require.NoError(t, err)
+	ops.deleted = nil
+	require.NoError(t, m.Deactivate(key))
+	require.NoError(t, m.Discard(key))
+	require.NoError(t, m.Release(key))
+	require.Nil(t, ops.deleted)
+	require.True(t, m.usingInterfaces.has(next))
+	require.Equal(t, 2, ops.setDownCount)
 }

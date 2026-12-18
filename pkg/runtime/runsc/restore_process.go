@@ -80,7 +80,9 @@ func createObserved(ctx context.Context, create *exec.Cmd, statePath, bundle str
 	if message != "" {
 		return errors.New(message)
 	}
-	return ctx.Err()
+	// Success transfers rollback to the caller even if cancellation raced
+	// the acknowledgement. Start or Restore will observe the canceled RPC.
+	return nil
 }
 
 // ObserveRestoreCreate is the internal child entry point. Only this process
@@ -110,8 +112,11 @@ func observeRestoreCreate(args []string, ready, record *os.File, protect func() 
 	}
 	ackErr := json.NewEncoder(ready).Encode(message)
 	ready.Close()
-	if err != nil || ackErr != nil {
-		return errors.Join(err, ackErr)
+	// The caller can begin rollback as soon as it receives the error. Keep
+	// collecting adopted helpers even if create or the exit record failed.
+	result := errors.Join(err, ackErr)
+	if result != nil {
+		pid = 0
 	}
 	for {
 		var status unix.WaitStatus
@@ -119,14 +124,20 @@ func observeRestoreCreate(args []string, ready, record *os.File, protect func() 
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
+		if errors.Is(err, unix.ECHILD) && pid == 0 {
+			return result
+		}
 		if err != nil {
-			return fmt.Errorf("wait for restored runsc sentry: %w", err)
+			return errors.Join(result, fmt.Errorf("wait for restored runsc sentry: %w", err))
 		}
 		if child == pid {
-			if err := binary.Write(record, binary.LittleEndian, uint32(status)); err != nil {
-				return err
+			// Publish immediately, but stay the subreaper until the gofer,
+			// fd-parking and any other descendants have also exited.
+			pid = 0
+			result = binary.Write(record, binary.LittleEndian, uint32(status))
+			if result == nil {
+				result = record.Sync()
 			}
-			return record.Sync()
 		}
 	}
 }

@@ -25,33 +25,39 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-func GenerateIp(ipRange string, maxNum uint32) (net.IP, net.IPMask, sets.Set[string], error) {
-	gateway, ipv4Net, err := net.ParseCIDR(ipRange)
+func IPv4Pool(ipRange string, maxNum uint32) (net.IP, net.IPMask, error) {
+	gateway, network, err := net.ParseCIDR(ipRange)
 	if err != nil {
-		return net.IPv4zero, nil, nil, err
+		return nil, nil, err
 	}
-	mask := binary.BigEndian.Uint32(ipv4Net.Mask)
-	start := binary.BigEndian.Uint32(gateway.To4())
-
-	// find the final address
-	finish := (start & mask) | (mask ^ 0xffffffff)
-
-	if finish-start < maxNum {
-		return net.IPv4zero, nil, nil, fmt.Errorf("ip range is too small, should be at least %d", maxNum)
+	if _, bits := network.Mask.Size(); bits != 32 || gateway.To4() == nil {
+		return nil, nil, fmt.Errorf("ip_range %q must be IPv4", ipRange)
 	}
-
-	ipset := sets.New[string]()
-
-	for i := start; i < start+maxNum; i++ {
-		// convert back to net.IP
-		ip := make(net.IP, 4)
-		binary.BigEndian.PutUint32(ip, i)
-		if ip.String() == gateway.String() {
-			continue
-		}
-		ipset.Insert(ip.String())
+	g := uint64(binary.BigEndian.Uint32(gateway.To4()))
+	b := g | uint64(^binary.BigEndian.Uint32(network.Mask))
+	var available uint64
+	if b > g {
+		available = b - g - 1
 	}
-	return gateway, ipv4Net.Mask, ipset, nil
+	if b <= g || available < uint64(maxNum) {
+		return nil, nil, fmt.Errorf("ip_range %q has %d available addresses after gateway, need %d", ipRange, available, maxNum)
+	}
+	return gateway, network.Mask, nil
+}
+
+func GenerateIp(ipRange string, maxNum uint32) (net.IP, net.IPMask, sets.Set[string], error) {
+	gateway, mask, err := IPv4Pool(ipRange, maxNum)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	g := binary.BigEndian.Uint32(gateway.To4())
+	ips := sets.New[string]()
+	ip := make(net.IP, 4)
+	for i := uint32(1); i <= maxNum; i++ {
+		binary.BigEndian.PutUint32(ip, g+i)
+		ips.Insert(ip.String())
+	}
+	return gateway, mask, ips, nil
 }
 
 func IpToVeth(ip string) (host, peer string) {

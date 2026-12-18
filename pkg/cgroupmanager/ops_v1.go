@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
@@ -52,25 +54,132 @@ func (*cgroupV1) prepareRoot(root string, _ int64) error {
 }
 
 func (*cgroupV1) list(root string) ([]string, error) {
-	groupDirs, err := os.ReadDir(filepath.Join(cgroupMountpoint, "memory", root))
+	subs, err := cg.Default()
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	result := make([]string, 0, len(groupDirs))
-	for _, dir := range groupDirs {
-		if dir.IsDir() {
-			result = append(result, filepath.Join(root, dir.Name()))
+	return listV1Children(root, subs)
+}
+
+// Partial creates and deletes can leave a name in any enabled hierarchy.
+// Use the same inode-based alias detection as deletion for co-mounts.
+func listV1Children(root string, subs []cg.Subsystem) ([]string, error) {
+	distinct, err := v1DeleteSubsystems(root, subs)
+	if err != nil || len(distinct) == 0 {
+		return nil, err
+	}
+	roots, err := v1Paths(root, distinct)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	var result []string
+	for _, path := range roots {
+		dirs, err := os.ReadDir(path)
+		if err != nil {
+			return nil, err
+		}
+		for _, dir := range dirs {
+			if dir.IsDir() && !seen[dir.Name()] {
+				seen[dir.Name()] = true
+				result = append(result, filepath.Join(root, dir.Name()))
+			}
 		}
 	}
+	slices.Sort(result)
 	return result, nil
 }
 
-func (*cgroupV1) create(name string, resources *specs.LinuxResources) error {
-	_, err := cg.New(cg.StaticPath(name), resources, cg.WithHiearchy(cg.Default))
-	return err
+func v1Paths(name string, subsystems []cg.Subsystem) ([]string, error) {
+	var paths []string
+	for _, sub := range subsystems {
+		if pather, ok := sub.(interface{ Path(string) string }); ok {
+			paths = append(paths, pather.Path(name))
+		}
+	}
+	if len(paths) == 0 {
+		return nil, errOwnership
+	}
+	return paths, nil
+}
+
+// Check every hierarchy, including aliases, before cg.New can accept
+// an existing path. The daemon is the sole writer under these roots.
+func (o *cgroupV1) createFresh(root, name string, pids int64) (bool, error) {
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name || !belongsToRoot(name, root) || root == "/" {
+		return false, errOwnership
+	}
+	subs, err := cg.Default()
+	if err != nil {
+		return false, err
+	}
+	paths, err := v1Paths(name, subs)
+	if err != nil {
+		return false, err
+	}
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return false, fmt.Errorf("%w: %s: %v", errOwnership, path, err)
+		}
+	}
+	r := &specs.LinuxResources{}
+	if pids > 0 {
+		r.Pids = &specs.LinuxPids{Limit: pids}
+	}
+	_, err = cg.New(cg.StaticPath(name), r, cg.WithHiearchy(func() ([]cg.Subsystem, error) { return subs, nil }))
+	return true, err
+}
+
+func (*cgroupV1) verifyHierarchy(name string) error {
+	subs, err := cg.Default()
+	if err != nil {
+		return err
+	}
+	return verifyV1Child(name, subs, false)
+}
+
+func (*cgroupV1) verifyEmpty(name string) error {
+	subs, err := cg.Default()
+	if err != nil {
+		return err
+	}
+	return verifyV1Child(name, subs, true)
+}
+
+func verifyV1Child(name string, subs []cg.Subsystem, empty bool) error {
+	paths, err := v1Paths(name, subs)
+	if err != nil {
+		return err
+	}
+	for _, dir := range paths {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: %s is not a directory", errOwnership, dir)
+		}
+		if !empty {
+			continue
+		}
+		tasks, err := os.ReadFile(filepath.Join(dir, "tasks"))
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(string(tasks)) != "" {
+			return fmt.Errorf("%s has tasks", dir)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				return fmt.Errorf("%s has descendants", dir)
+			}
+		}
+	}
+	return nil
 }
 
 func (*cgroupV1) reset(name string) error {
@@ -192,6 +301,8 @@ func (*cgroupV1) kill(name string) error {
 	}
 }
 
+func (o *cgroupV1) rollback(name string) error { return o.delete(name) }
+
 func (*cgroupV1) delete(name string) error {
 	subsystems, err := cg.Default()
 	if err != nil {
@@ -208,13 +319,22 @@ func (*cgroupV1) delete(name string) error {
 	group, err := cg.Load(cg.StaticPath(name), cg.WithHiearchy(func() ([]cg.Subsystem, error) {
 		return subsystems, nil
 	}))
-	if errors.Is(err, cg.ErrCgroupDeleted) {
-		return nil
+	if err == nil {
+		err = group.Delete()
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, cg.ErrCgroupDeleted) {
 		return err
 	}
-	return group.Delete()
+	// A missing controller does not prove that a partial create or a
+	// co-mounted sibling disappeared. Only free the name after checking.
+	for _, subsystem := range subsystems {
+		if pather, ok := subsystem.(interface{ Path(string) string }); ok {
+			if err := verifyDeleted(pather.Path(name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func v1DeleteSubsystems(name string, subsystems []cg.Subsystem) ([]cg.Subsystem, error) {

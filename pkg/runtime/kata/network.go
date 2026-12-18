@@ -24,6 +24,7 @@ import (
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -99,7 +100,12 @@ func prepareKataNetwork(
 
 	tapName := resource.Interface.Name
 	danConfigPath := filepath.Join(danConfigDir, sandboxID+".json")
-	tap, err := netlink.LinkByName(tapName)
+	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, err
+	}
+	tap, err := h.LinkByName(tapName)
+	h.Close()
 	if err != nil {
 		return nil, fmt.Errorf("find cached Kata TAP %s: %w", tapName, err)
 	}
@@ -167,12 +173,12 @@ func validateKataNetworkResource(resource *networkmanager.NetResource) error {
 	return nil
 }
 
-func deleteKataTap(name string) {
-	link, err := netlink.LinkByName(name)
+func deleteKataTap(h *netlink.Handle, name string) {
+	link, err := h.LinkByName(name)
 	if err != nil {
 		return
 	}
-	if err := netlink.LinkDel(link); err != nil {
+	if err := h.LinkDel(link); err != nil {
 		logrus.Warnf("kata: delete TAP %s: %v", name, err)
 	}
 }
@@ -252,10 +258,13 @@ func cleanupKataNetwork(bundlePath string) {
 		return
 	}
 	if state.PeerVethName != "" {
-		if peer, err := netlink.LinkByName(state.PeerVethName); err == nil {
-			_ = netlink.LinkSetUp(peer)
+		if h, err := netlink.NewHandle(unix.NETLINK_ROUTE); err == nil {
+			if peer, err := h.LinkByName(state.PeerVethName); err == nil {
+				_ = h.LinkSetUp(peer)
+			}
+			deleteKataTap(h, state.TapName)
+			h.Close()
 		}
-		deleteKataTap(state.TapName)
 	}
 	if state.DANConfig != "" {
 		if err := os.Remove(state.DANConfig); err != nil && !os.IsNotExist(err) {

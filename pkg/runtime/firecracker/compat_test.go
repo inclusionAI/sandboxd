@@ -110,7 +110,7 @@ func TestVerifyCheckpointCompat(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("finalize v2 checkpoint: %v", err)
 		}
-		artifact, err := openFirecrackerCheckpoint(dir)
+		artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 		if err != nil {
 			t.Fatalf("open sealed checkpoint: %v", err)
 		}
@@ -162,7 +162,7 @@ func TestManifestRejectsMalformedCompatDigest(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("finalize v2 checkpoint: %v", err)
 	}
-	if _, err := openFirecrackerCheckpoint(dir); err == nil ||
+	if _, err := openFirecrackerCheckpoint(t.Context(), dir); err == nil ||
 		!strings.Contains(err.Error(), "compat kernel digest") {
 		t.Fatalf("malformed compat digest accepted: %v", err)
 	}

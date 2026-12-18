@@ -96,3 +96,26 @@ func TestGenerateIp(t *testing.T) {
 		}
 	}
 }
+
+func TestIPv4PoolCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		cidr        string
+		count       uint32
+		first, last string
+	}{
+		{"10.88.0.1/24", 32, "10.88.0.2", "10.88.0.33"},
+		{"10.88.0.1/24", 253, "10.88.0.2", "10.88.0.254"},
+		{"172.17.0.1/16", 1000, "172.17.0.2", "172.17.3.233"},
+		{"255.255.255.252/30", 2, "255.255.255.253", "255.255.255.254"},
+	} {
+		g, _, ips, err := GenerateIp(tc.cidr, tc.count)
+		if err != nil || ips.Len() != int(tc.count) || ips.Has(g.String()) || !ips.HasAll(tc.first, tc.last) {
+			t.Errorf("%s count=%d got %d IPs, err=%v", tc.cidr, tc.count, ips.Len(), err)
+		}
+	}
+	for _, cidr := range []string{"10.88.0.1/24", "10.0.0.254/24", "10.0.0.255/24", "::ffff:10.0.0.1/112", "::1/64", "invalid"} {
+		if _, _, _, err := GenerateIp(cidr, 254); err == nil {
+			t.Errorf("accepted %s", cidr)
+		}
+	}
+}

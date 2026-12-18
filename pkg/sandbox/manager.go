@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ import (
 )
 
 type Manager struct {
+	nextGeneration atomic.Uint64
 	// sandbox root directory
 	root string
 	// recyclePath receives incomplete on-disk sandbox directories. Housekeeping
@@ -282,6 +284,7 @@ func (m *Manager) trackPersistedSandbox(id string) error {
 	}
 	if existing, ok := m.sandboxes.Get(id); ok {
 		stored.Status, stored.oomEvent = existing.Status, existing.oomEvent
+		stored.generation = existing.generation
 	} else {
 		m.bindOOM(stored)
 	}
@@ -441,7 +444,7 @@ func (m *Manager) loadSandbox(sandboxRoot string) (*Sandbox, error) {
 		return nil, err
 	}
 
-	sb := new(Sandbox)
+	sb := &Sandbox{generation: m.nextGeneration.Add(1)}
 	sb.Metadata = &meta
 	sb.PATH = sandboxRoot
 	sb.Status, err = LoadStatus(sandboxRoot)
@@ -566,7 +569,7 @@ func (m *Manager) waitRuntimeOrOOM(ctx context.Context, id, cgroupName string, o
 	case r := <-done:
 		// Wait and the kernel notification can become ready together. The
 		// OOM path must drain survivors whichever select case wins.
-		if oomEvent != nil && m.oomKilled(id, cgroupName) {
+		if oomEvent != nil && m.oomKilled(id, cgroupName, oomEvent) {
 			exit, err, oom := finishOOM()
 			if !errors.Is(err, cgroupmanager.ErrStaleOOMLease) {
 				return exit, err, oom
@@ -580,15 +583,24 @@ func (m *Manager) waitRuntimeOrOOM(ctx context.Context, id, cgroupName string, o
 
 func (m *Manager) bindOOM(sb *Sandbox) {
 	if sb.Status.Get().canMonitorExit() {
-		sb.oomEvent = m.subscribeOOM(sb.Metadata.ID, sandboxCgroupPath(sb.Spec))
+		sb.oomEvent = m.subscribeOOM(sb)
 	}
 }
 
-func (m *Manager) subscribeOOM(id, name string) <-chan struct{} {
+func (m *Manager) subscribeOOM(sb *Sandbox) <-chan struct{} {
+	id, name := sb.Metadata.ID, sandboxCgroupPath(sb.Spec)
 	if m.cgroupMgr == nil || name == "" {
 		return nil
 	}
-	event, err := m.cgroupMgr.OOMEvent(name)
+	linuxPath := ""
+	if sb.Spec.Linux != nil {
+		linuxPath = sb.Spec.Linux.CgroupsPath
+	}
+	lease, err := readCgroupLease(sb.PATH, id, sb.Spec.Annotations, linuxPath)
+	if err != nil {
+		return nil
+	}
+	event, err := m.cgroupMgr.OOMEventFor(name, lease)
 	if err != nil {
 		logrus.Warnf("subscribe OOM for %s: %v", id, err)
 		return nil
@@ -596,11 +608,11 @@ func (m *Manager) subscribeOOM(id, name string) <-chan struct{} {
 	return event
 }
 
-func (m *Manager) oomKilled(sandboxID, cgroupName string) bool {
+func (m *Manager) oomKilled(sandboxID, cgroupName string, event <-chan struct{}) bool {
 	if m.cgroupMgr == nil || cgroupName == "" {
 		return false
 	}
-	killed, err := m.cgroupMgr.OOMKilled(cgroupName)
+	killed, err := m.cgroupMgr.OOMKilledFor(cgroupName, event)
 	if err != nil {
 		logrus.Warnf(
 			"oom monitor: read cgroup %s flag for %s failed: %v",
@@ -829,21 +841,33 @@ func (m *Manager) ReleaseID(id string) {
 	m.idGenerator.Release(id)
 }
 
+const CgroupLeaseLabel = "sandbox.akernel.dev/cgroup-lease"
+
 func (or OccupiedResource) ToLabels() map[string]string {
 	annotations := make(map[string]string)
 	for r, key := range or.Resources {
 		annotations[config.ResourceAnnotationKeyPrefix+r] = key
 	}
+	if or.CgroupLease.Serial != 0 {
+		annotations[CgroupLeaseLabel] = strconv.FormatUint(or.CgroupLease.Serial, 10)
+	}
 	return annotations
 }
 
 type OccupiedResource struct {
-	ID        string
-	Resources map[string]string
+	CgroupLease cgroupmanager.Lease
+	ID          string
+	Resources   map[string]string
 }
 
 func (m *Manager) CollectResourceByID(id string) (OccupiedResource, error) {
-	return loadOccupiedResources(m.root, id)
+	resource, err := loadOccupiedResources(m.root, id)
+	if errors.Is(err, os.ErrNotExist) {
+		if sb, ok := m.sandboxes.Get(id); ok && sb.Metadata.Labels[XPUStartPendingLabel] == "true" {
+			return pendingResources(m.root, id, sb.Metadata.Labels)
+		}
+	}
+	return resource, err
 }
 
 func loadOccupiedResources(root, id string) (OccupiedResource, error) {
@@ -857,6 +881,14 @@ func loadOccupiedResources(root, id string) (OccupiedResource, error) {
 		return resource, err
 	}
 	resource.ID = id
+	linuxPath := ""
+	if oci.Linux != nil {
+		linuxPath = oci.Linux.CgroupsPath
+	}
+	resource.CgroupLease, err = readCgroupLease(filepath.Dir(specPath), id, oci.Annotations, linuxPath)
+	if err != nil {
+		return resource, err
+	}
 	resource.Resources = make(map[string]string)
 	for resourceName, key := range oci.Annotations {
 		if strings.HasPrefix(resourceName, config.ResourceAnnotationKeyPrefix) {

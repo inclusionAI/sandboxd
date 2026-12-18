@@ -15,7 +15,9 @@
 package config
 
 import (
+	"github.com/stretchr/testify/require"
 	"math"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -86,7 +88,7 @@ func TestRunscCheckpointMode(t *testing.T) {
 			t.Fatalf("mode %q: got %q, %v; want %q", tc.input, got, err, tc.want)
 		}
 	}
-	for _, input := range []string{"incremental", "softdirty", "unknown"} {
+	for _, input := range []string{"softdirty", "unknown"} {
 		if _, err := NormalizeRunscCheckpointMode(input); err == nil {
 			t.Fatalf("accepted invalid runsc mode %q", input)
 		}
@@ -290,5 +292,47 @@ func TestNetworkConfigEnablesLocalDNAT(t *testing.T) {
 			cfg.DNSProxyConcurrencyLimit,
 			cfg.DNSProxyPerSandboxConcurrencyLimit,
 		)
+	}
+}
+
+func TestRunscCheckpointRootsTOML(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.RuntimeConfig.Runsc.CheckpointRWRoot != "" || cfg.RuntimeConfig.Runsc.CheckpointRORoot != "" {
+		t.Fatal("checkpoint mapping must default to disabled")
+	}
+	if err := toml.Unmarshal([]byte(`[plugin.runtime.runsc]
+checkpoint_rw_root = "/volume/rw"
+checkpoint_ro_root = "/volume/ro"
+`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RuntimeConfig.Runsc.CheckpointRWRoot != "/volume/rw" || cfg.RuntimeConfig.Runsc.CheckpointRORoot != "/volume/ro" {
+		t.Fatal("runsc checkpoint roots were not decoded")
+	}
+}
+
+func TestCgroupPool(t *testing.T) {
+	cfg := DefaultConfig().ResourceConfig
+	workers, warm, err := cfg.CgroupPool(17, true)
+	require.NoError(t, err)
+	require.Equal(t, min(8, runtime.GOMAXPROCS(0)), workers)
+	require.Equal(t, 17, warm)
+	n := 0
+	cfg.CgroupPrewarmSize = &n
+	cfg.CgroupCreateConcurrency = 32
+	workers, warm, err = cfg.CgroupPool(17, true)
+	require.NoError(t, err)
+	require.Equal(t, 17, workers)
+	require.Zero(t, warm)
+	workers, _, err = cfg.CgroupPool(17, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, workers)
+	n = 20
+	_, warm, err = cfg.CgroupPool(17, true)
+	require.NoError(t, err)
+	require.Equal(t, 17, warm)
+	for _, c := range []ResourceConfig{{CgroupCreateConcurrency: -1}, {CgroupCreateConcurrency: 33}, {CgroupRefillLowWatermark: -1}, {CgroupCacheSize: 2, CgroupRefillLowWatermark: 3}, {CgroupPrewarmSize: &n}} {
+		_, _, err := c.CgroupPool(17, true)
+		require.Error(t, err)
 	}
 }

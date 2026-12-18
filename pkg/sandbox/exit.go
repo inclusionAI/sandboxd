@@ -79,7 +79,7 @@ func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier,
 	if oomEvent == nil {
 		// A recovered terminal record did not subscribe at load time. An
 		// inventory correction can make this monitor responsible for OOM again.
-		oomEvent = m.subscribeOOM(id, cgroupName)
+		oomEvent = m.subscribeOOM(sb)
 	}
 	// Retry the failed operation only. Once observed, retain the exact exit and
 	// timestamp across storage failures without asking the runtime a second time.
