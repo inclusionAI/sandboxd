@@ -104,7 +104,7 @@ func (h *sandboxService) guestPull(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), profile.PullTimeout)
 	defer cancel()
-	body, media, err := h.resolveGuestPull(ctx, r, id, profile.Registry)
+	body, media, err := h.resolveGuestPull(ctx, r, id, profile)
 	if err != nil {
 		var upstream *transport.Error
 		switch {
@@ -141,7 +141,7 @@ var (
 )
 
 // Rebuild the reference instead of forwarding guest headers or credentials.
-func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, owner, private string) ([]byte, string, error) {
+func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, owner string, profile config.ManagedRuntimeProfile) ([]byte, string, error) {
 	lease, err := h.managedLeases().ReadLock(ctx, owner)
 	if err != nil {
 		return nil, "", errNoCollection
@@ -155,7 +155,7 @@ func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, 
 		if err != nil || chain.Algorithm() != digest.SHA256 {
 			return nil, "", errBadPull
 		}
-		return nil, "", h.prepareDinD(ctx, owner, chain.String(), false)
+		return nil, "", h.prepareDinD(ctx, owner, chain.String(), profile, false)
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/v2/")
 	if path == "" {
@@ -189,12 +189,12 @@ func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, 
 	if err != nil || ref.Context().RegistryStr() != registry.Name() {
 		return nil, "", errBadPull
 	}
-	convert := host == private && !slices.Contains(dockerHubAuthorities, registry.Name())
+	convert := host == profile.Registry && !slices.Contains(dockerHubAuthorities, registry.Name())
 	return h.imageMod.DinDMetadata(ctx, owner, ref, blob, convert)
 }
 
-func (h *sandboxService) prepareDinD(ctx context.Context, owner, chain string, live bool) error {
-	return h.imageMod.PrepareDinD(ctx, owner, chain, func(backend string) error {
+func (h *sandboxService) prepareDinD(ctx context.Context, owner, chain string, profile config.ManagedRuntimeProfile, live bool) error {
+	return h.imageMod.PrepareDinD(ctx, owner, chain, profile.OCIFallbackOnNydusError, func(backend string) error {
 		return h.bindManagedImage(ctx, owner, dindImage(chain, backend), live)
 	})
 }

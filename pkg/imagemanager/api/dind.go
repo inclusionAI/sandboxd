@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
+	"github.com/sirupsen/logrus"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -70,7 +71,7 @@ func (w *HttpWorker) RegisterDinD(ctx context.Context, owner, chain, source, tag
 	return w.saveDinD(owner, chain, dindRecord{Source: source, Tag: tag})
 }
 
-func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, bind func(string) error) error {
+func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, fallback bool, bind func(string) error) error {
 	unlock, err := w.dindOperations.Acquire(ctx, owner+"/"+chain)
 	if err != nil {
 		return err
@@ -85,9 +86,16 @@ func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, bind 
 		if err != nil {
 			return fmt.Errorf("unresolved image chain %s", chain)
 		}
-		r.Backend = source.Name()
-		if r.Tag != "" {
-			r.Backend = w.ManagedPullBackend(ctx, r.Tag, source)
+		r.Backend, err = w.managedPullBackend(ctx, r.Tag, source)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			if !fallback {
+				return err
+			}
+			logrus.WithError(err).Warnf("Nydus probe failed, using %s", source.Name())
+			r.Backend = source.Name()
 		}
 		r.Pending = true
 		if err := w.saveDinD(owner, chain, r); err != nil {

@@ -55,10 +55,13 @@ dind = true
 [plugin.managed_runtime.profiles.large]
 dind = true
 pull_timeout = "30m"
+oci_fallback_on_nydus_error = true
 `), &cfg))
 	standard := cfg.ManagedRuntimeProfiles["standard"]
 	large := cfg.ManagedRuntimeProfiles["large"]
 	require.Equal(t, 10*time.Minute, standard.PullTimeout)
 	require.Equal(t, 30*time.Minute, large.PullTimeout)
+	require.False(t, standard.OCIFallbackOnNydusError)
+	require.True(t, large.OCIFallbackOnNydusError)
 	require.Equal(t, profileFingerprint(standard), profileFingerprint(large))
 }

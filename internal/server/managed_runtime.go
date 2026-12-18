@@ -79,6 +79,7 @@ func managedProfileSelection(request *runtime.StartRequest) (string, error) {
 func profileFingerprint(profile config.ManagedRuntimeProfile) string {
 	// Access policy and request deadlines do not change the saved runtime layout.
 	profile.PullTimeout = 0
+	profile.OCIFallbackOnNydusError = false
 	profile.AllowedTenants = nil
 	profile.SourceRegistryAuthFiles = nil
 	data, _ := json.Marshal(profile)

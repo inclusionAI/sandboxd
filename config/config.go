@@ -84,7 +84,8 @@ type ManagedRuntimeProfile struct {
 	WritableMB              int               `toml:"writable_mb" json:"writableMB"`
 	MinimumRootMB           int               `toml:"minimum_root_mb" json:"minimumRootMB"`
 	// PullTimeout applies separately to DinD metadata and snapshot requests.
-	PullTimeout time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout,omitempty"`
+	PullTimeout             time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout,omitempty"`
+	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError,omitempty"`
 }
 
 // MinimumStorageMB includes the private image upper and a usable root layer.

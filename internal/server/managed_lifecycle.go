@@ -375,7 +375,7 @@ func (h *sandboxService) recoverManagedCollections(ctx context.Context) error {
 		}
 		for _, image := range plan.Images {
 			if image.pendingChain != "" {
-				err = h.prepareDinD(ctx, id, image.pendingChain, liveCollections[id])
+				err = h.prepareDinD(ctx, id, image.pendingChain, h.config.ManagedRuntimeProfiles[record.Profile], liveCollections[id])
 			} else {
 				err = h.bindManagedImage(ctx, id, image, liveCollections[id])
 			}
