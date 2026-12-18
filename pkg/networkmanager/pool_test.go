@@ -40,24 +40,15 @@ func (*poolLinks) LinkByName(name string) (netlink.Link, error) {
 	mac, _ := tapHostMAC(ip)
 	return &netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: name, Index: int(ip[3]) + 1, MasterIndex: 42, HardwareAddr: mac}}, nil
 }
-func (o *poolLinks) LinkSetUp(l netlink.Link) error {
-	if o.up != nil {
-		return o.up(l)
+func callLinkHook(hook func(netlink.Link) error, l netlink.Link) error {
+	if hook != nil {
+		return hook(l)
 	}
 	return nil
 }
-func (o *poolLinks) LinkSetDown(l netlink.Link) error {
-	if o.down != nil {
-		return o.down(l)
-	}
-	return nil
-}
-func (o *poolLinks) LinkDel(l netlink.Link) error {
-	if o.del != nil {
-		return o.del(l)
-	}
-	return nil
-}
+func (o *poolLinks) LinkSetUp(l netlink.Link) error   { return callLinkHook(o.up, l) }
+func (o *poolLinks) LinkSetDown(l netlink.Link) error { return callLinkHook(o.down, l) }
+func (o *poolLinks) LinkDel(l netlink.Link) error     { return callLinkHook(o.del, l) }
 
 func testPool(n, w int) *InterfaceManager {
 	m := &InterfaceManager{
@@ -83,6 +74,13 @@ func testPool(n, w int) *InterfaceManager {
 		m.idleIp.Push(fmt.Sprintf("10.88.0.%d", j+2))
 	}
 	return m
+}
+
+func borrowTap(t *testing.T, m *InterfaceManager) string {
+	t.Helper()
+	key, err := m.Allocate()
+	require.NoError(t, err)
+	return key
 }
 
 func seedTap(m *InterfaceManager) *NetResource {
@@ -126,6 +124,16 @@ func checkPool(t *testing.T, m *InterfaceManager) {
 	require.Len(t, seen, m.size)
 }
 
+func awaitPool[T any](t *testing.T, ch <-chan T, timeout time.Duration, failure ...any) (value T) {
+	t.Helper()
+	select {
+	case value = <-ch:
+	case <-time.After(timeout):
+		t.Fatal(failure...)
+	}
+	return value
+}
+
 func TestPoolMixedColdBurst(t *testing.T) {
 	for _, w := range []int{1, 8} {
 		t.Run(fmt.Sprint(w), func(t *testing.T) {
@@ -147,22 +155,12 @@ func TestPoolMixedColdBurst(t *testing.T) {
 			keys := make([]string, 100)
 			errs := make([]error, 100)
 			var wg sync.WaitGroup
-			for i := range 100 {
-				wg.Go(func() {
-					id := fmt.Sprintf("sbox-%d", i)
-					if i%2 == 0 {
-						keys[i], errs[i] = m.AllocateFor(id)
-					} else {
-						keys[i], errs[i] = m.AllocateEphemeral(id)
-					}
-				})
+			allocate := [...]func(string) (string, error){m.AllocateFor, m.AllocateEphemeral}
+			for i := range keys {
+				wg.Go(func() { keys[i], errs[i] = allocate[i%2](fmt.Sprintf("sbox-%d", i)) })
 			}
 			for range w {
-				select {
-				case <-reached:
-				case <-time.After(3 * time.Second):
-					t.Fatal("creates did not overlap")
-				}
+				awaitPool(t, reached, 3*time.Second, "creates did not overlap")
 			}
 			close(proceed)
 			wg.Wait()
@@ -214,34 +212,42 @@ func TestPoolFIFOAndCancellation(t *testing.T) {
 	m.created()
 	m.putBack(first, nil)
 	for _, i := range []int{1, 3, 4} {
-		select {
-		case got := <-done[i]:
-			require.NoError(t, got.err)
-			m.created()
-			m.putBack(got.r, nil)
-		case <-time.After(time.Second):
-			t.Fatal("lost wake or out-of-order admission", i)
-		}
+		got := awaitPool(t, done[i], time.Second, "lost wake or out-of-order admission", i)
+		require.NoError(t, got.err)
+		m.created()
+		m.putBack(got.r, nil)
 	}
 	checkPool(t, m)
 }
 
+// Each unbuffered gate signals one creation, then waits for the test to close it.
+func pauseTapBuilds(m *InterfaceManager, gates ...chan struct{}) *atomic.Int32 {
+	var calls atomic.Int32
+	build := m.buildTap
+	m.buildTap = func(ip string) (*NetResource, error) {
+		if i := int(calls.Add(1)) - 1; i < len(gates) {
+			gates[i] <- struct{}{}
+			<-gates[i]
+		}
+		return build(ip)
+	}
+	return &calls
+}
+
 func TestPoolHotWhileColdBlocked(t *testing.T) {
 	m := testPool(2, 1)
-	key, err := m.Allocate()
-	require.NoError(t, err)
-	started, finish := make(chan struct{}), make(chan struct{})
-	build := m.buildTap
-	m.buildTap = func(ip string) (*NetResource, error) { close(started); <-finish; return build(ip) }
+	key := borrowTap(t, m)
+	cold := make(chan struct{})
+	pauseTapBuilds(m, cold)
 	done := make(chan error, 1)
 	go func() { _, err := m.Allocate(); done <- err }()
-	<-started
+	<-cold
 	require.NoError(t, m.Release(key))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, err = m.AllocateForContext(ctx, "sbox-hot")
+	_, err := m.AllocateForContext(ctx, "sbox-hot")
 	require.NoError(t, err)
-	close(finish)
+	close(cold)
 	require.NoError(t, <-done)
 	checkPool(t, m)
 }
@@ -250,11 +256,20 @@ func TestPoolCreationPermitEndsBeforeActivationOrCommit(t *testing.T) {
 	for _, phase := range []string{"activate", "commit"} {
 		t.Run(phase, func(t *testing.T) {
 			m := testPool(2, 1)
-			entered, finish := make(chan struct{}), make(chan struct{})
-			db := &gatedLeaseStore{DbStore: m.db, entered: make(chan []byte, 2), proceed: make(chan error, 2)}
+			done := make(chan error, 2)
+			start := func() { _, err := m.Allocate(); done <- err }
 			if phase == "commit" {
+				db := &gatedLeaseStore{DbStore: m.db, entered: make(chan []byte, 2), proceed: make(chan error, 2)}
 				m.db = db
+				go start()
+				<-db.entered
+				go start()
+				waitPool(t, m, func() bool { return m.pending != nil && m.creating == 0 })
+				db.proceed <- nil
+				db.proceed <- nil
+				require.NoError(t, <-done)
 			} else {
+				entered, finish := make(chan struct{}), make(chan struct{})
 				m.linkOps.(*poolLinks).up = func(l netlink.Link) error {
 					if l.Attrs().Index == 3 {
 						close(entered)
@@ -262,49 +277,37 @@ func TestPoolCreationPermitEndsBeforeActivationOrCommit(t *testing.T) {
 					}
 					return nil
 				}
-			}
-			done := make(chan error, 2)
-			start := func() { _, err := m.Allocate(); done <- err }
-			go start()
-			if phase == "commit" {
-				<-db.entered
-			} else {
+				go start()
 				<-entered
-			}
-			go start()
-			if phase == "commit" {
-				waitPool(t, m, func() bool { return m.pending != nil && m.creating == 0 })
-				db.proceed <- nil
-				db.proceed <- nil
-			} else {
-				select {
-				case err := <-done:
-					require.NoError(t, err)
-				case <-time.After(time.Second):
-					t.Fatal("second activation blocked")
-				}
+				go start()
+				require.NoError(t, awaitPool(t, done, time.Second, "second activation blocked"))
 				close(finish)
 			}
 			require.NoError(t, <-done)
-			if phase == "commit" {
-				require.NoError(t, <-done)
-			}
 			checkPool(t, m)
 		})
 	}
+}
+
+func cancelPoolHandoff(t *testing.T, m *InterfaceManager, ephemeral bool) {
+	t.Helper()
+	r, err := m.admit(context.Background(), ephemeral)
+	require.NoError(t, err)
+	if ephemeral {
+		require.Equal(t, 1, m.creating)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	key, err := m.handoff(ctx, "sbox-cancel", r, ephemeral, &allocationTiming{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, key)
 }
 
 func TestPoolEarlyCancelKeepsObject(t *testing.T) {
 	for _, ephemeral := range []bool{true, false} {
 		m := testPool(1, 1)
 		original := seedTap(m)
-		r, err := m.admit(context.Background(), ephemeral)
-		require.NoError(t, err)
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		key, err := m.handoff(ctx, "sbox-cancel", r, ephemeral, &allocationTiming{})
-		require.ErrorIs(t, err, context.Canceled)
-		require.Empty(t, key)
+		cancelPoolHandoff(t, m, ephemeral)
 		require.Same(t, original, m.interfaces.List()[0])
 		checkPool(t, m)
 	}
@@ -312,7 +315,7 @@ func TestPoolEarlyCancelKeepsObject(t *testing.T) {
 
 func TestPoolCancelCommittedAdd(t *testing.T) {
 	for _, ephemeral := range []bool{false, true} {
-		for _, fail := range []bool{false, true} {
+		for _, failure := range []error{nil, unix.EIO} {
 			m := testPool(1, 1)
 			db := &gatedLeaseStore{DbStore: newEphemeralFixture(t).db, entered: make(chan []byte), proceed: make(chan error)}
 			m.db = db
@@ -334,14 +337,10 @@ func TestPoolCancelCommittedAdd(t *testing.T) {
 			require.True(t, m.usingInterfaces.has(candidate.Items[0]))
 			require.Zero(t, m.interfaces.Length())
 			require.Zero(t, m.idleIp.Length())
-			if fail {
-				db.proceed <- unix.EIO
-			} else {
-				db.proceed <- nil
-			}
+			db.proceed <- failure
 			err := <-result
 			require.ErrorIs(t, err, context.Canceled)
-			if fail {
+			if failure != nil {
 				require.ErrorIs(t, err, unix.EIO)
 				require.Equal(t, candidate, readLeaseSnapshot(t, db))
 				require.Contains(t, m.compensations, candidate.Items[0])
@@ -367,8 +366,7 @@ func TestPoolPrewarmHighAndRefill(t *testing.T) {
 	waitPool(t, m, func() bool { return m.interfaces.Length() == 4 })
 	m.shrink()
 	require.Equal(t, 4, m.interfaces.Length())
-	key, err := m.Allocate()
-	require.NoError(t, err)
+	key := borrowTap(t, m)
 	time.Sleep(25 * time.Millisecond)
 	require.Equal(t, 3, m.interfaces.Length())
 	waitPool(t, m, func() bool { return m.interfaces.Length() == 4 })
@@ -381,15 +379,14 @@ func TestPoolPrewarmHighAndRefill(t *testing.T) {
 func TestPoolBackgroundYieldsAndWakesFullPool(t *testing.T) {
 	m := testPool(1, 1)
 	m.options.Prewarm, m.cacheSize = 1, 1
-	build := m.buildTap
-	started, proceed := make(chan struct{}), make(chan struct{})
-	m.buildTap = func(ip string) (*NetResource, error) { close(started); <-proceed; return build(ip) }
+	fill := make(chan struct{})
+	pauseTapBuilds(m, fill)
 	go m.run()
-	<-started
+	<-fill
 	done := make(chan error, 1)
 	go func() { _, err := m.Allocate(); done <- err }()
 	waitPool(t, m, func() bool { return m.waiters.Len() == 1 })
-	close(proceed)
+	close(fill)
 	require.NoError(t, <-done)
 	require.NoError(t, m.ClosePreserving())
 	checkPool(t, m)
@@ -421,31 +418,18 @@ func TestPoolCloseBroadcast(t *testing.T) {
 func TestPoolForegroundPausesBackground(t *testing.T) {
 	m := testPool(5, 2)
 	m.options.Prewarm, m.cacheSize = 4, 4
-	build := m.buildTap
 	background, foreground := make(chan struct{}), make(chan struct{})
-	resume, finish := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	m.buildTap = func(ip string) (*NetResource, error) {
-		switch calls.Add(1) {
-		case 1:
-			close(background)
-			<-resume
-		case 2:
-			close(foreground)
-			<-finish
-		}
-		return build(ip)
-	}
+	calls := pauseTapBuilds(m, background, foreground)
 	go m.run()
 	<-background
 	done := make(chan error, 1)
 	go func() { _, err := m.Allocate(); done <- err }()
 	<-foreground
-	close(resume)
+	close(background)
 	waitPool(t, m, func() bool { return !m.background })
 	require.EqualValues(t, 2, calls.Load())
 	m.StopRefill()
-	close(finish)
+	close(foreground)
 	require.NoError(t, <-done)
 	require.NoError(t, m.ClosePreserving())
 	require.EqualValues(t, 2, calls.Load())
@@ -491,35 +475,29 @@ func TestPoolNoGrowthOnFailureOrDisabledFill(t *testing.T) {
 	require.ErrorIs(t, err, unix.EMFILE)
 	checkPool(t, m)
 	m.buildTap = build
-	key, err := m.Allocate()
-	require.NoError(t, err)
-	require.NoError(t, m.Release(key))
+	require.NoError(t, m.Release(borrowTap(t, m)))
 	checkPool(t, m)
 }
 
 func TestPoolReducedLimitDrainsIdleFirst(t *testing.T) {
 	m := testPool(3, 1)
-	key, err := m.Allocate()
-	require.NoError(t, err)
+	key := borrowTap(t, m)
 	seedTap(m)
 	seedTap(m)
 	m.cacheSize, m.size = 1, 1
-	_, err = m.Allocate()
+	_, err := m.Allocate()
 	require.ErrorIs(t, err, errord.ErrResourceExhausted)
 	m.shrink()
 	require.Equal(t, 1, m.total)
 	require.True(t, m.usingInterfaces.has(key))
 	require.Equal(t, []string{key}, readLeaseSnapshot(t, m.db).Items)
 	require.NoError(t, m.Release(key))
-	next, err := m.Allocate()
-	require.NoError(t, err)
-	require.NotEqual(t, key, next)
+	require.NotEqual(t, key, borrowTap(t, m))
 }
 
 func TestPoolReturningSlotWakesBorrower(t *testing.T) {
 	m := testPool(1, 1)
-	a, err := m.Allocate()
-	require.NoError(t, err)
+	a := borrowTap(t, m)
 	db := &gatedLeaseStore{DbStore: m.db, entered: make(chan []byte), proceed: make(chan error)}
 	m.db = db
 	done := make(chan error, 2)
@@ -536,11 +514,9 @@ func TestPoolReturningSlotWakesBorrower(t *testing.T) {
 }
 
 func TestPoolRollbackMountOwnership(t *testing.T) {
-	for _, phase := range []string{"setup", "add", "unknown"} {
+	for phase, inode := range map[string]uint64{"setup": 123, "add": 123, "unknown": 456} {
 		m, ops := fakeVethManager(t, "")
-		m.size = 1
-		m.interfaces = util.New[*NetResource](nil)
-		m.idleIp = util.New("")
+		m.size, m.interfaces, m.idleIp = 1, util.New[*NetResource](nil), util.New("")
 		m.idleIp.Push("10.88.0.2")
 		m.buildVeth = m.createVeth
 		m.db = &flakyRawStore{MockStore: store.NewMockStore(), rawErr: unix.EIO}
@@ -551,12 +527,7 @@ func TestPoolRollbackMountOwnership(t *testing.T) {
 			r.NetNSInode = 123
 			return ephemeralNetNSPath(id), nil
 		}
-		m.statNetNS = func(string) (uint64, error) {
-			if phase == "unknown" {
-				return 456, nil
-			}
-			return 123, nil
-		}
+		m.statNetNS = func(string) (uint64, error) { return inode, nil }
 		removed := 0
 		m.deleteNetNS = func(string) error { removed++; return nil }
 		key, err := m.AllocateEphemeral("sbox-create")
@@ -583,10 +554,7 @@ func TestPoolRollbackMountOwnership(t *testing.T) {
 
 func TestPoolParallelDeactivateAndRelease(t *testing.T) {
 	m := testPool(2, 2)
-	a, err := m.Allocate()
-	require.NoError(t, err)
-	b, err := m.Allocate()
-	require.NoError(t, err)
+	a, b := borrowTap(t, m), borrowTap(t, m)
 	entered, proceed := make(chan string, 2), make(chan struct{})
 	m.linkOps.(*poolLinks).down = func(link netlink.Link) error {
 		entered <- link.Attrs().Name
@@ -604,12 +572,8 @@ func TestPoolParallelDeactivateAndRelease(t *testing.T) {
 		}()
 	}
 	first := <-entered
-	select {
-	case second := <-entered:
-		require.NotEqual(t, first, second)
-	case <-time.After(time.Second):
-		t.Fatal("unrelated leases serialized")
-	}
+	second := awaitPool(t, entered, time.Second, "unrelated leases serialized")
+	require.NotEqual(t, first, second)
 	close(proceed)
 	for range 2 {
 		require.NoError(t, <-done)
@@ -726,13 +690,7 @@ func TestPoolEvictionWithHeldIP(t *testing.T) {
 	_, err := m.AllocateEphemeral("sbox-over")
 	require.ErrorIs(t, err, errord.ErrResourceExhausted)
 	m.size = 2
-	r, err := m.admit(context.Background(), true)
-	require.NoError(t, err)
-	require.Equal(t, 1, m.creating)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err = m.handoff(ctx, "sbox-cancel", r, true, &allocationTiming{})
-	require.ErrorIs(t, err, context.Canceled)
+	cancelPoolHandoff(t, m, true)
 	require.Same(t, idle, m.interfaces.Top())
 	ops := m.linkOps.(*poolLinks)
 	ops.del = func(netlink.Link) error { return unix.EBUSY }

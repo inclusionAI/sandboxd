@@ -28,6 +28,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/runcshim"
 	"github.com/inclusionAI/sandboxd/internal/util"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -151,17 +152,7 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		knownNetNS.Insert(path)
 		// A matching durable key is accounted for below, after recovery.
 		if !m.usingInterfaces.has(owner.key) {
-			ip := owner.resource.Ip.String()
-			// Only track generated addresses withheld solely by publication.
-			// Multiple old tokens must clear their paths independently.
-			if ips.Has(ip) && durableIPs[ip] == 0 && activeTapByIP[ip] == "" &&
-				!conflicts.Has(ip) && !bundles.uncertainIPs.Has(ip) && !bundles.writtenIPs.Has(ip) {
-				if m.heldBundles == nil {
-					m.heldBundles = make(map[string]*NetResource)
-				}
-				m.heldBundles[owner.key] = owner.resource
-			}
-			held.Insert(ip)
+			held.Insert(owner.resource.Ip.String())
 		}
 	}
 	for _, claim := range ephemeralLeases {
@@ -200,6 +191,7 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 			m.quarantined[claim.key] = err
 		}
 		if m.usingInterfaces.has(claim.key) {
+			ips.Delete(ip)
 			held.Insert(ip)
 		} else if live {
 			hostIPs.Delete(ip)
@@ -211,11 +203,11 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		if livePaths[path] == 0 {
 			if _, err := m.namespaceInode(path); !os.IsNotExist(err) {
 				held = held.Union(hostIPs)
+				ips.Delete(hostIPs.UnsortedList()...)
 				break
 			}
 		}
 	}
-	ips.Delete(held.UnsortedList()...)
 
 	for ip, dev := range tapByIP {
 		link, linkErr := m.links().LinkByName(dev.Name)
@@ -331,6 +323,21 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		}
 	}
 
+	// Finalize publication holds only after startup Drops. Live leases,
+	// quarantined addresses and surviving TAPs have left the generated set.
+	for ip, claims := range bundles.byIP {
+		if !ips.Has(ip) || !held.Has(ip) || conflicts.Has(ip) ||
+			bundles.uncertainIPs.Has(ip) || bundles.writtenIPs.Has(ip) {
+			continue
+		}
+		if m.heldBundles == nil {
+			m.heldBundles = make(map[string]*NetResource)
+		}
+		for _, claim := range claims {
+			m.heldBundles[claim.key] = claim.resource
+		}
+	}
+	ips.Delete(held.UnsortedList()...)
 	for _, ip := range ips.UnsortedList() {
 		if ipv4Net.Contains(net.ParseIP(ip)) {
 			m.idleIp.Push(ip)
@@ -626,12 +633,18 @@ func (m *InterfaceManager) verifyRuncVacancy(key string, r *NetResource) error {
 	if m.db == nil {
 		return fmt.Errorf("missing network lease store")
 	}
-	data, err := m.db.LoadRaw(config.BridgeIpBucket)
-	if err != nil {
-		return err
-	}
+	// A host boot change clears the bucket. Only a publication without
+	// a durable lease can be discharged against that empty inventory.
 	var state storedInterfaceIDs
-	if err := json.Unmarshal(data, &state); err != nil {
+	data, err := m.db.LoadRaw(config.BridgeIpBucket)
+	if err == nil {
+		if err := json.Unmarshal(data, &state); err != nil {
+			return err
+		}
+		if state.Items == nil {
+			return errors.New("missing items in network lease snapshot")
+		}
+	} else if key != "" || !errord.IsNotFound(err) {
 		return err
 	}
 	if key != "" && (!slices.Contains(state.Items, key) || slices.Contains(state.Retiring, key)) {

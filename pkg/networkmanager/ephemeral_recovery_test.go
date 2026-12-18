@@ -16,6 +16,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/runcshim"
 	"github.com/inclusionAI/sandboxd/internal/util"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/store"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
@@ -749,4 +750,63 @@ func TestHostVethIdentity(t *testing.T) {
 		require.Error(t, m.destroyDevice(net.Interface{Name: peer}))
 		require.Nil(t, f.links.deleted)
 	}
+}
+
+func TestRuncPostDropBoot(t *testing.T) {
+	f := newEphemeralFixture(t)
+	key := f.startRunc(t, f.manager())
+	require.NoError(t, os.Remove(filepath.Join(f.mounts, "runc-sbox-a")))
+	m := f.manager()
+	db := &ambiguousStore{DbStore: newEphemeralFixture(t).db, unreadable: true}
+	m.db = db
+	require.NoError(t, m.load(sets.New("10.88.0.2")))
+	r := m.heldBundles[key]
+	require.NotNil(t, r)
+	require.ErrorContains(t, m.verifyRuncVacancy("", r), "failed readback")
+	db.unreadable = false
+	require.ErrorIs(t, m.verifyRuncVacancy(key, r), errord.ErrNotFound)
+	require.NoError(t, m.ReleaseAfterRuncDelete(key))
+	require.Equal(t, []string{"10.88.0.2"}, m.idleIp.List())
+	require.Zero(t, db.writes)
+	require.NoError(t, db.DbStore.StoreRaw(config.BridgeIpBucket, []byte("{")))
+	require.Error(t, m.verifyRuncVacancy("", r))
+}
+
+func TestRuncPostDropRetiringDuringFill(t *testing.T) {
+	f := newEphemeralFixture(t)
+	first, pool := f.manager(), testPool(2, 2)
+	first.size, first.linkOps, first.bridgeLink = 2, pool.linkOps, pool.bridgeLink
+	first.options.Workers, first.options.Prewarm = 2, 1
+	old := f.startRunc(t, first)
+	first.idleIp.Push("10.88.0.3")
+	fill, done := make(chan struct{}), make(chan struct{})
+	first.buildTap = pool.buildTap
+	pauseTapBuilds(first, fill)
+	go func() { defer close(done); first.fill(first.options.Prewarm, nil) }()
+	<-fill
+	require.NoError(t, first.ReleaseAfterRuncDelete(old))
+	tap := borrowTap(t, first)
+	close(fill)
+	<-done
+	require.NoError(t, first.Deactivate(tap))
+	db := &gatedLeaseStore{DbStore: f.db, entered: make(chan []byte, 2), proceed: make(chan error, 2)}
+	first.db = db
+	db.proceed <- nil
+	db.proceed <- unix.EIO // interrupt the final Drop after LinkDel
+	require.ErrorIs(t, first.Discard(tap), unix.EIO)
+	require.Equal(t, []string{tap}, readLeaseSnapshot(t, f.db).Retiring)
+	m := f.manager()
+	m.size, m.linkOps, m.bridgeLink, m.buildTap = 2, pool.linkOps, pool.bridgeLink, pool.buildTap
+	m.listLinks = func() ([]net.Interface, error) { return []net.Interface{*first.interfaces.Top().Interface}, nil }
+	m.restoreLeases(readLeaseSnapshot(t, f.db))
+	require.NoError(t, m.load(sets.New("10.88.0.2", "10.88.0.3")))
+	m.total = m.usingInterfaces.count() + m.interfaces.Length()
+	require.Equal(t, storedInterfaceIDs{Items: []string{}}, readLeaseSnapshot(t, f.db))
+	require.Empty(t, m.idleIp.List())
+	require.NoError(t, os.RemoveAll(filepath.Join(f.root, "sbox-a")))
+	m.maintainLeases()
+	require.Equal(t, []string{"10.88.0.2"}, m.idleIp.List())
+	require.NotEqual(t, borrowTap(t, m), borrowTap(t, m))
+	require.NoError(t, m.ReleaseAfterRuncDelete(old))
+	checkPool(t, m)
 }
