@@ -1,0 +1,62 @@
+// Copyright (c) 2026 Ant Group Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
+)
+
+// Only private tags are eligible. A missing sibling is an ordinary OCI
+// pull, while a failed probe leaves the backend undecided.
+func (w *HttpWorker) managedPullBackend(ctx context.Context, tag string, source name.Digest) (string, error) {
+	if tag == "" || w.nydusClient == nil || w.nydusSuffix == "" || strings.HasSuffix(tag, w.nydusSuffix) {
+		return source.Name(), nil
+	}
+	fetch := w.nydusClient.FetchImageWithFallback
+	proxy := w.ociMgr.RegistryProxyURL()
+	image, err := fetch(ctx, tag, proxy)
+	if err != nil {
+		return "", err
+	}
+	digest, err := image.Digest()
+	if err != nil {
+		return "", err
+	}
+	if digest.String() != source.DigestStr() {
+		return "", fmt.Errorf("source tag %s changed during pull", tag)
+	}
+	if isNydus, err := nydus.IsNydusImage(image); err != nil || isNydus {
+		return source.Name(), err
+	}
+	sibling, err := name.NewTag(tag + w.nydusSuffix)
+	if err != nil {
+		return "", err
+	}
+	converted, err := fetch(ctx, sibling.Name(), proxy)
+	if err != nil {
+		if !imageregistry.MissingManifest(err, sibling) {
+			return "", err
+		}
+		w.conversion.EnqueueMissing(tag, err)
+		return source.Name(), nil
+	}
+	valid, err := nydus.IsNydusImage(converted)
+	if err != nil {
+		return "", err
+	}
+	if !valid {
+		return "", fmt.Errorf("%s is not a Nydus image", sibling.Name())
+	}
+	pinned, err := converted.Digest()
+	if err != nil {
+		return "", err
+	}
+	return source.Context().Digest(pinned.String()).Name(), nil
+}

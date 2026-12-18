@@ -189,3 +189,27 @@ func waitForCancellationLockWaiter(t *testing.T, m *Manager, locks map[string]*i
 	}
 	t.Fatal("second consumer did not reach shared lock")
 }
+
+func TestCancelSharedChainWait(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	unlock := m.acquireChainLock("shared")
+	defer unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.ensureChainLowerDirs(ctx, []string{"shared"}, []string{"layer"})
+		done <- err
+	}()
+	waitForCancellationLockWaiter(t, m, m.chainLocks, "shared")
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter still blocked on chain lock")
+	}
+}

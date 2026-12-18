@@ -107,6 +107,7 @@ type HttpWorker struct {
 	nydusCache  *NydusImageCache
 	mountStore  *MountStore
 
+	dindOperations  keyedlock.Locks
 	nydusOperations keyedlock.Locks
 	imageOperations keyedlock.Locks
 	imageRefs       sync.Map // requested URL -> imageRef, serialized by imageOperations
@@ -468,7 +469,7 @@ type nydusMountAttempt struct {
 }
 
 func (w *HttpWorker) nydusCandidates(image string) []string {
-	if w.nydusSuffix == "" {
+	if w.nydusSuffix == "" || strings.Contains(image, "@") {
 		return []string{image}
 	}
 	return []string{image, image + w.nydusSuffix}
