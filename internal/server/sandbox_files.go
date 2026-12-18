@@ -51,6 +51,7 @@ type preparedSandboxFiles struct {
 }
 
 type sandboxHostsPolicy struct {
+	dind          bool
 	runtime       string
 	rootReadonly  bool
 	checkpointDir string
@@ -232,6 +233,9 @@ func (h *sandboxService) prepareSandboxFiles(
 			"127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n%s %s\n",
 			networkIP.String(), hostname,
 		)
+		if hostsPolicy.dind {
+			content += h.interfaceMgr.BridgeIp.String() + " sandboxd.akernel.internal\n"
+		}
 		if privateHosts {
 			prepared.initialFiles = []svc.InitialFile{{Path: "/etc/hosts", Content: []byte(content), Mode: 0644}}
 		} else {

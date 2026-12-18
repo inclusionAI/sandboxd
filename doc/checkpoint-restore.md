@@ -579,15 +579,37 @@ For both source and publishing registries, Sandboxd looks up the exact Buildx lo
 
 The total writable quota must cover `writable_mb` plus `minimum_root_mb` (4096 MiB when omitted or zero). For the example 4096 MiB upper, the platform advertises an 8192 MiB minimum through ADXlet node resource labels. The SDK reserves this floor and restricts placement before creating an environment; explicit undersized requests or limits fail early. Sandboxd independently rejects a smaller total quota before creating any collection state, leaving a usable root layer rather than accepting a one-MiB remainder. Regenerate node metadata from the same profile when changing geometry.
 
-Set `dind = true` on a dedicated managed runsc profile for native Docker
-pulls. Enable this profile only for tenants trusted to pull any image accessible
+### On-demand Docker image access
+
+For user-selected runsc images, enable image access on the node with
+an explicit list of trusted ADX tenants. The registry is optional and
+selects the private registry eligible for Nydus lookup.
+
+```toml
+[plugin.dind]
+allowed_tenants = ["trusted"]
+registry = "registry.example.com"
+```
+
+Pass `extra_config={"dind": True}` at creation and on same-node restore.
+This preserves the requested rootfs and adds one read-only bind at
+`/opt/akernel-images`. The guest reads its token from `.metadata/token`.
+The generated `/etc/hosts` maps `sandboxd.akernel.internal` to the bridge.
+If you supply your own hosts file, include the mapping yourself. The
+private hosts file survives restore, so keep the same bridge address.
+Docker startup and writable storage belong to the guest. Collection
+state uses `<rootDir>/dind` unless a managed runtime root is configured.
+
+The existing managed tool profiles can still set `dind = true` to use
+their pinned image and writable storage. The two request modes are
+mutually exclusive. Enable either mode only for tenants trusted to pull any image accessible
 to the node's Image Manager. Registry credentials, transport and proxy
 settings come from sandboxd. The collection token identifies the sandbox
 and scopes its mounts. It grants no separate per-repository policy.
 
-Set `pull_timeout = "30m"` in the DinD profile to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
+Set `pull_timeout = "30m"` under `[plugin.dind]` or in the managed DinD profile to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
 
-For private tags, a confirmed missing Nydus sibling allows OCI and can trigger asynchronous conversion. Other probe failures (including registry timeouts) fail the pull by default. Set `oci_fallback_on_nydus_error = true` in the DinD profile to allow a full OCI download on probe failure while the request is still active. Cancellation and pull deadlines stop backend selection even with this option enabled. A retry can probe Nydus again. Once a backend is recorded for binding, retries and recovery keep that choice.
+For private tags, a confirmed missing Nydus sibling allows OCI and can trigger asynchronous conversion. Other probe failures (including registry timeouts) fail the pull by default. Set `oci_fallback_on_nydus_error = true` in the same section to allow a full OCI download on probe failure while the request is still active. Cancellation and pull deadlines stop backend selection even with this option enabled. A retry can probe Nydus again. Once a backend is recorded for binding, retries and recovery keep that choice.
 
 The sandbox egress ACL and node ingress firewall must allow TCP from the
 DinD sandbox to `<sandboxd bridge IPv4>:15272` (for example,

@@ -7,6 +7,9 @@ import "fmt"
 func (c ManagedRuntimeConfig) RegistrySchemes() (map[string]string, error) {
 	schemes := make(map[string]string)
 	for _, profile := range c.ManagedRuntimeProfiles {
+		if profile.Registry == "" {
+			continue
+		}
 		scheme := "https"
 		if profile.RegistryInsecure {
 			scheme = "http"

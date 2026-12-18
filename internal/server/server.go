@@ -874,6 +874,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
 		return nil, err
 	}
+	configureDinD(&cfg)
 	for name, profile := range cfg.ManagedRuntimeProfiles {
 		if profile.DinD && profile.PullTimeout <= 0 {
 			return nil, fmt.Errorf("managed runtime profile %q: pull_timeout must be positive", name)
@@ -1869,6 +1870,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		startReq.InjectEntrypoint,
 		sandboxHostsPolicy{
 			runtime:       startReq.Runtime,
+			dind:          startReq.Labels[managedProfileLabel] == dindCollection,
 			rootReadonly:  svc.EffectiveRootReadonly(startReq.Rootfs.GetReadonly(), startReq.WritableLayerLimitBytes, specUpdates),
 			checkpointDir: checkpointDir,
 		},
