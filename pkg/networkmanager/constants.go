@@ -35,10 +35,8 @@ const (
 )
 
 const (
-	// shrinkInterval is how often each pool checks whether it holds more idle
-	// resources than cacheSize and trims the excess. The periodic timer ONLY
-	// shrinks — growth is demand-driven (init fill + on-demand create), never
-	// timer-driven.
+	// Background shrink retains the effective high watermark, including
+	// explicit prewarming above the CPU-based cache target.
 	shrinkInterval = 30 * time.Second
 
 	// interfaceDestroyPacing throttles veth teardown during shrink. Linux

@@ -16,7 +16,7 @@ package networkmanager
 
 import (
 	"context"
-	"crypto/rand"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,8 +38,8 @@ import (
 )
 
 type InterfaceManager struct {
-	// size is the pool ceiling (max): using + idle + in-flight creates never
-	// exceed it. Named "size" for historical reasons.
+	// Recovery can retain leases above a reduced ceiling. New reservations
+	// respect size even while the excess drains.
 	size      int
 	cacheSize int
 	options   config.InterfacePoolOptions
@@ -47,7 +47,7 @@ type InterfaceManager struct {
 	BridgeIp  net.IP
 	idleIp    *util.Queue[string]
 
-	interfaces      *util.Queue[string]
+	interfaces      *util.Queue[*NetResource]
 	usingInterfaces activeInterfaces
 
 	bridgeLink  netlink.Link
@@ -63,18 +63,14 @@ type InterfaceManager struct {
 
 	mask net.IPMask
 
-	// mu guards total and the slow-path pool decisions (reserve / fill /
-	// shrink). The fast paths (Allocate hit, Recycle) only touch the
-	// self-locking queues and usingInterfaces map and do not take mu.
+	// mu protects pool state and the committed view. total counts idle,
+	// active, exclusively held and stranded slots exactly once.
 	mu sync.Mutex
-	// total = usingInterfaces.count() + interfaces.Length() + in-flight
-	// creates. Authoritative count checked against size. Guarded by mu.
-	total    int
-	stranded []string
-	// deviceMu serializes kernel TAP/veth create and destroy operations. The maintenance
-	// goroutine owns normal pool resizing, while Discard may synchronously
-	// destroy a poisoned lease from a request rollback.
-	deviceMu sync.Mutex
+	poolState
+	total     int
+	stranded  []string
+	buildTap  func(string) (*NetResource, error)
+	buildVeth func(string) (*vethCreation, error)
 	// Lock order: full lease key, canonical path, storeMu, mu, leaf locks.
 	leaseLocks, pathLocks keyedlock.Locks
 	opWG                  sync.WaitGroup
@@ -86,11 +82,13 @@ type InterfaceManager struct {
 	frozen             error
 	stats              commitStats
 	retiring, poisoned map[string]bool
-	down, tornDown     map[string]string
+	down               map[string]*NetResource
+	tornDown           map[string]string
+	compensations      map[string]*vethCreation
 	quarantined        map[string]error
-	createReqs         chan *createRequest
-	stopCh             chan struct{}
-	runDoneCh          chan struct{}
+
+	stopCh    chan struct{}
+	runDoneCh chan struct{}
 
 	shutdownOnce  sync.Once
 	shutdownError error
@@ -158,7 +156,7 @@ func (m *InterfaceManager) setupEphemeral(sandboxID string, resource *NetResourc
 	if m.setupNetNS != nil {
 		return m.setupNetNS(sandboxID, resource)
 	}
-	return setupEphemeralNetwork(sandboxID, resource)
+	return m.setupEphemeralNetwork(sandboxID, resource)
 }
 
 func (m *InterfaceManager) ephemeralNamespaces() ([]os.DirEntry, error) {
@@ -194,18 +192,6 @@ func (m *InterfaceManager) disablePeerForwarding(name string) error {
 	return nil
 }
 
-// createRequest is submitted by Allocate when the idle pool is empty but the
-// pool is still below max. It asks the single maintenance goroutine to create
-// one interface on demand; the result is delivered back on result.
-type createRequest struct {
-	result chan createResult
-}
-
-type createResult struct {
-	id  string
-	err error
-}
-
 type deviceIPNet struct {
 	Interface string
 	Network   *net.IPNet
@@ -225,6 +211,7 @@ func (m *InterfaceManager) begin() error {
 	if m.closed || m.frozen != nil {
 		return errord.ErrUnavailable
 	}
+	m.foreground++
 	m.opWG.Add(1)
 	return nil
 }
@@ -245,11 +232,11 @@ func (m *InterfaceManager) close(preserve bool) error {
 	m.shutdownOnce.Do(func() {
 		m.mu.Lock()
 		m.closed, m.stopRefill = true, true
-		m.mu.Unlock()
-		m.opWG.Wait()
 		if m.stopCh != nil {
 			close(m.stopCh)
 		}
+		m.mu.Unlock()
+		m.opWG.Wait()
 		if m.runDoneCh != nil {
 			<-m.runDoneCh
 		}
@@ -257,12 +244,12 @@ func (m *InterfaceManager) close(preserve bool) error {
 		if preserve || m.shutdownError != nil {
 			return
 		}
-		if len(m.stranded)+len(m.quarantined)+len(m.retiring)+len(m.tornDown)+len(m.poisoned) > 0 {
+		if len(m.stranded)+len(m.quarantined)+len(m.retiring)+len(m.tornDown)+len(m.poisoned)+len(m.compensations) > 0 {
 			m.shutdownError = errors.New("preserving network with unresolved leases")
 			return
 		}
 		for _, key := range m.usingInterfaces.snapshot() {
-			if err := m.releaseKey(key, true, false); err != nil {
+			if err := m.releaseKey(key, true, false, nil); err != nil {
 				m.shutdownError = err
 				return
 			}
@@ -276,346 +263,10 @@ func (m *InterfaceManager) close(preserve bool) error {
 	return m.shutdownError
 }
 
-// run is the single maintenance goroutine: it performs all create/destroy
-// serially. It fills the idle pool to cacheSize once at startup, then serves
-// on-demand create requests and periodically shrinks excess idle back to
-// cacheSize.
-func (m *InterfaceManager) run() {
-	if m.runDoneCh != nil {
-		defer close(m.runDoneCh)
-	}
-	m.fillToCacheSize()
-	ticker := time.NewTicker(shrinkInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-m.stopCh:
-			return
-		case req := <-m.createReqs:
-			id, err := m.doCreate()
-			if err != nil {
-				logrus.Errorf("create interface on demand failed: %v", err)
-				m.mu.Lock()
-				m.total-- // release the reservation
-				m.mu.Unlock()
-				req.result <- createResult{err: err}
-				continue
-			}
-			// Hand the new interface straight to the waiting Allocate; it goes
-			// to using (the reservation already accounts for it in total).
-			req.result <- createResult{id: id}
-		case <-ticker.C:
-			m.maintainLeases()
-			m.shrink()
-		}
-	}
-}
-
-// fillToCacheSize creates idle interfaces until idle reaches cacheSize (or max).
-func (m *InterfaceManager) fillToCacheSize() {
-	for {
-		select {
-		case <-m.stopCh:
-			return
-		default:
-		}
-
-		m.mu.Lock()
-		if m.stopRefill || m.frozen != nil || m.interfaces.Length() >= m.options.Prewarm || m.total >= m.size {
-			m.mu.Unlock()
-			return
-		}
-		m.total++
-		m.mu.Unlock()
-
-		id, err := m.doCreate()
-		if err != nil {
-			logrus.Errorf("fill interface pool failed: %v", err)
-			m.mu.Lock()
-			m.total--
-			m.mu.Unlock()
-			return
-		}
-		m.interfaces.Push(id)
-	}
-}
-
-// shrink trims idle interfaces down to cacheSize. Teardown is paced: Linux
-// unregisters net devices asynchronously on a kworker holding the RTNL lock, so
-// back-to-back deletes would starve foreground veth creation.
-func (m *InterfaceManager) shrink() {
-	for {
-		m.mu.Lock()
-		if m.interfaces.Length() <= m.cacheSize {
-			m.mu.Unlock()
-			return
-		}
-		devStr := m.interfaces.Pop()
-		if devStr == "" {
-			m.mu.Unlock()
-			return
-		}
-		m.mu.Unlock()
-
-		// Decrement total only after the device is really gone. doDestroy
-		// mutates nothing on failure, so on error we put the (still-live) idle
-		// interface back and keep total intact — no leak, no count drift. Stop
-		// this round instead of spinning on a device that won't delete; the
-		// next shrink tick retries.
-		if err := m.doDestroy(devStr); err != nil {
-			logrus.Errorf("shrink: %v; requeue idle interface, retry next cycle", err)
-			m.interfaces.Push(devStr)
-			return
-		}
-		m.mu.Lock()
-		m.total--
-		m.mu.Unlock()
-
-		time.Sleep(interfaceDestroyPacing)
-	}
-}
-
-// doCreate builds one persistent TAP endpoint for the reusable pool.
-// deviceMu serializes the maintenance worker and synchronous ephemeral
-// allocations.
-func (m *InterfaceManager) doCreate() (string, error) {
-	m.deviceMu.Lock()
-	defer m.deviceMu.Unlock()
-
-	ip := m.idleIp.Pop()
-	if ip == "" {
-		return "", fmt.Errorf("no idle ip available")
-	}
-	r, err := m.createTapDevice(ip)
-	if err != nil {
-		m.failedCreate(ip, err)
-		return "", err
-	}
-	return r.ToString(), nil
-}
-
-func (m *InterfaceManager) failedCreate(ip string, err error) {
-	if errors.Is(err, errStranded) {
-		m.mu.Lock()
-		m.stranded = append(m.stranded, ip)
-		m.total++ // offset caller's reservation release
-		m.mu.Unlock()
-		return
-	}
-	m.idleIp.Push(ip)
-}
-
-func (m *InterfaceManager) doCreateEphemeral() (*vethCreation, error) {
-	m.deviceMu.Lock()
-	defer m.deviceMu.Unlock()
-	ip := m.idleIp.Pop()
-	if ip == "" {
-		return nil, fmt.Errorf("no idle ip available")
-	}
-	v, err := m.createVeth(ip)
-	if err != nil {
-		m.failedCreate(ip, err)
-	}
-	return v, err
-}
-
-// doDestroy tears down one TAP or veth endpoint and returns its IP to the pool on
-// success. deviceMu serializes calls from the maintenance goroutine and
-// synchronous Discard operations. On error nothing is mutated (the ip is not
-// returned), so the caller can safely roll back: the veth is still live and
-// fully described by devStr.
-func (m *InterfaceManager) doDestroy(devStr string) error {
-	m.deviceMu.Lock()
-	defer m.deviceMu.Unlock()
-
-	dev, err := NewNetResource(devStr)
-	if err != nil {
-		return fmt.Errorf("parse net resource %q failed: %v", devStr, err)
-	}
-	if err := m.destroyDevice(*dev.Interface); err != nil {
-		return fmt.Errorf("destroy interface %s failed: %v", dev.ToString(), err)
-	}
-	logrus.Infof("deleted interface: %s ", dev.Interface.Name)
-	m.idleIp.Push(dev.Ip.String())
-	return nil
-}
-
-func (m *InterfaceManager) cacheNum() int {
-	return m.interfaces.Length()
-}
-
-// Allocate hands out an idle TAP/IP pair as a fully serialised NetResource
-// blob. The string form is what sandbox.OccupiedResource carries around and
-// what eventually lands in the OCI spec annotations, so callers should
-// preserve it verbatim through Recycle.
-//
-// Fast path: pop the idle queue. On a miss it either reserves a slot and waits
-// for the maintenance goroutine to create one on demand (when below max), or
-// fails fast with ErrResourceExhausted (at max, no blocking, no timeout).
-//
-// The lease is made durable in the active set before it is returned, matching
-// the write-before-handoff boundary AllocateEphemeral already uses.
-func (m *InterfaceManager) Allocate() (string, error) {
-	return m.AllocateFor("")
-}
-
-// AllocateFor binds a fresh capability to the exact serialized key persisted
-// in both the active set and OCI annotations. Reusing a TAP/IP never reuses
-// the key, even when the sandbox ID and ifindex are unchanged.
-func (m *InterfaceManager) AllocateFor(owner string) (string, error) {
-	if err := m.begin(); err != nil {
-		return "", err
-	}
-	defer m.opWG.Done()
-
-	if netResourceStr := m.interfaces.Pop(); netResourceStr != "" {
-		return m.markUsingPooled(netResourceStr, owner)
-	}
-
-	m.mu.Lock()
-	if m.total >= m.size {
-		m.mu.Unlock()
-		return "", errord.ErrResourceExhausted
-	}
-	m.total++ // reserve a slot for the about-to-be-created interface
-	m.mu.Unlock()
-
-	req := &createRequest{result: make(chan createResult, 1)}
-	m.createReqs <- req
-	res := <-req.result
-	if res.err != nil {
-		// total was already decremented by the maintenance goroutine.
-		return "", res.err
-	}
-	return m.markUsingPooled(res.id, owner)
-}
-
-func (m *InterfaceManager) markUsingPooled(raw, owner string) (string, error) {
-	key, err := m.markUsing(raw, owner)
-	if err != nil {
-		return "", err
-	}
-	if err := m.commit(leaseTicket{op: addLease, key: key}); err != nil {
-		r, _ := NewNetResource(key)
-		if m.isFrozen() {
-			return "", err
-		}
-		return "", errors.Join(err, m.rollbackTap(r))
-	}
-	return key, nil
-}
-
 func (m *InterfaceManager) isFrozen() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.frozen != nil
-}
-
-func (m *InterfaceManager) rollbackTap(r *NetResource) error {
-	err := m.setTapState(r, false)
-	r.OwnerID, r.LeaseID = "", ""
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err != nil {
-		m.stranded = append(m.stranded, r.ToString())
-		return errors.Join(errStranded, err)
-	}
-	m.interfaces.Push(r.ToString())
-	return nil
-}
-
-// AllocateEphemeral creates a fresh veth and named network namespace for one
-// sandbox. It never consumes or produces an idle interface. When the pooled
-// cache already occupies the global limit, one idle pooled interface is
-// evicted first so cache capacity cannot starve an ephemeral request.
-func (m *InterfaceManager) AllocateEphemeral(sandboxID string) (string, error) {
-	if err := m.begin(); err != nil {
-		return "", err
-	}
-	defer m.opWG.Done()
-	if !config.IsValidSandboxID(sandboxID) {
-		return "", fmt.Errorf("invalid sandbox ID %q", sandboxID)
-	}
-
-	evicted, err := m.reserveEphemeralSlot()
-	if err != nil {
-		return "", err
-	}
-	if evicted != "" {
-		if err := m.doDestroy(evicted); err != nil {
-			m.interfaces.Push(evicted)
-			return "", fmt.Errorf("evict idle interface for ephemeral network: %w", err)
-		}
-	}
-
-	created, err := m.doCreateEphemeral()
-	if err != nil {
-		m.releaseReservedSlot()
-		return "", err
-	}
-	return m.finishEphemeral(sandboxID, created)
-}
-
-func (m *InterfaceManager) finishEphemeral(sandboxID string, v *vethCreation) (string, error) {
-	unlock, _ := m.pathLocks.Acquire(context.Background(), ephemeralNetNSPath(sandboxID))
-	defer unlock()
-	resource := v.resource
-	resource.Lifecycle = InterfaceLifecycleEphemeral
-	resource.OwnerID, resource.LeaseID = sandboxID, rand.Text()
-	path, err := m.setupEphemeral(sandboxID, resource)
-	if err == nil {
-		resource.NetNSPath = path
-		key := resource.ToString()
-		if err = m.commit(leaseTicket{op: addLease, key: key}); err == nil {
-			return key, nil
-		}
-		if m.isFrozen() {
-			return "", err
-		}
-	}
-	err = rollbackError(err, m.rollbackVeth(v))
-	m.failedCreate(resource.Ip.String(), err)
-	m.releaseReservedSlot()
-	return "", err
-}
-
-func (m *InterfaceManager) reserveEphemeralSlot() (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.total < m.size {
-		m.total++
-		return "", nil
-	}
-	if idle := m.interfaces.Pop(); idle != "" {
-		// total is unchanged: the evicted cache entry reserves the slot until
-		// the newly created ephemeral interface takes its place.
-		return idle, nil
-	}
-	return "", errord.ErrResourceExhausted
-}
-
-func (m *InterfaceManager) releaseReservedSlot() {
-	m.mu.Lock()
-	if m.total > 0 {
-		m.total--
-	}
-	m.mu.Unlock()
-}
-
-// markUsing moves a freshly popped/created interface string into the using set.
-func (m *InterfaceManager) markUsing(netResourceStr, owner string) (string, error) {
-	netResource, err := NewNetResource(netResourceStr)
-	if err != nil {
-		return "", err
-	}
-	if netResource.Interface == nil {
-		return "", fmt.Errorf("interface is nil for resource %s, this indicates a creation failure", netResourceStr)
-	}
-	netResource.OwnerID, netResource.LeaseID = owner, rand.Text()
-	if err := m.setTapState(netResource, true); err != nil {
-		return "", errors.Join(err, m.rollbackTap(netResource))
-	}
-	return netResource.ToString(), nil
 }
 
 func (m *InterfaceManager) Recycle(id string) error                { return m.Release(id) }
@@ -627,8 +278,8 @@ func (m *InterfaceManager) release(id string, discard, runcDeleted bool) error {
 	if err := m.begin(); err != nil {
 		return err
 	}
-	defer m.opWG.Done()
-	return m.releaseKey(id, discard, runcDeleted)
+	defer m.end()
+	return m.releaseKey(id, discard, runcDeleted, nil)
 }
 
 // Deactivate is the network fence before FS and ACL cleanup. Stash a
@@ -637,7 +288,7 @@ func (m *InterfaceManager) Deactivate(id string) error {
 	if err := m.begin(); err != nil {
 		return err
 	}
-	defer m.opWG.Done()
+	defer m.end()
 	unlock, _ := m.leaseLocks.Acquire(context.Background(), id)
 	defer unlock()
 	m.mu.Lock()
@@ -654,28 +305,28 @@ func (m *InterfaceManager) Deactivate(id string) error {
 	return err
 }
 
-func (m *InterfaceManager) deactivate(id string, r *NetResource) (string, error) {
+func (m *InterfaceManager) deactivate(id string, r *NetResource) (*NetResource, error) {
 	m.mu.Lock()
 	idle := m.down[id]
 	m.mu.Unlock()
-	if idle != "" {
+	if idle != nil {
 		return idle, nil
 	}
 	if err := m.setTapState(r, false); err != nil {
-		return "", err
+		return nil, err
 	}
 	r.OwnerID, r.LeaseID = "", ""
-	idle = r.ToString()
+	idle = r
 	m.mu.Lock()
 	if m.down == nil {
-		m.down = make(map[string]string)
+		m.down = make(map[string]*NetResource)
 	}
 	m.down[id] = idle
 	m.mu.Unlock()
 	return idle, nil
 }
 
-func (m *InterfaceManager) releaseKey(id string, discard, runcDeleted bool) error {
+func (m *InterfaceManager) releaseKey(id string, discard, runcDeleted bool, attempt *vethCreation) error {
 	unlock, _ := m.leaseLocks.Acquire(context.Background(), id)
 	defer unlock()
 	m.mu.Lock()
@@ -683,6 +334,17 @@ func (m *InterfaceManager) releaseKey(id string, discard, runcDeleted bool) erro
 		m.mu.Unlock()
 		return nil
 	}
+	if m.frozen != nil {
+		m.mu.Unlock()
+		return errord.ErrUnavailable
+	}
+	m.returning++
+	defer func() {
+		m.mu.Lock()
+		m.returning--
+		m.wakeHead()
+		m.mu.Unlock()
+	}()
 	reason, retiring, gone := m.quarantined[id], m.retiring[id], m.tornDown[id] != ""
 	if discard && reason == nil {
 		if m.poisoned == nil {
@@ -710,6 +372,12 @@ func (m *InterfaceManager) releaseKey(id string, discard, runcDeleted bool) erro
 		defer releasePath()
 		if reason == errAwaitRuncDelete {
 			return m.retryRuncDelete(id, r)
+		}
+		if attempt != nil {
+			if err := m.rollbackVeth(attempt); err != nil {
+				return err
+			}
+			return m.dropDestroyed(id, r.Ip.String())
 		}
 	} else if !destroy {
 		idle, err := m.deactivate(id, r)
@@ -750,8 +418,24 @@ func (m *InterfaceManager) dropDestroyed(id, ip string) error {
 
 func (m *InterfaceManager) Status() ([]string, []string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append(m.usingInterfaces.snapshot(), m.stranded...), m.interfaces.List()
+	using := append(m.usingInterfaces.snapshot(), m.stranded...)
+	idle := m.interfaces.List()
+	// Copy headers before admitting a new borrower, who can update owner
+	// and ifindex. Serialize outside mu.
+	resources := make([]NetResource, len(idle))
+	for j, r := range idle {
+		resources[j] = *r
+		if r.Interface != nil {
+			dev := *r.Interface
+			resources[j].Interface = &dev
+		}
+	}
+	m.mu.Unlock()
+	out := make([]string, len(resources))
+	for j := range resources {
+		out[j] = resources[j].ToString()
+	}
+	return using, out
 }
 
 // cleanup removes both idle and still-leased TAP/veth endpoints. The server normally
@@ -760,7 +444,10 @@ func (m *InterfaceManager) Status() ([]string, []string) {
 func (m *InterfaceManager) cleanup() error {
 	logrus.Debugf("start to cleanup interfaces")
 
-	interfaces := append(m.interfaces.List(), m.usingInterfaces.snapshot()...)
+	interfaces := m.usingInterfaces.snapshot()
+	for _, r := range m.interfaces.List() {
+		interfaces = append(interfaces, r.ToString())
+	}
 	seen := make(map[string]struct{}, len(interfaces))
 	var errs []error
 	for _, devStr := range interfaces {
@@ -925,14 +612,15 @@ func NewInterfaceManagerWithConfig(db store.DbStore, ipRange string, cfg config.
 		sandboxRoot = sandboxRoots[0]
 	}
 	manager := &InterfaceManager{
-		db:        db,
-		cacheSize: options.High, options: options,
+		db:          db,
+		cacheSize:   options.High,
+		options:     options,
 		idleIp:      util.New(""),
 		size:        size,
-		createReqs:  make(chan *createRequest, size),
+		poolState:   poolState{maintain: make(chan struct{}, 1)},
 		IpRange:     ipRange,
 		BridgeIp:    gatewayIp,
-		interfaces:  util.New(""),
+		interfaces:  util.New[*NetResource](nil),
 		bridgeLink:  bridgeLink,
 		natBackend:  natBackend,
 		sandboxRoot: sandboxRoot,
@@ -941,6 +629,8 @@ func NewInterfaceManagerWithConfig(db store.DbStore, ipRange string, cfg config.
 		runDoneCh:   make(chan struct{}),
 	}
 
+	manager.buildTap = manager.createTapDevice
+	manager.buildVeth = manager.createVeth
 	manager.restoreLeases(usingID)
 	if err = manager.load(ips); err != nil {
 		// Never tear down endpoints owned by running sandboxes merely because
@@ -1128,10 +818,20 @@ func (m *InterfaceManager) destroyDevice(dev net.Interface) error {
 			return fmt.Errorf("get TAP device %s failed: %w", dev.Name, err)
 		}
 		if tap != nil {
-			if dev.Index != 0 && (tap.Attrs().Index != dev.Index || tap.Type() != "tuntap") {
-				return fmt.Errorf("refuse to delete replaced TAP %s", dev.Name)
+			if dev.Index <= 0 || tap.Attrs().Index != dev.Index || tap.Type() != "tuntap" || tap.Attrs().Name != dev.Name {
+				return fmt.Errorf("refuse to delete replaced TAP %s: %w", dev.Name, errStranded)
 			}
 			if err := ops.LinkDel(tap); err != nil {
+				// A lost acknowledgement may mean the deletion succeeded. Never
+				// requeue a missing or replaced TAP.
+				current, lookup := ops.LinkByName(dev.Name)
+				var absent netlink.LinkNotFoundError
+				if errors.As(lookup, &absent) {
+					return nil
+				}
+				if lookup != nil || current == nil || current.Type() != "tuntap" || current.Attrs().Index != dev.Index {
+					return errors.Join(errStranded, err, lookup)
+				}
 				return fmt.Errorf("delete TAP device %s: %w", dev.Name, err)
 			}
 		}

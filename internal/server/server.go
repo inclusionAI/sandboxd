@@ -413,11 +413,31 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		}
 	}
 
-	if err := h.deactivateStartNetwork(resource); err != nil {
+	debug := logrus.IsLevelEnabled(logrus.DebugLevel)
+	var phase time.Time
+	var deactivateUS, fsUS, aclUS int64
+	if debug {
+		phase = time.Now()
+		defer func() {
+			logrus.WithFields(logrus.Fields{"sandbox_id": sandboxID, "deactivate_us": deactivateUS, "fs_release_us": fsUS, "acl_remove_us": aclUS}).Debug("sandbox delete phases")
+		}()
+	}
+	err = h.deactivateStartNetwork(resource)
+	if debug {
+		deactivateUS = time.Since(phase).Microseconds()
+	}
+	if err != nil {
 		return err
 	}
 
-	if err := h.fsMgr.Release(sandboxID); err != nil {
+	if debug {
+		phase = time.Now()
+	}
+	err = h.fsMgr.Release(sandboxID)
+	if debug {
+		fsUS = time.Since(phase).Microseconds()
+	}
+	if err != nil {
 		return err
 	}
 	if h.aclMgr != nil {
@@ -425,7 +445,13 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		// Protect only ACL retirement, lease release and metadata removal.
 		h.aclRecoveryMu.RLock()
 		defer h.aclRecoveryMu.RUnlock()
+		if debug {
+			phase = time.Now()
+		}
 		aclErr := h.aclMgr.Remove(sandboxID)
+		if debug {
+			aclUS = time.Since(phase).Microseconds()
+		}
 		if aclErr != nil {
 			return fmt.Errorf("remove network ACL for sandbox %s: %w", sandboxID, aclErr)
 		}

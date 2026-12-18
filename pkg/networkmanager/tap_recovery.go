@@ -244,7 +244,7 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 			if stateErr := m.setTapState(current, false); stateErr != nil {
 				return fmt.Errorf("recover idle pooled TAP %s: %w", dev.Name, stateErr)
 			}
-			m.interfaces.Push(current.ToString())
+			m.interfaces.Push(current)
 		}
 		ips.Delete(ip)
 	}

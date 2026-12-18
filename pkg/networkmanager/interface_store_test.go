@@ -7,13 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/store"
 
 	"github.com/stretchr/testify/require"
@@ -212,7 +212,7 @@ func TestLeaseStoreUncertainFreezesManager(t *testing.T) {
 		f := newTapRecoveryFixture(t, convergedTap(t, 13))
 		m := f.manager
 		m.db, m.total = db, 1
-		m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+		m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
 		key, err := m.AllocateFor("sbox-unknown")
 		require.Empty(t, key)
 		require.ErrorIs(t, err, errord.ErrUnavailable)
@@ -233,7 +233,7 @@ func TestClosePreservingWaitsForWriter(t *testing.T) {
 	m := f.manager
 	db := &gatedLeaseStore{DbStore: newEphemeralFixture(t).db, entered: make(chan []byte), proceed: make(chan error)}
 	m.db = db
-	m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
 	handoff := make(chan string)
 	go func() { key, _ := m.Allocate(); handoff <- key }()
 	<-db.entered

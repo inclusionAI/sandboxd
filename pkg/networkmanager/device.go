@@ -15,6 +15,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var errOpenLinks = errors.New("open route handle")
+
 // Each kernel operation owns its route socket, including any lookup and
 // verification it performs. Only startup and final bridge cleanup use links().
 func (m *InterfaceManager) openLinks() (linkOperations, func(), error) {
@@ -23,7 +25,7 @@ func (m *InterfaceManager) openLinks() (linkOperations, func(), error) {
 	}
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, errors.Join(errOpenLinks, err)
 	}
 	return h, h.Close, nil
 }
@@ -50,6 +52,9 @@ type vethCreation struct {
 }
 
 func (v *vethCreation) owns(link netlink.Link) bool {
+	if link == nil {
+		return false
+	}
 	a := link.Attrs()
 	return link.Type() == "veth" && a.Name == v.host.Name && bytes.Equal(a.HardwareAddr, v.host.HardwareAddr) && (v.host.Index == 0 || a.Index == v.host.Index)
 }
@@ -98,6 +103,7 @@ func (m *InterfaceManager) createVeth(ip string) (_ *vethCreation, retErr error)
 	v := &vethCreation{host: netlink.LinkAttrs{Name: host, HardwareAddr: mac}}
 	pair := &netlink.Veth{LinkAttrs: v.host, PeerName: peer}
 	err = ops.LinkAdd(pair)
+	v.host.Index = pair.Index
 	if errors.Is(err, unix.EEXIST) {
 		return nil, err
 	}
@@ -110,7 +116,6 @@ func (m *InterfaceManager) createVeth(ip string) (_ *vethCreation, retErr error)
 	if err != nil {
 		return nil, err
 	}
-	v.host.Index = pair.Index
 	link, err := ops.LinkByName(host)
 	if err != nil {
 		return nil, err
@@ -129,6 +134,9 @@ func (m *InterfaceManager) createVeth(ip string) (_ *vethCreation, retErr error)
 	if err != nil {
 		return nil, err
 	}
+	if p.Type() != "veth" || p.Attrs().Name != peer {
+		return nil, fmt.Errorf("unexpected peer identity for %s", peer)
+	}
 	if err = ops.LinkSetUp(p); err != nil {
 		return nil, err
 	}
@@ -136,9 +144,14 @@ func (m *InterfaceManager) createVeth(ip string) (_ *vethCreation, retErr error)
 		return nil, err
 	}
 	v.resource = &NetResource{
-		SchemaVersion: NetResourceSchemaVersion, EndpointType: EndpointTypeVeth,
-		GuestMAC: append(net.HardwareAddr(nil), p.Attrs().HardwareAddr...), Interface: interfaceFromLink(p),
-		Ip: net.ParseIP(ip), Mask: m.mask, Gateway: m.BridgeIp, Type: "bridge",
+		SchemaVersion: NetResourceSchemaVersion,
+		EndpointType:  EndpointTypeVeth,
+		GuestMAC:      append(net.HardwareAddr(nil), p.Attrs().HardwareAddr...),
+		Interface:     interfaceFromLink(p),
+		Ip:            net.ParseIP(ip),
+		Mask:          m.mask,
+		Gateway:       m.BridgeIp,
+		Type:          "bridge",
 	}
 	return v, nil
 }

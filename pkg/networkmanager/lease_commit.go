@@ -27,7 +27,7 @@ const (
 type leaseTicket struct {
 	op   leaseOp
 	key  string
-	idle string
+	idle *NetResource
 	ip   string
 }
 
@@ -107,6 +107,7 @@ func (m *InterfaceManager) commit(ticket leaseTicket) error {
 	m.mu.Lock()
 	if freeze != nil {
 		m.frozen = freeze
+		m.wakeHead()
 		b.err = freeze
 	}
 	if b.err == nil {
@@ -114,7 +115,7 @@ func (m *InterfaceManager) commit(ticket leaseTicket) error {
 			m.publish(t)
 		}
 	}
-	if debug {
+	if debug && m.db != nil {
 		m.stats.tickets += count
 		m.stats.writes++
 		m.stats.elapsed += time.Since(start)
@@ -188,9 +189,9 @@ func (m *InterfaceManager) previousViewIntact() bool {
 		return false
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	items := m.usingInterfaces.snapshot()
 	retiring := slices.Collect(maps.Keys(m.retiring))
+	m.mu.Unlock()
 	slices.Sort(items)
 	slices.Sort(retiring)
 	slices.Sort(disk.Items)
@@ -217,15 +218,17 @@ func (m *InterfaceManager) publish(t leaseTicket) {
 		delete(m.retiring, t.key)
 		delete(m.poisoned, t.key)
 		delete(m.down, t.key)
+		delete(m.compensations, t.key)
 		delete(m.tornDown, t.key)
 		delete(m.quarantined, t.key)
-		if t.idle != "" {
+		if t.idle != nil {
 			m.interfaces.Push(t.idle)
 		}
 		if t.ip != "" {
 			m.idleIp.Push(t.ip)
 			m.total--
 		}
+		m.wakeHead()
 	}
 }
 
@@ -238,9 +241,19 @@ func (m *InterfaceManager) maintainLeases() {
 			break
 		}
 	}
+	pending := maps.Clone(m.compensations)
+	frozen := m.frozen != nil
 	stats := m.stats
 	m.stats = commitStats{}
 	m.mu.Unlock()
+	if frozen {
+		return
+	}
+	for key, v := range pending {
+		if err := m.releaseKey(key, false, false, v); err != nil {
+			logrus.WithError(err).Warn("retry cancelled network allocation")
+		}
+	}
 	if retry {
 		if err := m.store(); err != nil {
 			logrus.WithError(err).Warn("retry network retirement")

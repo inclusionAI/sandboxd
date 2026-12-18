@@ -19,11 +19,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"testing"
 
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
-	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

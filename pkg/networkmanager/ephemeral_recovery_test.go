@@ -49,7 +49,7 @@ func (f *ephemeralFixture) manager(hosts ...string) *InterfaceManager {
 	}
 	return &InterfaceManager{
 		db: f.db, size: 4, linkOps: f.links, sandboxRoot: f.root, IpRange: "10.88.0.1/16",
-		interfaces: util.New(""), idleIp: util.New(""),
+		interfaces: util.New[*NetResource](nil), idleIp: util.New(""),
 		listLinks: func() ([]net.Interface, error) {
 			var devs []net.Interface
 			for _, ip := range hosts {
@@ -75,10 +75,7 @@ func (f *ephemeralFixture) manager(hosts ...string) *InterfaceManager {
 
 func (f *ephemeralFixture) start(t *testing.T, m *InterfaceManager, id, ip string, publish bool) string {
 	t.Helper()
-	_, err := m.reserveEphemeralSlot()
-	require.NoError(t, err)
-	_, peer := util.IpToVeth(ip)
-	key, err := m.finishEphemeral(id, &vethCreation{resource: &NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}})
+	key, err := allocateFixtureVeth(m, id, ip)
 	require.NoError(t, err)
 	dir := filepath.Join(f.root, id)
 	require.NoError(t, os.MkdirAll(dir, 0700))
@@ -195,7 +192,7 @@ func TestTAPRecycleWaitsForDurableRemoval(t *testing.T) {
 	m := newTapRecoveryFixture(t, convergedTap(t, 13)).manager
 	db := &flakyRawStore{MockStore: store.NewMockStore()}
 	m.db = db
-	m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
 	a, err := m.AllocateFor("sbox-a")
 	require.NoError(t, err)
 	db.rawErr = errors.New("transient failure")
@@ -649,4 +646,13 @@ func TestConfirmedDeleteProtectsConflictingBundleIP(t *testing.T) {
 			checkHeld()
 		})
 	}
+}
+
+func allocateFixtureVeth(m *InterfaceManager, id, ip string) (string, error) {
+	m.idleIp.Push(ip)
+	m.buildVeth = func(ip string) (*vethCreation, error) {
+		_, peer := util.IpToVeth(ip)
+		return &vethCreation{resource: &NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}}, nil
+	}
+	return m.AllocateEphemeral(id)
 }

@@ -17,6 +17,8 @@ package server
 import (
 	"context"
 	"errors"
+	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -183,4 +185,90 @@ func TestCgroupPoolDecode(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, c.CgroupPrewarmSize)
 	require.Zero(t, *c.CgroupPrewarmSize)
+}
+
+func TestInterfacePoolDecode(t *testing.T) {
+	sample, err := os.ReadFile("../../configs/sandboxd.toml")
+	require.NoError(t, err)
+	cfg, err := decodeSandboxConfig(sample)
+	require.NoError(t, err)
+	require.Equal(t, 32, cfg.MaxInstanceNum)
+	require.Equal(t, "10.88.0.1/24", cfg.IPRange)
+	const prefix = "[plugin.network]\nip_range='10.88.0.1/24'\n[plugin.resource]\nmax_instance_num=100\ninterface_cache_size=1\n"
+	for _, bad := range []string{
+		"interface_prewarm_size=-1",
+		"interface_prewarm_size=101",
+		"interface_refill_low_watermark=-1",
+		"interface_refill_low_watermark=2",
+		"interface_create_concurrency=-1",
+		"interface_create_concurrency=33",
+		"interface_prewarm_size=90\ninterface_refill_low_watermark=91",
+	} {
+		_, err := decodeSandboxConfig([]byte(prefix + bad))
+		require.Error(t, err, bad)
+	}
+	for _, option := range []string{"interface_prewarm_size", "interface_create_concurrency", "interface_refill_low_watermark"} {
+		_, err := decodeSandboxConfig([]byte("[plugin.resource]\ninterface_cache_size=0\n" + option + "=1"))
+		require.ErrorContains(t, err, "interface_cache_size")
+	}
+	_, err = decodeSandboxConfig([]byte("[plugin.resource]\ninterface_cache_size=0\ninterface_prewarm_size=0"))
+	require.NoError(t, err)
+	for _, ip := range []string{"10.88.0.254/24", "::1/64", ""} {
+		_, err := decodeSandboxConfig([]byte("[plugin.resource]\ninterface_cache_size=1\n[plugin.network]\nip_range='" + ip + "'"))
+		require.Error(t, err)
+	}
+	for _, tc := range []struct {
+		settings        string
+		p, high, low, w int
+	}{
+		{"", 1, 1, 0, min(8, runtime.GOMAXPROCS(0))},
+		{"interface_prewarm_size=0\ninterface_create_concurrency=1", 0, 1, 0, 1},
+		{"interface_prewarm_size=100\ninterface_refill_low_watermark=100\ninterface_create_concurrency=32", 100, 100, 100, 32},
+	} {
+		cfg, err := decodeSandboxConfig([]byte(prefix + tc.settings))
+		require.NoError(t, err)
+		opts, err := networkmanager.PoolOptions(cfg.ResourceConfig)
+		require.NoError(t, err)
+		require.Equal(t, config.InterfacePoolOptions{CPUHigh: 1, High: tc.high, Low: tc.low, Workers: tc.w, Prewarm: tc.p}, opts)
+	}
+}
+
+type contextPool struct {
+	endpointPool
+	ctx       context.Context
+	id        string
+	ephemeral bool
+	cancel    context.CancelFunc
+	released  string
+}
+
+func (p *contextPool) AllocateForContext(ctx context.Context, id string) (string, error) {
+	p.ctx, p.id = ctx, id
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return (&networkmanager.NetResource{OwnerID: id, LeaseID: "test"}).ToString(), nil
+}
+func (p *contextPool) AllocateEphemeralContext(ctx context.Context, id string) (string, error) {
+	p.ephemeral = true
+	return p.AllocateForContext(ctx, id)
+}
+func (p *contextPool) Release(key string) error { p.released = key; return nil }
+
+func TestInterfaceStartContextAndRollback(t *testing.T) {
+	for _, runtimeName := range []string{config.RuntimeNameRunsc, config.RuntimeNameRunc} {
+		ctx, cancel := context.WithCancel(context.Background())
+		p := &contextPool{cancel: cancel}
+		svc := &sandboxService{networkMgr: &networkManager{iface: p}}
+		got, err := prepareRequiredStartResources(ctx, "sbox-ctx", []string{config.ResourceNameInterface},
+			func(name string, l *cgroupmanager.Lease) (string, *networkmanager.NetResource, error) {
+				return svc.allocateStartResource(ctx, runtimeName, "sbox-ctx", name, l)
+			}, svc.releaseStartResources)
+		require.Nil(t, got)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Same(t, ctx, p.ctx)
+		require.Equal(t, "sbox-ctx", p.id)
+		require.Equal(t, runtimeName == config.RuntimeNameRunc, p.ephemeral)
+		require.Equal(t, (&networkmanager.NetResource{OwnerID: p.id, LeaseID: "test"}).ToString(), p.released)
+	}
 }

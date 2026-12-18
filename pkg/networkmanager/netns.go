@@ -74,7 +74,7 @@ func ValidateEphemeralNetNSPath(path string) error {
 // setupEphemeralNetwork creates the namespace after the veth pair has been
 // created on the host, moves the peer in once, and configures it for runc.
 // Teardown deletes the pair; the peer is intentionally never moved back.
-func setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, retErr error) {
+func (m *InterfaceManager) setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, retErr error) {
 	if !config.IsValidSandboxID(sandboxID) {
 		return "", fmt.Errorf("invalid sandbox ID %q", sandboxID)
 	}
@@ -91,7 +91,7 @@ func setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, r
 
 	name := ephemeralNetNSName(sandboxID)
 	path := ephemeralNetNSPath(sandboxID)
-	if _, err := os.Stat(path); err == nil {
+	if _, err := os.Lstat(path); err == nil {
 		return "", fmt.Errorf("network namespace %s already exists", path)
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("inspect network namespace %s: %w", path, err)
@@ -116,7 +116,7 @@ func setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, r
 	keepNamespace := false
 	defer func() {
 		if !keepNamespace {
-			retErr = rollbackError(retErr, (&InterfaceManager{}).deleteLeasedNamespace(&NetResource{NetNSPath: path, NetNSInode: resource.NetNSInode}))
+			retErr = rollbackError(retErr, m.deleteLeasedNamespace(&NetResource{NetNSPath: path, NetNSInode: resource.NetNSInode}))
 		}
 	}()
 

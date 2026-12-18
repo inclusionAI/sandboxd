@@ -24,7 +24,7 @@ import (
 
 func TestEveryTAPSnapshotRecoversAcrossTokenHandoff(t *testing.T) {
 	m := newTapRecoveryFixture(t, convergedTap(t, 13)).manager
-	m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
 	db := &gatedLeaseStore{DbStore: store.NewStoreImp(filepath.Join(t.TempDir(), "leases.db")), entered: make(chan []byte, 1), proceed: make(chan error, 1)}
 	m.db = db
 	recoverCommit := func(want string) {
@@ -135,7 +135,7 @@ func TestEphemeralRecoveryProtectsSameIDSuccessor(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(mountDir, "runc-sbox-retry"), nil, 0600))
 				host, _ := util.IpToVeth("10.88.0.3")
 				links := &fakeLinkOperations{link: &netlink.Dummy{}}
-				m := &InterfaceManager{IpRange: "10.88.0.1/16", sandboxRoot: root, linkOps: links, idleIp: util.New(""), interfaces: util.New(""),
+				m := &InterfaceManager{IpRange: "10.88.0.1/16", sandboxRoot: root, linkOps: links, idleIp: util.New(""), interfaces: util.New[*NetResource](nil),
 					listLinks:   func() ([]net.Interface, error) { return []net.Interface{{Name: host}}, nil },
 					listNetNS:   func() ([]os.DirEntry, error) { return os.ReadDir(mountDir) },
 					deleteNetNS: func(path string) error { t.Fatalf("unmounted B %s", path); return nil },
@@ -160,7 +160,7 @@ func TestEphemeralDestroyRetryAndSetupOwnership(t *testing.T) {
 	links := &fakeLinkOperations{link: &netlink.Dummy{}}
 	mounted := false
 	unmounts := 0
-	m := &InterfaceManager{db: store.NewMockStore(), linkOps: links, idleIp: util.New(""), interfaces: util.New(""), size: 2,
+	m := &InterfaceManager{db: store.NewMockStore(), linkOps: links, idleIp: util.New(""), interfaces: util.New[*NetResource](nil), size: 2,
 		setupNetNS: func(id string, r *NetResource) (string, error) {
 			if mounted {
 				return "", os.ErrExist
@@ -177,10 +177,7 @@ func TestEphemeralDestroyRetryAndSetupOwnership(t *testing.T) {
 		},
 	}
 	allocate := func(ip string) (string, error) {
-		_, peer := util.IpToVeth(ip)
-		_, err := m.reserveEphemeralSlot()
-		require.NoError(t, err)
-		return m.finishEphemeral(id, &vethCreation{resource: &NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}})
+		return allocateFixtureVeth(m, id, ip)
 	}
 	a, err := allocate("10.88.0.2")
 	require.NoError(t, err)
@@ -242,7 +239,7 @@ func (o *blockedDown) LinkSetDown(l netlink.Link) error {
 func TestEveryTAPOperationRechecksExactToken(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	m := f.manager
-	m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
 	a, err := m.AllocateFor("sbox-a")
 	require.NoError(t, err)
 	ops := &blockedDown{f.linkOps, make(chan struct{}), make(chan struct{})}

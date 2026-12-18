@@ -37,23 +37,22 @@ import (
 
 func initInterfaceCacheForCleanup() *InterfaceManager {
 	im := &InterfaceManager{
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 	}
 
-	im.interfaces.Push(`{"interface":{"Index":21298,"MTU":1500,"Name":"pv.ac1100ad","HardwareAddr":"+gJCgdfr","Flags":51},"ip":"172.17.0.173","mask":"//8AAA==","gateway":"172.17.0.1","type":"bridge"}`)
-	im.interfaces.Push("")
-	im.interfaces.Push("invalid interface")
+	im.interfaces.Push(idleResource(`{"interface":{"Index":21298,"MTU":1500,"Name":"pv.ac1100ad","HardwareAddr":"+gJCgdfr","Flags":51},"ip":"172.17.0.173","mask":"//8AAA==","gateway":"172.17.0.1","type":"bridge"}`))
+	im.usingInterfaces.add("invalid interface")
 
 	return im
 }
 
 func TestInterfaceCleanupIncludesLeasedInterfaces(t *testing.T) {
 	m := &InterfaceManager{
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 	}
 	idle := `{"interface":{"Name":"pv.ac1100ad"},"ip":"172.17.0.173","type":"bridge"}`
 	using := `{"interface":{"Name":"pv.ac1100ae"},"ip":"172.17.0.174","type":"bridge"}`
-	m.interfaces.Push(idle)
+	m.interfaces.Push(idleResource(idle))
 	m.usingInterfaces.add(using)
 
 	var destroyed []string
@@ -90,14 +89,14 @@ func TestInterfaceCleanup(t *testing.T) {
 
 func TestInterfaceCleanup_IgnoresResourceWithoutInterface(t *testing.T) {
 	m := &InterfaceManager{
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 	}
-	m.interfaces.Push((&NetResource{
+	m.interfaces.Push(&NetResource{
 		Ip:      net.ParseIP("172.17.0.173"),
 		Mask:    net.CIDRMask(16, 32),
 		Gateway: net.ParseIP("172.17.0.1"),
 		Type:    "bridge",
-	}).ToString())
+	})
 
 	assert.NotPanics(t, func() {
 		m.cleanup()
@@ -152,7 +151,7 @@ func TestLoadRejectsActiveLegacyPooledVeth(t *testing.T) {
 	}).ToString()
 	manager := &InterfaceManager{
 		IpRange:    "10.88.0.1/16",
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 		listLinks: func() ([]net.Interface, error) {
 			return nil, nil
@@ -286,9 +285,8 @@ func TestInterfaceShutdownCleansSNATAndOwnedBridge(t *testing.T) {
 	}
 	links := &fakeLinkOperations{link: bridge}
 	m := &InterfaceManager{
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
-		createReqs: make(chan *createRequest, 1),
 		IpRange:    "172.30.252.1/22",
 		bridgeLink: bridge,
 		linkOps:    links,
@@ -321,34 +319,21 @@ func TestInterfaceShutdownWaitsForAllocationHandoff(t *testing.T) {
 	m := &InterfaceManager{
 		db:         db,
 		size:       1,
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
-		createReqs: make(chan *createRequest, 1),
 		natBackend: backend,
 		stopCh:     make(chan struct{}),
 		runDoneCh:  make(chan struct{}),
 	}
 
-	handoffStarted := make(chan struct{})
-	finishHandoff := make(chan struct{})
-	go func() {
-		req := <-m.createReqs
-		req.result <- createResult{id: resource}
-		close(m.runDoneCh)
-	}()
-
-	handoffPatch := gomonkey.ApplyPrivateMethod(
-		m,
-		"markUsing",
-		func(manager *InterfaceManager, value string) (string, error) {
-			close(handoffStarted)
-			<-finishHandoff
-
-			return value, nil
-		},
-	)
-	defer handoffPatch.Reset()
-
+	m.idleIp.Push("172.17.0.174")
+	handoffStarted, finishHandoff := make(chan struct{}), make(chan struct{})
+	m.buildTap = func(string) (*NetResource, error) {
+		close(handoffStarted)
+		<-finishHandoff
+		return NewNetResource(resource)
+	}
+	go m.run()
 	var destroyed []string
 	destroyPatch := gomonkey.ApplyPrivateMethod(
 		m,
@@ -408,7 +393,7 @@ func TestInterfaceShutdownRefusesReplacementBridge(t *testing.T) {
 	}
 	links := &fakeLinkOperations{link: replacement}
 	m := &InterfaceManager{
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		IpRange:    "172.30.252.1/22",
 		bridgeLink: owned,
 		linkOps:    links,
@@ -454,11 +439,11 @@ func (f *fakeLinkOperations) LinkSetDown(netlink.Link) error {
 func TestInterfaceShrinkRollbackOnFailure(t *testing.T) {
 	m := &InterfaceManager{
 		cacheSize:  0,
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 	}
 	const res = `{"interface":{"Index":21298,"MTU":1500,"Name":"pv.ac1100ad","HardwareAddr":"+gJCgdfr","Flags":51},"ip":"172.17.0.173","mask":"//8AAA==","gateway":"172.17.0.1","type":"bridge"}`
-	m.interfaces.Push(res)
+	m.interfaces.Push(idleResource(res))
 	m.total = 1
 
 	// destroyDevice fails: the idle interface must be requeued, total must not
@@ -491,7 +476,7 @@ func TestInterfaceDiscardDestroysPoisonedLease(t *testing.T) {
 	}).ToString()
 	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: config.HostVethPrefix + "0a580002"}}
 	m := &InterfaceManager{
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 		linkOps:    &fakeLinkOperations{link: link},
 		total:      1,
@@ -512,7 +497,7 @@ func TestInterfaceDiscardQuarantinesLeaseWhenDestroyFails(t *testing.T) {
 		Type:      "bridge",
 	}).ToString()
 	m := &InterfaceManager{
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 		linkOps:    &fakeLinkOperations{lookupErr: errors.New("lookup failed")},
 		total:      1,
@@ -532,7 +517,7 @@ func TestAllocateEphemeralCreatesDedicatedLease(t *testing.T) {
 	m := &InterfaceManager{
 		db:         db,
 		size:       1,
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 		setupNetNS: func(sandboxID string, resource *NetResource) (string, error) {
 			assert.Equal(t, "sbox-ephemeral", sandboxID)
@@ -540,13 +525,8 @@ func TestAllocateEphemeralCreatesDedicatedLease(t *testing.T) {
 			return "/var/run/netns/runc-sbox-ephemeral", nil
 		},
 	}
-	createPatch := gomonkey.ApplyPrivateMethod(
-		m,
-		"doCreateEphemeral",
-		func(*InterfaceManager) (*vethCreation, error) { return &vethCreation{resource: base}, nil },
-	)
-	defer createPatch.Reset()
-
+	m.idleIp.Push(base.Ip.String())
+	m.buildVeth = func(string) (*vethCreation, error) { return &vethCreation{resource: base}, nil }
 	lease, err := m.AllocateEphemeral("sbox-ephemeral")
 	require.NoError(t, err)
 	resource, err := NewNetResource(lease)
@@ -580,15 +560,15 @@ func (f *flakyRawStore) StoreRaw(key string, data []byte) error {
 
 // TestAllocatePersistsPooledLeaseBeforeHandoff pins the crash-consistency
 // boundary requested in review: a pooled lease must already sit in the durable
-// active set when Allocate returns, not only on keepStoring's next tick. A
+// active set when Allocate returns. A
 // daemon exiting between handoff and that tick must never recover a leased TAP
 // as idle and hand it to a second sandbox.
 func TestAllocatePersistsPooledLeaseBeforeHandoff(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	f.manager.db = store.NewMockStore()
-	// Seed the idle queue with a stale-ifindex lease: markUsing refreshes the
+	// Seed the idle queue with a stale-ifindex lease: AllocateFor refreshes the
 	// serialization, and the refreshed key is what must be durable.
-	f.manager.interfaces.Push(activeLeaseWithIfindex(t, 7))
+	f.manager.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 7)))
 
 	lease, err := f.manager.Allocate()
 	require.NoError(t, err)
@@ -610,7 +590,7 @@ func TestAllocateFailsClosedWhenLeaseCannotBeDurable(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	db := &flakyRawStore{MockStore: store.NewMockStore(), rawErr: errors.New("bbolt unavailable")}
 	f.manager.db = db
-	f.manager.interfaces.Push(activeLeaseWithIfindex(t, 7))
+	f.manager.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 7)))
 
 	lease, err := f.manager.Allocate()
 	require.Error(t, err)
@@ -639,7 +619,7 @@ func TestAllocateQuarantinesEndpointWhenRollbackFails(t *testing.T) {
 	f.linkOps.setDownErr = errors.New("link set down failed")
 	db := &flakyRawStore{MockStore: store.NewMockStore(), rawErr: errors.New("bbolt unavailable")}
 	f.manager.db = db
-	f.manager.interfaces.Push(activeLeaseWithIfindex(t, 7))
+	f.manager.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 7)))
 
 	lease, err := f.manager.Allocate()
 	require.Error(t, err)
@@ -666,7 +646,7 @@ func TestReleaseEphemeralDestroysInsteadOfRecycling(t *testing.T) {
 	var deletedNetNS string
 	m := &InterfaceManager{
 		db:         store.NewMockStore(),
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 		linkOps:    &fakeLinkOperations{link: link},
 		deleteNetNS: func(path string) error {
@@ -702,7 +682,7 @@ func TestLoadReservesIPForEphemeralPeerOutsideHostNamespace(t *testing.T) {
 		IpRange:    "10.88.0.1/16",
 		BridgeIp:   net.ParseIP("10.88.0.1"),
 		mask:       net.CIDRMask(16, 32),
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 		listLinks: func() ([]net.Interface, error) {
 			return []net.Interface{{Name: config.HostVethPrefix + "0a580002"}}, nil
@@ -736,7 +716,7 @@ func TestLoadDeletesEphemeralLeaseWithoutSandboxMetadata(t *testing.T) {
 		BridgeIp:    net.ParseIP("10.88.0.1"),
 		mask:        net.CIDRMask(16, 32),
 		sandboxRoot: t.TempDir(),
-		interfaces:  util.New(""),
+		interfaces:  util.New[*NetResource](nil),
 		idleIp:      util.New(""),
 		linkOps:     links,
 		listLinks: func() ([]net.Interface, error) {
@@ -815,7 +795,7 @@ func TestStaleTAPLeaseCannotDeactivateRecycleOrDiscard(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	m := f.manager
 	m.db = store.NewMockStore()
-	m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
 	for _, owner := range []string{"sbox-b", "sbox-a"} {
 		a, err := m.AllocateFor("sbox-a")
 		require.NoError(t, err)
@@ -834,4 +814,12 @@ func TestStaleTAPLeaseCannotDeactivateRecycleOrDiscard(t *testing.T) {
 		require.NoError(t, m.Release(b))
 		require.Equal(t, 1, m.interfaces.Length())
 	}
+}
+
+func idleResource(s string) *NetResource {
+	r, err := NewNetResource(s)
+	if err != nil {
+		panic(err)
+	}
+	return r
 }

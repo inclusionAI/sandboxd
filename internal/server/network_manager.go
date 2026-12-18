@@ -15,6 +15,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -35,8 +36,8 @@ type dnatRule struct {
 }
 
 type endpointPool interface {
-	AllocateFor(string) (string, error)
-	AllocateEphemeral(string) (string, error)
+	AllocateForContext(context.Context, string) (string, error)
+	AllocateEphemeralContext(context.Context, string) (string, error)
 	Recycle(string) error
 	Deactivate(string) error
 	Release(string) error
@@ -85,16 +86,16 @@ func newNetworkManager(
 	return m
 }
 
-func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwork, error) {
+func (m *networkManager) Prepare(ctx context.Context, runtimeName, sandboxID string) (*preparedNetwork, error) {
 	if m.iface == nil {
 		return nil, fmt.Errorf("interface manager not configured")
 	}
 	var resource string
 	var err error
 	if runtimeName == config.RuntimeNameRunc {
-		resource, err = m.iface.AllocateEphemeral(sandboxID)
+		resource, err = m.iface.AllocateEphemeralContext(ctx, sandboxID)
 	} else {
-		resource, err = m.iface.AllocateFor(sandboxID)
+		resource, err = m.iface.AllocateForContext(ctx, sandboxID)
 	}
 	if err != nil {
 		return nil, err
@@ -112,7 +113,7 @@ func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwor
 	}, nil
 }
 
-// The key is immutable. The pool tests exact membership under leaseMu
+// The key is immutable. The pool tests exact membership under its key lock
 // before touching the link, namespace or IP. Pre-upgrade keys have no
 // token and must have a unique owner in the startup bundle inventory.
 func (m *networkManager) withLease(owner, resource string, action func(endpointPool, string) error) error {

@@ -29,6 +29,7 @@ func newTapRecoveryFixture(t *testing.T, tap *netlink.Tuntap) *tapRecoveryFixtur
 	bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: BridgeName, Index: 42}}
 	linkOps := &fakeLinkOperations{link: tap}
 	m := &InterfaceManager{
+		size:       1,
 		IpRange:    "10.88.0.1/16",
 		BridgeIp:   net.ParseIP("10.88.0.1"),
 		mask:       net.CIDRMask(16, 32),
@@ -38,7 +39,7 @@ func newTapRecoveryFixture(t *testing.T, tap *netlink.Tuntap) *tapRecoveryFixtur
 			return []net.Interface{{Name: tap.Attrs().Name, Index: tap.Attrs().Index}}, nil
 		},
 		listNetNS:  func() ([]os.DirEntry, error) { return nil, nil },
-		interfaces: util.New(""),
+		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
 	}
 	return &tapRecoveryFixture{manager: m, linkOps: linkOps, tapName: tap.Attrs().Name}
@@ -128,17 +129,17 @@ func TestRecoveryRepairsIdleOrphanMacAndBridgeDrift(t *testing.T) {
 }
 
 // TestAllocationRefreshKeepsLeaseAndExternalStringConsistent covers the
-// remaining ifindex-refresh path: a lease re-handed out by markUsing (no
+// remaining ifindex-refresh path: a lease re-handed out by AllocateFor (no
 // external consumer yet). The refreshed serialization is what gets stored
 // AND what the caller persists as the sandbox annotation, so records and
 // external holders can never diverge.
 func TestAllocationRefreshKeepsLeaseAndExternalStringConsistent(t *testing.T) {
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	// An idle lease whose device was externally recreated while idle (no
-	// consumer); markUsing is the post-pop validation Allocate runs.
+	// consumer); AllocateFor is the post-pop validation Allocate runs.
 	stale := activeLeaseWithIfindex(t, 7)
 
-	f.manager.interfaces.Push(stale)
+	f.manager.interfaces.Push(idleResource(stale))
 	handedOut, err := f.manager.AllocateFor("sbox-owner")
 	require.NoError(t, err)
 
@@ -163,7 +164,7 @@ func prepareTAPDiscard(t *testing.T, db store.DbStore) (*tapRecoveryFixture, str
 	f := newTapRecoveryFixture(t, convergedTap(t, 13))
 	m := f.manager
 	m.db, m.total = db, 1
-	m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
 	key, err := m.AllocateFor("sbox-tap")
 	require.NoError(t, err)
 	require.NoError(t, m.Deactivate(key))

@@ -165,7 +165,7 @@ func (h *sandboxService) allocateStartResource(ctx context.Context,
 		if h.networkMgr == nil {
 			return "", nil, fmt.Errorf("network manager not configured")
 		}
-		network, err := h.networkMgr.Prepare(runtimeName, sandboxID)
+		network, err := h.networkMgr.Prepare(ctx, runtimeName, sandboxID)
 		if err != nil {
 			return "", nil, err
 		}
@@ -202,7 +202,9 @@ func (h *sandboxService) releaseResources(resources sandbox.OccupiedResource, re
 			errs = append(errs, fmt.Errorf("release resource %s[%s] failed: %w", name, value, err))
 			continue
 		}
-		logrus.Infof("release resource %s[%s] success", name, value)
+		if name != config.ResourceNameInterface {
+			logrus.Infof("release resource %s[%s] success", name, value)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -220,6 +222,12 @@ func (h *sandboxService) releaseStartResource(resources sandbox.OccupiedResource
 	case config.ResourceNameInterface:
 		if h.networkMgr == nil {
 			return fmt.Errorf("network manager not configured")
+		}
+		if logrus.IsLevelEnabled(logrus.DebugLevel) {
+			start := time.Now()
+			defer func() {
+				logrus.WithFields(logrus.Fields{"sandbox_id": resources.ID, "network_release_us": time.Since(start).Microseconds()}).Debug("network lease release")
+			}()
 		}
 		return h.networkMgr.withLease(resources.ID, value, releaseNetwork)
 	default:
