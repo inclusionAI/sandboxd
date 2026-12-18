@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,16 +45,32 @@ func (h *sandboxService) startGuestPull() error {
 	mux.HandleFunc("POST /snapshot/prepare", h.guestPull)
 	mux.HandleFunc("GET /v2/", h.guestPull)
 	ctx, cancel := context.WithCancel(context.Background())
+	var active sync.RWMutex
 	server := &http.Server{
-		BaseContext:    func(net.Listener) context.Context { return ctx },
-		Handler:        mux,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active.RLock()
+			defer active.RUnlock()
+			if ctx.Err() != nil {
+				http.Error(w, "guest pull server closing", http.StatusServiceUnavailable)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		}),
 		ReadTimeout:    10 * time.Second,
 		IdleTimeout:    30 * time.Second,
 		MaxHeaderBytes: 8192,
 	}
 	h.stopGuestPull = func() {
 		cancel()
-		_ = server.Shutdown(context.Background())
+		grace, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := server.Shutdown(grace); err != nil {
+			_ = server.Close()
+			// Closing sockets unblocks writes, but mount rollback can still be running.
+			active.Lock()
+			active.Unlock()
+		}
 	}
 	go func() {
 		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
@@ -111,6 +128,8 @@ func (h *sandboxService) guestPull(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", media)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	if r.Method != http.MethodHead {
+		// Start the write budget after registry work, which can take minutes.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 		_, _ = w.Write(body)
 	}
 }
