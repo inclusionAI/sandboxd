@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -165,12 +166,62 @@ func (c *Client) FetchImageWithFallback(ctx context.Context, imageRef string, pr
 
 // Resolve metadata and backing images for the same native platform.
 func (c *Client) remoteOptions(ctx context.Context, proxy string) []remote.Option {
+	var tr http.RoundTripper = c.getOrCreateTransport(proxy)
+	// Bootstrap preparation already owns retries and their deadline.
+	if _, bootstrap := ctx.Value(rateLimitCancelKey{}).(context.CancelCauseFunc); !bootstrap {
+		tr = pullTransport{tr}
+	}
 	return []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithPlatform(v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}),
 		remote.WithAuthFromKeychain(c.keychain),
-		remote.WithTransport(c.getOrCreateTransport(proxy)),
+		remote.WithTransport(tr),
+		remote.WithRetryBackoff(remote.Backoff{Steps: 1}),
+		remote.WithRetryStatusCodes(),
 	}
+}
+
+// go-containerregistry sleeps through cancellation. Keep its three read
+// attempts and jitter, but let the pull deadline interrupt either wait.
+type pullTransport struct{ http.RoundTripper }
+
+func (t pullTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return t.RoundTripper.RoundTrip(req)
+	}
+	ctx := req.Context()
+	backoff := remote.Backoff{Duration: time.Second, Factor: 3, Jitter: 0.1, Steps: 2}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		resp, err := t.RoundTripper.RoundTrip(req)
+		if backoff.Steps == 0 || !retryPull(resp, err) {
+			return resp, err
+		}
+		if resp != nil {
+			resp.Body.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff.Step()):
+		}
+	}
+}
+
+func retryPull(resp *http.Response, err error) bool {
+	if err != nil {
+		temp, ok := err.(interface{ Temporary() bool })
+		return ok && temp.Temporary() && !errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+			errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed)
+	}
+	switch resp.StatusCode {
+	case 408, 499, 500, 502, 503, 504, 522:
+		return true
+	}
+	return false
 }
 
 // FetchImage fetches an image from the registry with authentication and optional proxy.
@@ -195,10 +246,6 @@ func (c *Client) FetchImage(ctx context.Context, imageRef string, proxyURL strin
 
 	stageStart = time.Now()
 	options := c.remoteOptions(ctx, proxyURL)
-	if _, ok := ctx.Value(rateLimitCancelKey{}).(context.CancelCauseFunc); ok {
-		// Bootstrap preparation owns retries and their deadline.
-		options = append(options, remote.WithRetryBackoff(remote.Backoff{Steps: 1}))
-	}
 	transportDuration := time.Since(stageStart)
 
 	stageStart = time.Now()
