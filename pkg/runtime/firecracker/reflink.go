@@ -15,11 +15,14 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"syscall"
+
+	"github.com/sirupsen/logrus"
 )
 
 // ioctlFICLONE clones an entire file into the destination file descriptor
@@ -122,4 +125,88 @@ func isReflinkUnsupported(err error) bool {
 		}
 	}
 	return false
+}
+
+// Only one restore may stream an overlay outside the VMM cgroup at once,
+// across both KVM backends. The destination is private staging storage,
+// so waiting for this permit never holds a sandbox recovery lock.
+var restoreOverlayCopies = make(chan struct{}, 1)
+
+func cloneRestoreOverlay(ctx context.Context, src, dst string, diskLimit uint64) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	info, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || uint64(info.Size()) > diskLimit {
+		return fmt.Errorf("expected regular overlay within disk budget %d, got %d bytes", diskLimit, info.Size())
+	}
+	target, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, target.Close())
+		if retErr != nil {
+			retErr = errors.Join(retErr, os.Remove(dst))
+		}
+	}()
+	if err := cloneFileIoctl(target, source); err != nil {
+		if !isReflinkUnsupported(err) {
+			return fmt.Errorf("reflink overlay: %w", err)
+		}
+		logrus.WithError(err).WithField("overlay_bytes", info.Size()).Info("firecracker restore falling back to bounded overlay copy")
+		select {
+		case restoreOverlayCopies <- struct{}{}:
+			defer func() { <-restoreOverlayCopies }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := copyRestoreOverlay(ctx, target, source, info.Size()); err != nil {
+			return err
+		}
+	}
+	// Reject growth or truncation even on a successful native clone.
+	for _, f := range []*os.File{source, target} {
+		after, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if after.Size() != info.Size() {
+			return errors.New("restore overlay size changed during clone")
+		}
+	}
+	return ctx.Err()
+}
+
+func copyRestoreOverlay(ctx context.Context, dst io.Writer, src io.Reader, remaining int64) error {
+	buf := make([]byte, 256<<10)
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := io.ReadFull(src, buf[:min(remaining, int64(len(buf)))])
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		written, err := dst.Write(buf[:n])
+		if err != nil {
+			return err
+		}
+		if written != n {
+			return io.ErrShortWrite
+		}
+		remaining -= int64(n)
+	}
+	return ctx.Err()
 }

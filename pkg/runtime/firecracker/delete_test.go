@@ -4,11 +4,17 @@
 package firecracker
 
 import (
+	"bytes"
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/inclusionAI/sandboxd/config"
@@ -126,4 +132,81 @@ func TestFirecrackerDeletePreservesSocketWithoutState(t *testing.T) {
 	require.ErrorContains(t, h.Delete(t.Context(), state.ID), "API socket exists but the state file is missing")
 	require.FileExists(t, state.APIPath)
 	require.FileExists(t, state.OverlayPath)
+}
+
+func TestShutdownGracePeriod(t *testing.T) {
+	for ms, want := range map[int]time.Duration{0: 2 * time.Second, 1: time.Millisecond, 50: 50 * time.Millisecond, 10000: 10 * time.Second} {
+		got, err := ShutdownGracePeriod(ms)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	for _, ms := range []int{-1, 10001} {
+		var cfg config.Config
+		cfg.RuntimeConfig.Firecracker.ShutdownGracePeriodMillis = ms
+		_, err := NewHandlerForRuntime(cfg, "", nil, config.RuntimeNameFirecracker)
+		require.ErrorContains(t, err, "shutdown_grace_period_ms")
+	}
+}
+
+func TestDeleteUsesConfiguredShutdownGrace(t *testing.T) {
+	h := newDeletionTestHandler(t.TempDir())
+	state := createStoppedFirecracker(t, h)
+	binary, err := filepath.EvalSymlinks("/bin/sh")
+	require.NoError(t, err)
+	h.binary = binary
+	h.shutdownGracePeriod = 60 * time.Millisecond
+	// Stand in for a VMM that will only exit on a signal.
+	cmd := exec.Command(binary, "-c", "read hold", "sh", "--api-sock", state.APIPath, "--id", state.ID)
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	state.PID = cmd.Process.Pid
+	state.Exited = false
+	state.Configured = true
+	h.instances[state.ID] = &firecrackerInstance{state: state, done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	started := time.Now()
+	require.NoError(t, h.Delete(ctx, state.ID))
+	require.GreaterOrEqual(t, time.Since(started), h.shutdownGracePeriod)
+}
+
+func TestCustomKernelArgsShutdownWarning(t *testing.T) {
+	var logs bytes.Buffer
+	logger := logrus.StandardLogger()
+	output, level, formatter := logger.Out, logger.GetLevel(), logger.Formatter
+	t.Cleanup(func() {
+		logger.SetOutput(output)
+		logger.SetLevel(level)
+		logger.SetFormatter(formatter)
+	})
+	logger.SetOutput(&logs)
+	logger.SetLevel(logrus.WarnLevel)
+	logger.SetFormatter(&logrus.TextFormatter{DisableColors: true, DisableTimestamp: true})
+	for _, tc := range []struct {
+		args    string
+		missing bool
+	}{
+		{"", false},
+		{config.DefaultFirecrackerKernelArgs, false},
+		{"console=ttyS0\treboot=k panic=1", false},
+		{"console=ttyS0", true},
+		{"console=ttyS0 reboot=keep", true},
+	} {
+		logs.Reset()
+		var cfg config.Config
+		cfg.RuntimeConfig.Firecracker.KernelArgs = tc.args
+		// Stop at a later validation step without requiring KVM.
+		cfg.RuntimeConfig.Firecracker.ShutdownGracePeriodMillis = -1
+		_, err := NewHandler(cfg, "", nil)
+		require.ErrorContains(t, err, "shutdown_grace_period_ms")
+		if runtime.GOARCH == "amd64" && tc.missing {
+			require.Contains(t, logs.String(), "level=warning")
+			require.Contains(t, logs.String(), "runtime="+config.RuntimeNameFirecracker)
+			require.Contains(t, logs.String(), "custom kernel_args omit reboot=k")
+		} else {
+			require.Empty(t, logs.String())
+		}
+	}
 }

@@ -15,6 +15,7 @@
 package cgroupmanager
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -264,6 +265,14 @@ func (f *fakeCgroupOps) prepareRoot(string, int64) error {
 	return nil
 }
 func (f *fakeCgroupOps) list(string) ([]string, error) { return nil, nil }
+func (f *fakeCgroupOps) verifyEmpty(string) error      { return nil }
+func (f *fakeCgroupOps) createFresh(_, name string, pids int64) (bool, error) {
+	r := &specs.LinuxResources{}
+	if pids > 0 {
+		r.Pids = &specs.LinuxPids{Limit: pids}
+	}
+	return true, f.create(name, r)
+}
 func (f *fakeCgroupOps) create(_ string, resources *specs.LinuxResources) error {
 	f.calls = append(f.calls, "create")
 	f.createdResources = resources
@@ -296,6 +305,7 @@ func (f *fakeCgroupOps) kill(string) error {
 	f.calls = append(f.calls, "kill")
 	return f.killErr
 }
+func (f *fakeCgroupOps) rollback(name string) error { return f.delete(name) }
 func (f *fakeCgroupOps) delete(string) error {
 	f.calls = append(f.calls, "delete")
 	return nil
@@ -313,6 +323,8 @@ func newFakeOOMWatcher() *fakeOOMWatcher {
 	return &fakeOOMWatcher{flags: make(map[string]bool)}
 }
 
+func (w *fakeOOMWatcher) healthy() bool              { return true }
+func (w *fakeOOMWatcher) AddFresh(name string) error { return w.Add(name) }
 func (w *fakeOOMWatcher) Add(name string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -372,14 +384,14 @@ func TestPrepareOnlyAppliesLeaseResources(t *testing.T) {
 	manager := &CgroupManager{
 		rootName: "/sandbox",
 		pidsMax:  64,
-		usingID:  cmap.New[struct{}](),
+		usingID:  cmap.New[Lease](),
 		idleID:   util.New(""),
 		cgroups:  cmap.New[struct{}](),
 		ops:      ops,
 		oom:      oom,
 	}
 	manager.cgroups.Set(name, struct{}{})
-	manager.usingID.Set(name, struct{}{})
+	manager.usingID.Set(name, Lease{OwnerID: "sbox-legacy"})
 	require.NoError(t, oom.Add(name))
 
 	require.NoError(t, manager.Prepare(name, &runtime.LinuxSandboxResources{
@@ -400,9 +412,10 @@ func TestRecycleOnlyReturnsActiveOwnedCgroups(t *testing.T) {
 	oom := newFakeOOMWatcher()
 	ops := &fakeCgroupOps{oom: oom}
 	manager := &CgroupManager{
+		db: store.NewMockStore(), max: 1,
 		rootName:  "/sandbox",
 		cacheSize: 1,
-		usingID:   cmap.New[struct{}](),
+		usingID:   cmap.New[Lease](),
 		idleID:    util.New(""),
 		cgroups:   cmap.New[struct{}](),
 		gcQueue:   util.New(""),
@@ -413,18 +426,18 @@ func TestRecycleOnlyReturnsActiveOwnedCgroups(t *testing.T) {
 	}
 	name := "/sandbox/lease"
 	manager.cgroups.Set(name, struct{}{})
-	manager.usingID.Set(name, struct{}{})
+	manager.usingID.Set(name, Lease{OwnerID: "sbox-legacy"})
 	require.NoError(t, oom.Add(name))
 
-	require.NoError(t, manager.Recycle("/sandbox/not-active"))
+	require.NoError(t, manager.RecycleLease("/sandbox/not-active", Lease{}))
 	assert.Empty(t, manager.idleID.List())
 
-	require.NoError(t, manager.Recycle(name))
+	require.NoError(t, manager.RecycleLease(name, Lease{OwnerID: "sbox-legacy"}))
 	assert.Equal(t, []string{name}, manager.idleID.List())
 	assert.Equal(t, []string{"kill", "reset"}, ops.calls)
 	assert.Equal(t, []string{"add:" + name, "reset:" + name}, oom.calls)
 
-	require.NoError(t, manager.Recycle(name))
+	require.NoError(t, manager.RecycleLease(name, Lease{OwnerID: "sbox-legacy"}))
 	assert.Equal(t, []string{name}, manager.idleID.List(), "duplicate recycle must not duplicate a cache entry")
 }
 
@@ -433,9 +446,10 @@ func TestRecycleDestroysCgroupWhenCleanupFails(t *testing.T) {
 	oom := newFakeOOMWatcher()
 	ops := &fakeCgroupOps{oom: oom, killErr: assert.AnError}
 	manager := &CgroupManager{
+		db: store.NewMockStore(), max: 1,
 		rootName:  "/sandbox",
 		cacheSize: 1,
-		usingID:   cmap.New[struct{}](),
+		usingID:   cmap.New[Lease](),
 		idleID:    util.New(""),
 		cgroups:   cmap.New[struct{}](),
 		gcQueue:   util.New(""),
@@ -445,10 +459,10 @@ func TestRecycleDestroysCgroupWhenCleanupFails(t *testing.T) {
 		total:     1,
 	}
 	manager.cgroups.Set(name, struct{}{})
-	manager.usingID.Set(name, struct{}{})
+	manager.usingID.Set(name, Lease{OwnerID: "sbox-legacy"})
 	require.NoError(t, oom.Add(name))
 
-	require.NoError(t, manager.Recycle(name))
+	require.NoError(t, manager.RecycleLease(name, Lease{OwnerID: "sbox-legacy"}))
 	assert.Empty(t, manager.idleID.List())
 	assert.False(t, manager.cgroups.Has(name))
 	assert.Equal(t, []string{name}, manager.gcQueue.List())
@@ -462,9 +476,10 @@ func TestRecycleDestroysCleanCgroupWhenCacheIsFull(t *testing.T) {
 	oom := newFakeOOMWatcher()
 	ops := &fakeCgroupOps{oom: oom}
 	manager := &CgroupManager{
+		db: store.NewMockStore(), max: 1,
 		rootName:  "/sandbox",
 		cacheSize: 0,
-		usingID:   cmap.New[struct{}](),
+		usingID:   cmap.New[Lease](),
 		idleID:    util.New(""),
 		cgroups:   cmap.New[struct{}](),
 		gcQueue:   util.New(""),
@@ -474,10 +489,10 @@ func TestRecycleDestroysCleanCgroupWhenCacheIsFull(t *testing.T) {
 		total:     1,
 	}
 	manager.cgroups.Set(name, struct{}{})
-	manager.usingID.Set(name, struct{}{})
+	manager.usingID.Set(name, Lease{OwnerID: "sbox-legacy"})
 	require.NoError(t, oom.Add(name))
 
-	require.NoError(t, manager.Recycle(name))
+	require.NoError(t, manager.RecycleLease(name, Lease{OwnerID: "sbox-legacy"}))
 	assert.Empty(t, manager.idleID.List())
 	assert.Equal(t, []string{name}, manager.gcQueue.List())
 	assert.Zero(t, manager.total)
@@ -500,7 +515,8 @@ func TestDoCreateCarriesPidsLimitIntoOps(t *testing.T) {
 		oom:       oom,
 	}
 
-	id, err := manager.doCreate()
+	manager.rootName = "/sandbox"
+	id, err := manager.build(context.Background(), &AllocationStats{})
 	require.NoError(t, err)
 	assert.NotEmpty(t, id)
 	assert.Equal(t, []string{"create"}, ops.calls)
@@ -512,7 +528,10 @@ func TestDoCreateCarriesPidsLimitIntoOps(t *testing.T) {
 }
 
 func TestCgroupResourcesDefaultsToUnlimitedPids(t *testing.T) {
-	assert.Nil(t, (&CgroupManager{}).cgroupResources().Pids)
+	ops := &fakeCgroupOps{}
+	_, err := ops.createFresh("/sandbox", "/sandbox/a", 0)
+	require.NoError(t, err)
+	assert.Nil(t, ops.createdResources.Pids)
 }
 
 func TestV2ResetAndStats(t *testing.T) {
@@ -897,10 +916,10 @@ func TestSaveStatePreservesActiveLeasesWithoutStopping(t *testing.T) {
 	db := store.NewMockStore()
 	ops, watcher := &fakeCgroupOps{}, newFakeOOMWatcher()
 	c := &CgroupManager{
-		db: db, usingID: cmap.New[struct{}](), ops: ops, oom: watcher,
+		db: db, usingID: cmap.New[Lease](), ops: ops, oom: watcher,
 		stopCh: make(chan struct{}),
 	}
-	c.usingID.Set("/sandbox/live", struct{}{})
+	c.usingID.Set("/sandbox/live", Lease{})
 	c.storeDirty.Store(true)
 	require.NoError(t, c.SaveState())
 	requireSavedCgroupIDs(t, db, "/sandbox/live")
@@ -920,8 +939,8 @@ func TestSaveStateWriteFailureRemainsRetryable(t *testing.T) {
 	db := store.NewMockStore()
 	wantErr := errors.New("write unavailable")
 	failing := &saveStateStore{DbStore: db, write: func(string, []byte) error { return wantErr }}
-	c := &CgroupManager{db: failing, usingID: cmap.New[struct{}]()}
-	c.usingID.Set("/sandbox/live", struct{}{})
+	c := &CgroupManager{db: failing, usingID: cmap.New[Lease]()}
+	c.usingID.Set("/sandbox/live", Lease{})
 	require.ErrorIs(t, c.SaveState(), wantErr)
 	assert.True(t, c.storeDirty.Load(), "periodic persistence must retry a failed explicit save")
 	assert.True(t, c.usingID.Has("/sandbox/live"))
@@ -944,8 +963,8 @@ func TestSaveStateWaitsForOlderSnapshotBeforeSavingNewLease(t *testing.T) {
 		}
 		return db.StoreRaw(key, data)
 	}}
-	c := &CgroupManager{db: blocking, usingID: cmap.New[struct{}]()}
-	c.usingID.Set("/sandbox/old", struct{}{})
+	c := &CgroupManager{db: blocking, usingID: cmap.New[Lease]()}
+	c.usingID.Set("/sandbox/old", Lease{})
 	oldDone := make(chan error, 1)
 	go func() { oldDone <- c.store() }() // a periodic save with an old snapshot
 	select {
@@ -953,7 +972,7 @@ func TestSaveStateWaitsForOlderSnapshotBeforeSavingNewLease(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("old save did not reach the store")
 	}
-	c.usingID.Set("/sandbox/new", struct{}{})
+	c.usingID.Set("/sandbox/new", Lease{})
 	c.storeDirty.Store(true)
 	var saveErr error
 	saved := make(chan struct{})
@@ -978,4 +997,53 @@ func TestSaveStateWaitsForOlderSnapshotBeforeSavingNewLease(t *testing.T) {
 	}
 	requireSavedCgroupIDs(t, db, "/sandbox/old", "/sandbox/new")
 	assert.True(t, c.storeDirty.Load())
+}
+
+// The server integration case drives real Delete and cgroup v2. This
+// unprivileged counterpart also detects transient resets hidden by a
+// subsequent Prepare, and covers a new checkout by the same sandbox ID.
+func TestPartialDeleteRetryCannotDrainNewCheckout(t *testing.T) {
+	const name = "/sandbox/shared"
+	for _, owner := range []string{"sbox-b", "sbox-a"} {
+		t.Run(owner, func(t *testing.T) {
+			oom := newFakeOOMWatcher()
+			ops := &fakeCgroupOps{oom: oom}
+			c := &CgroupManager{db: store.NewMockStore(), rootName: "/sandbox", max: 1, total: 1, cacheSize: 1, usingID: cmap.New[Lease](), idleID: util.New(""), cgroups: cmap.New[struct{}](), ops: ops, oom: oom}
+			c.cgroups.Set(name, struct{}{})
+			c.idleID.Push(name)
+			require.NoError(t, oom.Add(name))
+			path, a, err := c.AllocateFor("sbox-a")
+			require.NoError(t, err)
+			require.NoError(t, c.RecycleLease(path, a))
+			retry := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				<-retry
+				done <- errors.Join(c.KillLease(path, a), c.RecycleLease(path, a))
+			}()
+			other, b, err := c.AllocateFor(owner)
+			require.NoError(t, err)
+			require.Equal(t, path, other)
+			require.Greater(t, b.Serial, a.Serial)
+			require.NoError(t, c.Prepare(path, &runtime.LinuxSandboxResources{MemoryLimitInBytes: 137 << 20}))
+			oom.trigger(path)
+			close(retry)
+			require.NoError(t, <-done)
+			require.NoError(t, c.RecycleLease(path, Lease{OwnerID: owner}))
+			current, ok := c.usingID.Get(path)
+			require.True(t, ok)
+			require.Equal(t, b, current)
+			require.Empty(t, c.idleID.List())
+			require.Equal(t, []string{"kill", "reset", "update"}, ops.calls)
+			require.Equal(t, []string{"add:" + name, "reset:" + name}, oom.calls)
+			killed, err := c.OOMKilled(name)
+			require.NoError(t, err)
+			require.True(t, killed)
+			require.NoError(t, c.RecycleLease(path, b))
+			require.NoError(t, c.RecycleLease(path, b))
+			require.False(t, c.usingID.Has(path))
+			require.Equal(t, []string{name}, c.idleID.List())
+			require.Equal(t, []string{"kill", "reset", "update", "kill", "reset"}, ops.calls)
+		})
+	}
 }

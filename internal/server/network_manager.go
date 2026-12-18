@@ -34,8 +34,19 @@ type dnatRule struct {
 	SandboxID  string
 }
 
+type endpointPool interface {
+	AllocateFor(string) (string, error)
+	AllocateEphemeral(string) (string, error)
+	Recycle(string) error
+	Deactivate(string) error
+	Release(string) error
+	ReleaseAfterRuncDelete(string) error
+	Discard(string) error
+}
+
 type networkManager struct {
-	iface           *networkmanager.InterfaceManager
+	iface           endpointPool
+	legacyOwners    map[string]string
 	natBackend      string
 	enableLocalDNAT bool
 
@@ -63,12 +74,15 @@ func newNetworkManager(
 	natBackend string,
 	enableLocalDNAT bool,
 ) *networkManager {
-	return &networkManager{
-		iface:           iface,
+	m := &networkManager{
 		natBackend:      natBackend,
 		enableLocalDNAT: enableLocalDNAT,
 		dnatRules:       make(map[string][]*dnatRule),
 	}
+	if iface != nil {
+		m.iface = iface
+	}
+	return m
 }
 
 func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwork, error) {
@@ -80,7 +94,7 @@ func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwor
 	if runtimeName == config.RuntimeNameRunc {
 		resource, err = m.iface.AllocateEphemeral(sandboxID)
 	} else {
-		resource, err = m.iface.Allocate()
+		resource, err = m.iface.AllocateFor(sandboxID)
 	}
 	if err != nil {
 		return nil, err
@@ -98,34 +112,28 @@ func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwor
 	}, nil
 }
 
-func (m *networkManager) Deactivate(resource string) error {
+// The key is immutable. The pool tests exact membership under leaseMu
+// before touching the link, namespace or IP. Pre-upgrade keys have no
+// token and must have a unique owner in the startup bundle inventory.
+func (m *networkManager) withLease(owner, resource string, action func(endpointPool, string) error) error {
 	if resource == "" {
 		return nil
 	}
 	if m.iface == nil {
 		return fmt.Errorf("interface manager not configured")
 	}
-	return m.iface.Deactivate(resource)
-}
-
-func (m *networkManager) Release(resource string) error {
-	if resource == "" {
+	lease, err := networkmanager.NewNetResource(resource)
+	if err != nil {
+		return err
+	}
+	current := lease.OwnerID
+	if lease.LeaseID == "" {
+		current = m.legacyOwners[resource]
+	}
+	if owner == "" || current != owner {
 		return nil
 	}
-	if m.iface == nil {
-		return fmt.Errorf("interface manager not configured")
-	}
-	return m.iface.Release(resource)
-}
-
-func (m *networkManager) Discard(resource string) error {
-	if resource == "" {
-		return nil
-	}
-	if m.iface == nil {
-		return fmt.Errorf("interface manager not configured")
-	}
-	return m.iface.Discard(resource)
+	return action(m.iface, resource)
 }
 
 func (m *networkManager) setupDnatRules(sandboxID string, ports []string, targetIP string) error {

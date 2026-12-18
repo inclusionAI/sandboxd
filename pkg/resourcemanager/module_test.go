@@ -18,10 +18,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -677,4 +679,33 @@ func TestRefreshOnceProviderStalePublishesZeroCapacity(t *testing.T) {
 	assert.Equal(t, int64(120<<30), memBytes,
 		"provider recovery did not republish real capacity")
 	assert.True(t, m.Healthy())
+}
+
+func TestTransientMemoryConcurrentRestoreCapacity(t *testing.T) {
+	const capacity = 24 << 30
+	const launch = 32 << 20
+	m := &Module{availMem: capacity}
+	m.lastRefresh.Store(time.Now().UnixNano())
+	var wg sync.WaitGroup
+	held := make([]func(), 100)
+	for i := range held {
+		wg.Go(func() {
+			var ok bool
+			held[i], ok = m.ReserveTransientMemory(fmt.Sprintf("restore-%d", i), launch)
+			assert.True(t, ok)
+		})
+	}
+	wg.Wait()
+	_, available := m.Capacity()
+	require.Equal(t, int64(capacity-len(held)*launch), available)
+	_, ok := m.ReserveTransientMemory("restore-1", launch)
+	require.False(t, ok)
+	_, ok = m.ReserveTransientMemory("too-large", available+1)
+	require.False(t, ok)
+	for _, release := range held {
+		wg.Go(release)
+	}
+	wg.Wait()
+	_, available = m.Capacity()
+	require.Equal(t, int64(capacity), available)
 }

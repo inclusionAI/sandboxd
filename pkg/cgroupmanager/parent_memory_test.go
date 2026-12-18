@@ -212,3 +212,27 @@ func TestReadParentMemoryRejectsInvalidSecondMaxRead(t *testing.T) {
 		})
 	}
 }
+
+func TestReadMemoryLimitReadsOnlyOwnedV2Limit(t *testing.T) {
+	manager, root := parentMemoryFixture(t)
+	child := filepath.Join(manager.rootName, "child")
+	require.NoError(t, os.Mkdir(filepath.Join(root, "child"), 0755))
+	file := filepath.Join(root, "child", "memory.max")
+	_, err := manager.ReadMemoryLimit(child)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	for value, want := range map[string]int64{"max\n": 0, "1140850688\n": 1140850688, "4096": 4096} {
+		writeTestFile(t, file, value)
+		got, err := manager.ReadMemoryLimit(child)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	for _, name := range []string{manager.rootName, child + "/../child", "/other/child"} {
+		_, err := manager.ReadMemoryLimit(name)
+		require.Error(t, err)
+	}
+	for _, value := range []string{"", "0", "-1", "bad", "9223372036854775808"} {
+		writeTestFile(t, file, value)
+		_, err := manager.ReadMemoryLimit(child)
+		require.Error(t, err)
+	}
+}

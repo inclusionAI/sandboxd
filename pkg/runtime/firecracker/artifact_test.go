@@ -19,8 +19,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/stretchr/testify/require"
 )
 
 func writeArtifactComponent(t *testing.T, path string, size int) {
@@ -90,7 +95,7 @@ func TestPrepareCheckpointV2FullDiscoversMemorySize(t *testing.T) {
 	if manifest.MemorySize != 96<<10 {
 		t.Fatalf("manifest memory size %d, want %d", manifest.MemorySize, 96<<10)
 	}
-	if _, err := openFirecrackerCheckpoint(dir); err != nil {
+	if _, err := openFirecrackerCheckpoint(t.Context(), dir); err != nil {
 		t.Fatalf("open sealed full checkpoint: %v", err)
 	}
 }
@@ -173,7 +178,7 @@ func TestFinalizeCheckpointV2ManifestIsSealedOnce(t *testing.T) {
 func TestOpenCheckpointSniffsLayouts(t *testing.T) {
 	dir := t.TempDir()
 
-	if _, err := openFirecrackerCheckpoint(dir); err == nil {
+	if _, err := openFirecrackerCheckpoint(t.Context(), dir); err == nil {
 		t.Fatal("opened an empty checkpoint directory")
 	}
 
@@ -182,7 +187,7 @@ func TestOpenCheckpointSniffsLayouts(t *testing.T) {
 		t.Fatalf("create v1 dir: %v", err)
 	}
 	writeArtifactComponent(t, filepath.Join(archiveDir, checkpointImageName), 4096)
-	artifact, err := openFirecrackerCheckpoint(archiveDir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), archiveDir)
 	if err != nil {
 		t.Fatalf("open v1 checkpoint: %v", err)
 	}
@@ -209,7 +214,7 @@ func TestOpenCheckpointV2AndVerifyDigests(t *testing.T) {
 		t.Fatalf("finalize v2 checkpoint: %v", err)
 	}
 
-	artifact, err := openFirecrackerCheckpoint(dir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open v2 checkpoint: %v", err)
 	}
@@ -269,7 +274,7 @@ func TestVerifyCheckpointDigestsMemoized(t *testing.T) {
 	); err != nil {
 		t.Fatalf("finalize v2 checkpoint: %v", err)
 	}
-	artifact, err := openFirecrackerCheckpoint(dir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open v2 checkpoint: %v", err)
 	}
@@ -334,7 +339,7 @@ func TestOpenCheckpointV2RejectsBadManifests(t *testing.T) {
 			); err != nil {
 				t.Fatalf("write manifest fixture: %v", err)
 			}
-			if _, err := openFirecrackerCheckpoint(dir); err == nil {
+			if _, err := openFirecrackerCheckpoint(t.Context(), dir); err == nil {
 				t.Fatal("opened a checkpoint directory with an invalid manifest")
 			}
 		})
@@ -357,7 +362,7 @@ func TestOpenCheckpointV2RejectsMissingComponent(t *testing.T) {
 	if err := os.Remove(files.State); err != nil {
 		t.Fatalf("remove vmstate component: %v", err)
 	}
-	if _, err := openFirecrackerCheckpoint(dir); err == nil {
+	if _, err := openFirecrackerCheckpoint(t.Context(), dir); err == nil {
 		t.Fatal("opened a v2 checkpoint with a missing component")
 	}
 }
@@ -382,7 +387,7 @@ func TestFinalizeCheckpointV2SkipsLargeComponentDigests(t *testing.T) {
 		t.Fatal("Full generation lost the vmstate digest")
 	}
 	// A manifest without an overlay digest must still open and verify.
-	artifact, err := openFirecrackerCheckpoint(dir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open Full v2 checkpoint: %v", err)
 	}
@@ -412,7 +417,7 @@ func TestCheckpointV2CarriesVirtioFSState(t *testing.T) {
 	if _, recorded := manifest.Digests[firecrackerCheckpointVirtioFSName]; !recorded {
 		t.Fatal("virtio-fs state digest was not recorded")
 	}
-	artifact, err := openFirecrackerCheckpoint(dir)
+	artifact, err := openFirecrackerCheckpoint(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open virtio-fs checkpoint: %v", err)
 	}
@@ -451,4 +456,139 @@ func TestFinalizeCheckpointV2RejectsVirtioFSMismatch(t *testing.T) {
 	); err == nil {
 		t.Fatal("sealed a virtio-fs manifest without device state")
 	}
+}
+
+func TestCheckpointDigestsConcurrentReaders(t *testing.T) {
+	var cache checkpointDigestCache
+	const paths = 8
+	const readers = 16
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan string, paths*readers)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	hash := func(ctx context.Context, name, path string) (string, error) {
+		calls.Add(1)
+		started <- path
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-release:
+			return digestFirecrackerCheckpointComponent(ctx, name, path)
+		}
+	}
+	results := make(chan error, paths*readers)
+	for range paths {
+		path := filepath.Join(t.TempDir(), "state")
+		writeArtifactComponent(t, path, 4096)
+		for range readers {
+			go func() {
+				_, err := cache.componentDigest(ctx, "state", path, hash)
+				results <- err
+			}()
+		}
+	}
+	seen := map[string]bool{}
+	for range paths {
+		select {
+		case path := <-started:
+			require.False(t, seen[path])
+			seen[path] = true
+		case <-ctx.Done():
+			t.Fatal("different files failed to hash in parallel")
+		}
+	}
+	close(release)
+	for range paths * readers {
+		require.NoError(t, <-results)
+	}
+	require.Equal(t, int32(paths), calls.Load())
+	require.Empty(t, cache.pending)
+}
+
+func TestCheckpointDigestCancellation(t *testing.T) {
+	var cache checkpointDigestCache
+	path := filepath.Join(t.TempDir(), "state")
+	writeArtifactComponent(t, path, 4096)
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := cache.componentDigest(ctx, "state", path, func(ctx context.Context, _, _ string) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		})
+		result <- err
+	}()
+	<-started
+	waiter, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer stop()
+	_, err := cache.componentDigest(waiter, "state", path, digestFirecrackerCheckpointComponent)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	require.Empty(t, cache.entries)
+	_, err = cache.componentDigest(t.Context(), "state", path, digestFirecrackerCheckpointComponent)
+	require.NoError(t, err)
+	_, err = cache.componentDigest(ctx, "state", path, digestFirecrackerCheckpointComponent)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPrivateFileRestoreEligibility(t *testing.T) {
+	h := stackFixture(t)
+	cfg := runtimecore.StartConfig{CgroupPath: "/test", Resources: &runtime.LinuxSandboxResources{MemoryLimitInBytes: 1 << 30}}
+	m := &firecrackerCheckpointManifest{MemorySize: 1 << 30, Compat: &firecrackerCheckpointCompat{Backend: KvmBackendHardware}}
+	a := &firecrackerCheckpointArtifact{Layout: firecrackerCheckpointLayoutV2Directory, Manifest: m}
+	require.Empty(t, h.privateFileFallback(a, cfg))
+	h.sealedHelper, h.sealedReadonlyScratch = "/helper", "/ro"
+	require.Empty(t, h.privateFileFallback(a, cfg))
+	m.VirtioFS = true
+	require.NotEmpty(t, h.privateFileFallback(a, cfg))
+	m.VirtioFS = false
+	h.sealedHelper, h.sealedReadonlyScratch = "", ""
+	h.kvmBackend = KvmBackendPVM
+	require.NotEmpty(t, h.privateFileFallback(a, cfg))
+	m.Compat.Backend = KvmBackendPVM
+	require.Empty(t, h.privateFileFallback(a, cfg))
+	for _, backend := range []string{"", "unknown"} {
+		h.kvmBackend, m.Compat.Backend = backend, backend
+		require.NotEmpty(t, h.privateFileFallback(a, cfg))
+	}
+	h.kvmBackend, m.Compat.Backend = KvmBackendHardware, KvmBackendHardware
+	require.NotEmpty(t, h.privateFileFallback(&firecrackerCheckpointArtifact{Layout: firecrackerCheckpointLayoutV1Archive}, cfg))
+	m.Compat = nil
+	require.NotEmpty(t, h.privateFileFallback(a, cfg))
+	m.Compat = &firecrackerCheckpointCompat{Backend: KvmBackendHardware}
+	m.MemorySize *= 2
+	require.NotEmpty(t, h.privateFileFallback(a, cfg))
+	m.MemorySize /= 2
+	cfg.DisableCgroup = true
+	require.NotEmpty(t, h.privateFileFallback(a, cfg))
+	cfg.DisableCgroup = false
+	cfg.Resources = nil
+	require.NotEmpty(t, h.privateFileFallback(a, cfg))
+}
+
+func TestPrivateFileRestoreAdmissionUsesOpenedManifest(t *testing.T) {
+	h := stackFixture(t)
+	cfg := runtimecore.StartConfig{ID: "test", CheckpointDir: t.TempDir(), CgroupPath: "/test", Resources: &runtime.LinuxSandboxResources{MemoryLimitInBytes: 1 << 20}}
+	files := sealArtifactFixture(t, cfg.CheckpointDir)
+	require.NoError(t, os.Truncate(files.Memory, 1<<20))
+	compat, err := h.buildCheckpointCompat(1, false)
+	require.NoError(t, err)
+	require.NoError(t, finalizeFirecrackerCheckpointV2(context.Background(), files, &firecrackerCheckpointManifest{
+		SnapshotType: firecrackerSnapshotTypeFull, MemorySize: 1 << 20, Compat: compat,
+	}))
+	err = h.RestoreWithMemoryAdmission(context.Background(), cfg, func(reason string, restore func() error) error {
+		require.Empty(t, reason)
+		release, err := h.recovery.Acquire(t.Context(), cfg.ID)
+		require.NoError(t, err)
+		release()
+		require.NoError(t, os.Remove(filepath.Join(cfg.CheckpointDir, firecrackerCheckpointManifestName)))
+		return restore()
+	})
+	// Reached the normal target validation without reopening the manifest.
+	require.ErrorContains(t, err, "cached TAP")
 }

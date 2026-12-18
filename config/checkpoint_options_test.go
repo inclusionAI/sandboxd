@@ -15,14 +15,19 @@ func TestCheckpointOptionsDefaultOff(t *testing.T) {
 	cfg := DefaultConfig()
 	require.False(t, cfg.RuntimeConfig.Runsc.CheckpointDirectIO)
 	require.False(t, cfg.RuntimeConfig.Runsc.BackgroundRestore)
+	require.Zero(t, cfg.RuntimeConfig.Runsc.RestoreMapUnit)
 	require.False(t, cfg.RuntimeConfig.CheckpointSync.SyncOutput)
 	mode, err := NormalizeRunscCheckpointMode(cfg.RuntimeConfig.Runsc.CheckpointMode)
 	require.NoError(t, err)
 	require.Equal(t, "full", mode)
+	memoryMode, err := NormalizeRunscMemoryCASMode(cfg.RuntimeConfig.Runsc.MemoryCASMode)
+	require.NoError(t, err)
+	require.Equal(t, "off", memoryMode)
+	require.False(t, cfg.RuntimeConfig.Runsc.MemoryDirtyTracking)
 }
 
 func TestCheckpointOptionsTOML(t *testing.T) {
-	for _, mode := range []string{"full", "reflink"} {
+	for _, mode := range []string{"full", "reflink", "incremental"} {
 		for _, background := range []bool{false, true} {
 			for _, syncOutput := range []bool{false, true} {
 				t.Run(fmt.Sprintf("mode=%s/background=%t/sync=%t", mode, background, syncOutput), func(t *testing.T) {
@@ -36,6 +41,13 @@ func TestCheckpointOptionsTOML(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestRunscRestoreMapUnitTOML(t *testing.T) {
+	cfg := DefaultConfig()
+	require.NoError(t, toml.Unmarshal([]byte("[plugin.runtime.runsc]\nlazy_demand_only=true\nrestore_map_unit=65536\n"), &cfg))
+	require.Equal(t, uint64(65536), cfg.RuntimeConfig.Runsc.RestoreMapUnit)
+	require.True(t, cfg.RuntimeConfig.Runsc.LazyDemandOnly)
 }
 
 func TestRunscCheckpointDirectIOTOML(t *testing.T) {

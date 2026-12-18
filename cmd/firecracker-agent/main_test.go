@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -787,5 +788,35 @@ func TestCheckpointClockFailureKeepsHandoffBlocked(t *testing.T) {
 		if err == nil {
 			t.Fatalf("invalid timestamp %d accepted", stamp)
 		}
+	}
+}
+
+func TestShutdownGuest(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		resetErr, powerErr error
+		want               []int
+	}{
+		{"reset", nil, nil, []int{unix.LINUX_REBOOT_CMD_RESTART}},
+		{"fallback", unix.EINVAL, nil, []int{unix.LINUX_REBOOT_CMD_RESTART, unix.LINUX_REBOOT_CMD_POWER_OFF}},
+		{"both fail", unix.EINVAL, unix.EPERM, []int{unix.LINUX_REBOOT_CMD_RESTART, unix.LINUX_REBOOT_CMD_POWER_OFF}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []int
+			syncs := 0
+			err := shutdownGuest(func() { syncs++ }, func(cmd int) error {
+				if syncs != 1 {
+					t.Fatalf("sync count before reboot = %d", syncs)
+				}
+				calls = append(calls, cmd)
+				if cmd == unix.LINUX_REBOOT_CMD_RESTART {
+					return tc.resetErr
+				}
+				return tc.powerErr
+			})
+			if !slices.Equal(calls, tc.want) || err != tc.powerErr || syncs != 1 {
+				t.Fatalf("sync=%d calls=%v error=%v", syncs, calls, err)
+			}
+		})
 	}
 }

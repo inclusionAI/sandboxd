@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -32,6 +34,8 @@ import (
 const (
 	firecrackerCheckpointManifestName = "manifest.json"
 	firecrackerCheckpointVersion2     = 2
+	// Typical v2 manifests are under 1 KiB. Leave room for future metadata.
+	maxManifestBytes = 1 << 20
 )
 
 // Snapshot types recorded in a v2 manifest; the strings match the Firecracker
@@ -40,6 +44,7 @@ const (
 	firecrackerSnapshotTypeFull        = "Full"
 	firecrackerSnapshotTypeIncremental = "Incremental"
 	firecrackerSnapshotTypeSoftDirty   = "SoftDirty"
+	firecrackerSnapshotTypeDiff        = "Diff"
 )
 
 // firecrackerCheckpointCompat pins the software stack a checkpoint was
@@ -244,6 +249,9 @@ func finalizeFirecrackerCheckpointV2(
 	if err != nil {
 		return fmt.Errorf("encode Firecracker checkpoint manifest: %w", err)
 	}
+	if len(encoded)+1 > maxManifestBytes {
+		return fmt.Errorf("Firecracker checkpoint manifest exceeds %d bytes", maxManifestBytes)
+	}
 	onDisk, err := os.OpenFile(
 		manifestPath,
 		os.O_CREATE|os.O_EXCL|os.O_WRONLY,
@@ -266,7 +274,10 @@ func finalizeFirecrackerCheckpointV2(
 // openFirecrackerCheckpoint inspects a caller-owned checkpoint directory and
 // reports its layout: v1 single-file archives keep working unchanged, v2
 // directories must carry a well-formed manifest and all components.
-func openFirecrackerCheckpoint(dir string) (*firecrackerCheckpointArtifact, error) {
+func openFirecrackerCheckpoint(ctx context.Context, dir string) (*firecrackerCheckpointArtifact, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	imageInfo, err := os.Lstat(filepath.Join(dir, checkpointImageName))
 	if err == nil {
 		if !imageInfo.Mode().IsRegular() || imageInfo.Mode()&os.ModeSymlink != 0 {
@@ -279,7 +290,7 @@ func openFirecrackerCheckpoint(dir string) (*firecrackerCheckpointArtifact, erro
 		return nil, fmt.Errorf("inspect Firecracker checkpoint directory: %w", err)
 	}
 
-	manifest, err := readFirecrackerCheckpointManifest(dir)
+	manifest, err := readFirecrackerCheckpointManifest(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -327,17 +338,57 @@ func openFirecrackerCheckpoint(dir string) (*firecrackerCheckpointArtifact, erro
 	return artifact, nil
 }
 
-// readFirecrackerCheckpointManifest parses and validates the manifest of a v2
-// checkpoint directory.
-func readFirecrackerCheckpointManifest(dir string) (*firecrackerCheckpointManifest, error) {
+// Bound concurrent JSON allocations independently of the configured pool.
+// Release before waiting on other permits or a sandbox recovery lock.
+var manifestReaders = make(chan struct{}, 4)
+
+func readFirecrackerCheckpointManifest(ctx context.Context, dir string) (*firecrackerCheckpointManifest, error) {
+	select {
+	case manifestReaders <- struct{}{}:
+		defer func() { <-manifestReaders }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	path := filepath.Join(dir, firecrackerCheckpointManifestName)
-	encoded, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open Firecracker checkpoint manifest: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat Firecracker checkpoint manifest: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxManifestBytes {
+		return nil, fmt.Errorf("Firecracker checkpoint manifest must be a regular file of at most %d bytes", maxManifestBytes)
+	}
+	return decodeCheckpointManifest(ctx, f)
+}
+
+func decodeCheckpointManifest(ctx context.Context, r io.Reader) (*firecrackerCheckpointManifest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The same inode can still grow after fstat.
+	encoded, err := io.ReadAll(io.LimitReader(r, maxManifestBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read Firecracker checkpoint manifest: %w", err)
+	}
+	if len(encoded) > maxManifestBytes {
+		return nil, fmt.Errorf("Firecracker checkpoint manifest exceeds %d bytes", maxManifestBytes)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var manifest firecrackerCheckpointManifest
 	if err := json.Unmarshal(encoded, &manifest); err != nil {
 		return nil, fmt.Errorf("decode Firecracker checkpoint manifest: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if manifest.Version != firecrackerCheckpointVersion2 {
 		return nil, fmt.Errorf(
@@ -346,7 +397,7 @@ func readFirecrackerCheckpointManifest(dir string) (*firecrackerCheckpointManife
 		)
 	}
 	switch manifest.SnapshotType {
-	case firecrackerSnapshotTypeFull,
+	case firecrackerSnapshotTypeDiff, firecrackerSnapshotTypeFull,
 		firecrackerSnapshotTypeIncremental,
 		firecrackerSnapshotTypeSoftDirty:
 	default:
@@ -411,6 +462,7 @@ type cachedCheckpointDigest struct {
 type checkpointDigestCache struct {
 	mu      sync.Mutex
 	entries map[string]cachedCheckpointDigest
+	pending map[string]chan struct{}
 	// hashes counts component hashes performed; it exists so tests can
 	// observe cache hits without timing.
 	hashes int
@@ -426,31 +478,14 @@ func (cache *checkpointDigestCache) verifyFirecrackerCheckpointDigests(
 	ctx context.Context,
 	artifact *firecrackerCheckpointArtifact,
 ) error {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
 	for _, component := range firecrackerCheckpointComponents(artifact.Files) {
 		expected, recorded := artifact.Manifest.Digests[component.name]
 		if !recorded || expected == "" {
 			continue
 		}
-		info, err := os.Lstat(component.path)
+		digest, err := cache.componentDigest(ctx, component.name, component.path, digestFirecrackerCheckpointComponent)
 		if err != nil {
-			return fmt.Errorf(
-				"inspect Firecracker checkpoint component %s: %w",
-				component.name, err,
-			)
-		}
-		digest, cached := cache.lookup(component.path, info)
-		if !cached {
-			digest, err = digestFirecrackerCheckpointComponent(
-				ctx,
-				component.name,
-				component.path,
-			)
-			if err != nil {
-				return err
-			}
-			cache.remember(component.path, info, digest)
+			return err
 		}
 		if digest != expected {
 			return fmt.Errorf(
@@ -460,6 +495,57 @@ func (cache *checkpointDigestCache) verifyFirecrackerCheckpointDigests(
 		}
 	}
 	return nil
+}
+
+// componentDigest elects one reader per path. Waiters recheck file identity
+// after wakeup and can retry if the reader's own context was canceled.
+// Never hold the cache mutex over filesystem calls, including remote stat.
+func (cache *checkpointDigestCache) componentDigest(ctx context.Context, name, path string, hash func(context.Context, string, string) (string, error)) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", fmt.Errorf("inspect Firecracker checkpoint component %s: %w", name, err)
+		}
+		cache.mu.Lock()
+		if digest, ok := cache.lookup(path, info); ok {
+			cache.mu.Unlock()
+			return digest, ctx.Err()
+		}
+		if done := cache.pending[path]; done != nil {
+			cache.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-done:
+				continue
+			}
+		}
+		if cache.pending == nil {
+			cache.pending = make(map[string]chan struct{})
+		}
+		done := make(chan struct{})
+		cache.pending[path] = done
+		cache.mu.Unlock()
+
+		started := time.Now()
+		digest, err := hash(ctx, name, path)
+		elapsed := time.Since(started)
+		cache.mu.Lock()
+		if err == nil {
+			cache.remember(path, info, digest)
+		}
+		delete(cache.pending, path)
+		close(done)
+		cache.mu.Unlock()
+		if err != nil {
+			return "", err
+		}
+		logrus.WithFields(logrus.Fields{"component": name, "bytes": info.Size(), "started_unix_ns": started.UnixNano(), "elapsed_ns": elapsed.Nanoseconds()}).Info("firecracker checkpoint component hashed")
+		return digest, ctx.Err()
+	}
 }
 
 func (cache *checkpointDigestCache) lookup(

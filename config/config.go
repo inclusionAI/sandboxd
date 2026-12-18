@@ -19,6 +19,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
@@ -221,15 +222,43 @@ type RunscConfig struct {
 	// ExtraArgs supplies operator-owned runsc flags. Nil preserves --net-raw;
 	// an explicitly empty list disables that default.
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
-	// CheckpointMode selects full page serialization (the default) or reflink
-	// snapshots of writable filestores. Reflink requires a matching runsc bundle
-	// and a shared reflink-capable filesystem for live and saved filestores.
+	// CheckpointMode selects full (default), reflink, or incremental root filestore publication.
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
+	// CheckpointRWRoot and CheckpointRORoot optionally pair the publication
+	// and independent read-only views of one incremental checkpoint tree.
+	CheckpointRWRoot string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
+	CheckpointRORoot string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
 	// CheckpointDirectIO uses direct I/O for uncompressed checkpoint pages.
 	CheckpointDirectIO bool `toml:"checkpoint_direct_io" json:"checkpointDirectIO"`
 	// BackgroundRestore lets runsc load remaining memory pages after restore
 	// returns. False preserves synchronous loading.
 	BackgroundRestore bool `toml:"background_restore" json:"backgroundRestore"`
+	// LazyDemandOnly disables eager background page prefetching during restore
+	// so cold memory pages are only faulted on demand. Implies BackgroundRestore.
+	LazyDemandOnly bool `toml:"lazy_demand_only" json:"lazyDemandOnly"`
+	// RestoreMapUnit bounds asynchronous restore mappings in bytes. Zero
+	// leaves runsc's demand or prefetch default unchanged.
+	RestoreMapUnit uint64 `toml:"restore_map_unit" json:"restoreMapUnit"`
+	// ExcludeCommittedZeroPages passes --exclude-committed-zero-pages to runsc
+	// checkpoint to omit committed all-zero pages from pages.img.
+	ExcludeCommittedZeroPages bool `toml:"exclude_committed_zero_pages" json:"excludeCommittedZeroPages"`
+	// CASPoolDir is the absolute shared directory storing tenant-scoped immutable
+	// CAS page packs (under tenants/<tenant_hash>/packs/).
+	CASPoolDir string `toml:"cas_pool_dir" json:"casPoolDir"`
+	// MemoryDirtyTracking captures changed application pages for incremental checkpoints.
+	MemoryDirtyTracking bool `toml:"memory_dirty_tracking" json:"memoryDirtyTracking"`
+	// MemoryCASMode selects off (default) or tenant_cas for 4 KiB page-level
+	// deduplication into CASPoolDir.
+	MemoryCASMode string `toml:"memory_cas_mode" json:"memoryCASMode"`
+	// MemoryCASCompression selects lz4 (default) or none for CAS page packs.
+	MemoryCASCompression string `toml:"memory_cas_compression" json:"memoryCASCompression"`
+	// MaxPacksPerSnapshot bounds how many immutable packs a single snapshot may
+	// reference before compacting older low-utilization packs (default 16).
+	MaxPacksPerSnapshot int `toml:"max_packs_per_snapshot" json:"maxPacksPerSnapshot"`
+	// FilestoreFormat selects complete (default, composed filestore-0) or
+	// cas-indexed (immutable tenant CAS extent packs under rwfs_packs/ + filestore_index.bin,
+	// eliminating JuiceFS chunk compaction write amplification).
+	FilestoreFormat string `toml:"filestore_format" json:"filestoreFormat"`
 }
 
 // CheckpointSyncConfig controls the final filesystem persistence barrier.
@@ -256,6 +285,17 @@ type RuncConfig struct {
 
 // FirecrackerConfig contains immutable guest boot artifacts and VM defaults.
 type FirecrackerConfig struct {
+	// ShutdownGracePeriodMillis controls the wait after requesting guest
+	// shutdown, before escalating to host signals. Zero preserves 2000ms;
+	// explicit positive values are 1..10000ms.
+	ShutdownGracePeriodMillis int `toml:"shutdown_grace_period_ms" json:"shutdownGracePeriodMs"`
+	// SealedCheckpointHelper and SealedCheckpointScratch enable sealed disk generations
+	// on restore with the matching runtime helper and a private shared directory.
+	SealedCheckpointHelper  string `toml:"sealed_checkpoint_helper" json:"sealedCheckpointHelper"`
+	SealedCheckpointScratch string `toml:"sealed_checkpoint_scratch" json:"sealedCheckpointScratch"`
+	// SealedCheckpointReadonlyScratch is the same scratch directory on a read-only mount.
+	SealedCheckpointReadonlyScratch string `toml:"sealed_checkpoint_readonly_scratch" json:"sealedCheckpointReadonlyScratch"`
+
 	// WritableIOEngine selects Sync, Async, SyncDirect, or AsyncDirect for
 	// the private ext4 disk. Direct engines require a compatible VMM.
 	// The host must provide STATX_DIOALIGN for direct engines and io_uring
@@ -292,8 +332,30 @@ type FirecrackerConfig struct {
 	VirtioFSDPath string `toml:"virtiofsd_path" json:"virtiofsdPath"`
 }
 
+// FirecrackerRestoreAuto scales private file restores independently while
+// keeping other restores in the checkpoint pool.
+const FirecrackerRestoreAuto = -1
+const FirecrackerRestoreLegacy = "legacy"
+const FirecrackerRestorePrivateFile = "private_file"
+
 type ResourceConfig struct {
+	// FirecrackerCheckpointConcurrency bounds checkpoints and any restores
+	// sharing their pool. Zero keeps one permit.
+	FirecrackerCheckpointConcurrency int `toml:"firecracker_checkpoint_concurrency" json:"firecrackerCheckpointConcurrency"`
+	// Omission or zero shares the checkpoint pool. Values 1..1024 bound all
+	// restores independently. -1 takes min(GOMAXPROCS,128) at first use,
+	// with a checkpoint permit also required for conservative restores.
+	FirecrackerRestoreConcurrency int `toml:"firecracker_restore_concurrency" json:"firecrackerRestoreConcurrency"`
+	// Legacy (default) reserves max(512 MiB, 1.5 times the host limit).
+	// private_file opts eligible v2 File mappings into the 32 MiB estimate
+	// independently of concurrency. Operators must budget resident working sets.
+	FirecrackerRestoreMemoryMode string `toml:"firecracker_restore_memory_mode" json:"firecrackerRestoreMemoryMode"`
+
 	MaxInstanceNum int `toml:"max_instance_num" json:"maxInstanceNum"`
+	// FirecrackerCheckpointMemoryMaxBytes optionally caps native snapshot
+	// cgroup charges on cgroup v2. Zero retains an existing scoped limit or
+	// preserves the historical shared group when no scoped group exists.
+	FirecrackerCheckpointMemoryMaxBytes int64 `toml:"firecracker_checkpoint_memory_max_bytes" json:"firecrackerCheckpointMemoryMaxBytes"`
 
 	// MemoryLimit optionally budgets and caps the sandbox parent on cgroup v2.
 	MemoryLimit MemoryLimitConfig `toml:"memory_limit" json:"memoryLimit"`
@@ -312,14 +374,49 @@ type ResourceConfig struct {
 
 	// CgroupRootName is the path of cgroup. Default is sandbox.
 	CgroupRootName string `toml:"cgroup_root_name" json:"cgroupRootName"`
-	// CgroupCacheSize is the size of cgroup cache. Default is same as max_instance_num.
+	// CgroupCacheSize limits idle children. Zero disables the manager.
 	CgroupCacheSize int `toml:"cgroup_cache_size" json:"cgroupCacheSize"`
+	// Zero selects automatic creation concurrency. A nil prewarm target
+	// inherits the effective cache size. Refilling is opt-in.
+	CgroupCreateConcurrency  int  `toml:"cgroup_create_concurrency" json:"cgroupCreateConcurrency"`
+	CgroupPrewarmSize        *int `toml:"cgroup_prewarm_size" json:"cgroupPrewarmSize,omitempty"`
+	CgroupRefillLowWatermark int  `toml:"cgroup_refill_low_watermark" json:"cgroupRefillLowWatermark"`
 	// PidsMax bounds host tasks (processes and threads), including runtime
 	// helpers, in each sandbox cgroup. It is not a guest process count.
 	// Zero leaves the kernel default of unlimited processes unchanged.
 	PidsMax int64 `toml:"pids_max" json:"pidsMax"`
 	// InterfaceCacheSize is the size of interface cache. Default is same as max_instance_num.
 	InterfaceCacheSize int `toml:"interface_cache_size" json:"interfaceCacheSize"`
+}
+
+// CgroupPool resolves both default and decoded configurations against
+// the same admission limit. Preserve nil vs explicit zero across decoding.
+func (r ResourceConfig) CgroupPool(limit int, unified bool) (workers, prewarm int, err error) {
+	if limit <= 0 {
+		return 0, 0, fmt.Errorf("invalid cgroup pool limit %d", limit)
+	}
+	high := min(limit, max(0, r.CgroupCacheSize))
+	workers = r.CgroupCreateConcurrency
+	if workers < 0 || workers > 32 {
+		return 0, 0, fmt.Errorf("cgroup_create_concurrency must be in 0..32")
+	}
+	if workers == 0 {
+		workers = min(8, max(1, runtime.GOMAXPROCS(0)))
+	}
+	if !unified {
+		workers = 1
+	}
+	prewarm = high
+	if n := r.CgroupPrewarmSize; n != nil {
+		if *n < 0 || *n > r.CgroupCacheSize {
+			return 0, 0, fmt.Errorf("cgroup_prewarm_size must be between zero and cgroup_cache_size")
+		}
+		prewarm = min(high, *n)
+	}
+	if n := r.CgroupRefillLowWatermark; n < 0 || n > high {
+		return 0, 0, fmt.Errorf("cgroup_refill_low_watermark must be in 0..%d", high)
+	}
+	return min(limit, workers), prewarm, nil
 }
 
 // MemoryLimitConfig reserves a deployment-selected total outside the sandbox
@@ -382,13 +479,49 @@ func NormalizeRunscPlatform(value string) (string, error) {
 
 // NormalizeRunscCheckpointMode validates the node-owned checkpoint policy.
 func NormalizeRunscCheckpointMode(value string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(value)) {
+	switch mode := strings.ToLower(strings.TrimSpace(value)); mode {
 	case "", "full":
 		return "full", nil
-	case "reflink":
-		return "reflink", nil
+	case "reflink", "incremental":
+		return mode, nil
 	default:
-		return "", fmt.Errorf("runsc checkpoint_mode must be full or reflink, got %q", value)
+		return "", fmt.Errorf("runsc checkpoint_mode must be full, reflink, or incremental, got %q", value)
+	}
+}
+
+// NormalizeRunscMemoryCASMode validates the memory CAS deduplication mode.
+func NormalizeRunscMemoryCASMode(value string) (string, error) {
+	switch mode := strings.ToLower(strings.TrimSpace(value)); mode {
+	case "", "off":
+		return "off", nil
+	case "tenant_cas":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("runsc memory_cas_mode must be off or tenant_cas, got %q", value)
+	}
+}
+
+// NormalizeRunscMemoryCASCompression validates the CAS pack compression mode.
+func NormalizeRunscMemoryCASCompression(value string) (string, error) {
+	switch comp := strings.ToLower(strings.TrimSpace(value)); comp {
+	case "", "lz4":
+		return "lz4", nil
+	case "none":
+		return comp, nil
+	default:
+		return "", fmt.Errorf("runsc memory_cas_compression must be lz4 or none, got %q", value)
+	}
+}
+
+// NormalizeRunscFilestoreFormat validates the RWFS checkpoint publication format.
+func NormalizeRunscFilestoreFormat(value string) (string, error) {
+	switch format := strings.ToLower(strings.TrimSpace(value)); format {
+	case "", "complete":
+		return "complete", nil
+	case "cas-indexed":
+		return format, nil
+	default:
+		return "", fmt.Errorf("runsc filestore_format must be complete or cas-indexed, got %q", value)
 	}
 }
 
@@ -493,11 +626,12 @@ func DefaultConfig() Config {
 				LoopDeviceDir:            DefaultLoopDeviceDir,
 			},
 			ResourceConfig: ResourceConfig{
-				MaxInstanceNum:     DefaultMaxSandboxNum,
-				CPULimitMode:       CPULimitModeQuota,
-				CgroupRootName:     DefaultCgroupRoot,
-				CgroupCacheSize:    DefaultMaxSandboxNum,
-				InterfaceCacheSize: DefaultMaxSandboxNum,
+				FirecrackerRestoreMemoryMode: FirecrackerRestoreLegacy,
+				MaxInstanceNum:               DefaultMaxSandboxNum,
+				CPULimitMode:                 CPULimitModeQuota,
+				CgroupRootName:               DefaultCgroupRoot,
+				CgroupCacheSize:              DefaultMaxSandboxNum,
+				InterfaceCacheSize:           DefaultMaxSandboxNum,
 			},
 		},
 		RootDir:  DefaultSandboxRootDir,

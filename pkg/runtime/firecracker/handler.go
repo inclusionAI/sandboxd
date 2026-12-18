@@ -73,6 +73,7 @@ var (
 )
 
 type firecrackerPersistedState struct {
+	Sealed      bool                      `json:"sealed,omitempty"`
 	ID          string                    `json:"id"`
 	PID         int                       `json:"pid"`
 	BundlePath  string                    `json:"bundle_path"`
@@ -221,22 +222,29 @@ func (instance *firecrackerInstance) withActiveArtifacts(action func() error) er
 
 // Handler manages the Firecracker microVM lifecycle.
 type Handler struct {
-	writableIOEngine  string
-	writableCacheType string
-	binary            string
-	sandboxRoot       string
-	storageRoot       string
-	runtimeRoot       string
-	kernelPath        string
-	initrdPath        string
-	kernelArgs        string
-	kvmDevice         string
-	defaultVCPUs      uint32
-	defaultMem        uint32
-	defaultDisk       uint64
-	ociLoader         runtimecore.OciLoader
-	virtiofsdPath     string
-	virtioFSEnabled   bool
+	shutdownGracePeriod time.Duration
+	checkpointCgroup    string
+	checkpointMemoryMax int64
+
+	sealedHelper          string
+	sealedScratch         string
+	sealedReadonlyScratch string
+	writableIOEngine      string
+	writableCacheType     string
+	binary                string
+	sandboxRoot           string
+	storageRoot           string
+	runtimeRoot           string
+	kernelPath            string
+	initrdPath            string
+	kernelArgs            string
+	kvmDevice             string
+	defaultVCPUs          uint32
+	defaultMem            uint32
+	defaultDisk           uint64
+	ociLoader             runtimecore.OciLoader
+	virtiofsdPath         string
+	virtioFSEnabled       bool
 
 	mu        sync.RWMutex
 	instances map[string]*firecrackerInstance
@@ -356,6 +364,17 @@ func NewHandler(
 	return NewHandlerForRuntime(cfg, binary, loader, config.RuntimeNameFirecracker)
 }
 
+// ShutdownGracePeriod validates the runtime setting and resolves its zero default.
+func ShutdownGracePeriod(ms int) (time.Duration, error) {
+	if ms < 0 || ms > 10000 {
+		return 0, fmt.Errorf("shutdown_grace_period_ms must be between 0 and 10000, got %d", ms)
+	}
+	if ms == 0 {
+		return firecrackerShutdownTimeout, nil
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
 // NewHandlerForRuntime initializes the explicitly selected Firecracker variant.
 func NewHandlerForRuntime(
 	cfg config.Config,
@@ -386,6 +405,17 @@ func NewHandlerForRuntime(
 		)
 	}
 	applyFirecrackerDefaults(&firecrackerConfig)
+	if args := firecrackerConfig.KernelArgs; runtime.GOARCH == "amd64" &&
+		args != config.DefaultFirecrackerKernelArgs && !slices.Contains(strings.Fields(args), "reboot=k") {
+		logrus.WithField("runtime", runtimeName).Warn("custom kernel_args omit reboot=k, guest shutdown may require host intervention")
+	}
+	grace, err := ShutdownGracePeriod(firecrackerConfig.ShutdownGracePeriodMillis)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSealedConfig(firecrackerConfig, runtimeName); err != nil {
+		return nil, err
+	}
 	if err := validateFirecrackerWritablePolicy(firecrackerConfig); err != nil {
 		return nil, err
 	}
@@ -439,10 +469,14 @@ func NewHandlerForRuntime(
 		}
 	}
 	handler := &Handler{
+		shutdownGracePeriod:    grace,
 		binary:                 binary,
 		sandboxRoot:            sandboxRoot,
 		storageRoot:            storageRoot,
 		runtimeRoot:            firecrackerproto.HostRuntimeRoot,
+		sealedHelper:           firecrackerConfig.SealedCheckpointHelper,
+		sealedScratch:          firecrackerConfig.SealedCheckpointScratch,
+		sealedReadonlyScratch:  firecrackerConfig.SealedCheckpointReadonlyScratch,
 		writableIOEngine:       firecrackerConfig.WritableIOEngine,
 		writableCacheType:      firecrackerConfig.WritableCacheType,
 		kernelPath:             firecrackerConfig.KernelImagePath,
@@ -544,6 +578,12 @@ func NewHandlerForRuntime(
 			)
 		}
 	}
+	checkpointGroup, checkpointMax, err := configureCheckpointMemory(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("configure Firecracker checkpoint memory: %w", err)
+	}
+	handler.checkpointCgroup = checkpointGroup
+	handler.checkpointMemoryMax = checkpointMax
 	if _, err := handler.recoverInstances(context.Background()); err != nil {
 		logrus.WithError(err).Warnf("%s: initial inventory unavailable", handler.runtimeName)
 	}
@@ -832,6 +872,7 @@ func (handler *Handler) Start(
 		"--api-sock", apiPath,
 		"--id", startConfig.ID,
 	)
+	command.Env = sealedVMMEnv(false)
 	command.Dir = stateDir
 	command.Stdout = stdout
 	command.Stderr = stderr
@@ -1152,12 +1193,19 @@ func (handler *Handler) Delete(ctx context.Context, sandboxID string) error {
 			logrus.Debugf("firecracker: guest shutdown %s: %v", sandboxID, err)
 		}
 	}
-	if err := handler.stopVMM(ctx, instance, firecrackerShutdownTimeout); err != nil {
+	started := time.Now()
+	if err := handler.stopVMM(ctx, instance, handler.shutdownGracePeriod); err != nil {
 		return err
 	}
+	logrus.WithFields(logrus.Fields{"sandbox_id": sandboxID, "grace_ms": handler.shutdownGracePeriod.Milliseconds(), "elapsed_us": time.Since(started).Microseconds()}).Info("firecracker delete VMM stopped")
 	instance.markDeleting()
 	if err := cleanupFirecrackerVirtioFS(state.VirtioFS, handler.virtiofsdPath); err != nil {
 		return err
+	}
+	if state.Sealed {
+		if err := handler.cleanSealedScratch(filepath.Dir(state.OverlayPath)); err != nil {
+			return err
+		}
 	}
 	// Both external directories can be cleaned independently. A retry,
 	// including after restart, still needs the validated instance record.

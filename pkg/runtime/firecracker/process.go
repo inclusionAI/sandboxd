@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 )
 
@@ -104,6 +106,7 @@ func (p processIdentity) stop(ctx context.Context, grace time.Duration) error {
 		if err := p.waitForExit(ctx, 0, grace); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return err
 		}
+		logrus.WithFields(logrus.Fields{"pid": p.pid, "grace_ms": grace.Milliseconds()}).Warn("firecracker shutdown grace expired before SIGTERM")
 	}
 	if err := p.waitForExit(ctx, syscall.SIGTERM, 500*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		return err

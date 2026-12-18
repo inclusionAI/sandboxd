@@ -22,8 +22,8 @@ import (
 
 const (
 	// Keep a small amount of host-only headroom for the Firecracker process
-	// without changing guest-visible memory. Checkpoint and restore reserve
-	// their larger, short-lived host requirement separately.
+	// without changing guest-visible memory. Private file restores on
+	// cgroup v2 keep this limit throughout the lifetime of the VMM.
 	firecrackerHostMemoryOverheadBytes = int64(64 * 1024 * 1024)
 )
 

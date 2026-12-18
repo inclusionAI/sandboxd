@@ -40,18 +40,19 @@ var _ runtimecore.CheckpointRestoreCapabilitiesProvider = &Handler{}
 var _ runtimecore.SandboxDefaultsProvider = &Handler{}
 
 const (
-	ImageName                  = "rootfs.img"
-	SplitSeparator             = "__.__"
-	checkpointImageName        = "checkpoint.img"
-	runscRestoreCleanupTimeout = 20 * time.Second
-	checkpointHandoffPath      = "/proc/gvisor/checkpoint"
-	restoreEnvPath             = "/proc/gvisor/spec_environ"
+	ImageName             = "rootfs.img"
+	SplitSeparator        = "__.__"
+	checkpointImageName   = "checkpoint.img"
+	runscCleanupTimeout   = 20 * time.Second
+	checkpointHandoffPath = "/proc/gvisor/checkpoint"
+	restoreEnvPath        = "/proc/gvisor/spec_environ"
 )
 
 // Handler manages the runsc sandbox lifecycle.
 type Handler struct {
-	runsc     runscClient
-	ociLoader runtimecore.OciLoader
+	checkpointRoots checkpointRoots
+	runsc           runscClient
+	ociLoader       runtimecore.OciLoader
 
 	rootfsOverlayTmpfsSize string
 	filestoreDir           string
@@ -81,8 +82,38 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
 	}
+	memoryCASMode, err := config.NormalizeRunscMemoryCASMode(cfg.RuntimeConfig.Runsc.MemoryCASMode)
+	if err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	memoryCASCompression, err := config.NormalizeRunscMemoryCASCompression(cfg.RuntimeConfig.Runsc.MemoryCASCompression)
+	if err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	filestoreFormat, err := config.NormalizeRunscFilestoreFormat(cfg.RuntimeConfig.Runsc.FilestoreFormat)
+	if err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	if (memoryCASMode == "tenant_cas" || filestoreFormat == "cas-indexed") && !filepath.IsAbs(cfg.RuntimeConfig.Runsc.CASPoolDir) {
+		return nil, fmt.Errorf("configure runsc: tenant_cas / cas-indexed requires absolute cas_pool_dir")
+	}
+	if cfg.RuntimeConfig.Runsc.MemoryDirtyTracking && (platform != config.RunscPlatformSystrap || checkpointMode != "incremental" || (memoryCASMode == "off" && filestoreFormat != "complete")) {
+		return nil, fmt.Errorf("memory_dirty_tracking requires systrap and incremental checkpoints; non-CAS tracked memory requires complete filestores")
+	}
+	rw, ro := cfg.RuntimeConfig.Runsc.CheckpointRWRoot, cfg.RuntimeConfig.Runsc.CheckpointRORoot
+	if (rw != "" || ro != "") && (checkpointMode != "incremental" || memoryCASMode != "off" || filestoreFormat != "complete") {
+		return nil, fmt.Errorf("configure runsc: checkpoint roots require incremental checkpoints, complete filestores and memory_cas_mode=off")
+	}
+	roots, err := newCheckpointRoots(rw, ro)
+	if err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	maxPacks := cfg.RuntimeConfig.Runsc.MaxPacksPerSnapshot
+	if maxPacks < 0 || maxPacks > 128 {
+		return nil, fmt.Errorf("configure runsc: max_packs_per_snapshot must be in 0..128, got %d", maxPacks)
+	}
 	root := cfg.RootDir
-	if err := validateExtraArgs(cfg.RuntimeConfig.Runsc.ExtraArgs); err != nil {
+	if err := validateCreateFlags(cfg.RuntimeConfig.Runsc.ExtraArgs, cfg.RuntimeConfig.Runsc.RestoreMapUnit); err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
 	}
 	runscRoot := filepath.Join(root, config.RuntimeNameRunsc)
@@ -99,17 +130,33 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		return nil, fmt.Errorf("initialize EROFS loop manager: %w", err)
 	}
 
+	if err := recoverGenerationCaches(cfg.RuntimeConfig.FilestoreDir); err != nil {
+		logrus.WithError(err).Warn("could not scan runsc incremental caches at startup")
+	}
+
 	return &Handler{
+		checkpointRoots: roots,
 		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:           platform,
-			FilestoreDir:       cfg.RuntimeConfig.FilestoreDir,
-			OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:       runscLogPath,
-			IgnoreCgroups:      cfg.DisableCgroup,
-			CheckpointDirectIO: cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:  cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			ReflinkFilestores:  checkpointMode == "reflink",
+			checkpointRoots:           roots,
+			ExtraArgs:                 cfg.RuntimeConfig.Runsc.ExtraArgs,
+			Platform:                  platform,
+			FilestoreDir:              cfg.RuntimeConfig.FilestoreDir,
+			OverlayTmpfsSize:          cfg.RuntimeConfig.OverlayTmpfsSize,
+			DebugLogPath:              runscLogPath,
+			IgnoreCgroups:             cfg.DisableCgroup,
+			CheckpointDirectIO:        cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+			BackgroundRestore:         cfg.RuntimeConfig.Runsc.BackgroundRestore,
+			ReflinkFilestores:         checkpointMode == "reflink",
+			IncrementalFilestores:     checkpointMode == "incremental",
+			CASPoolDir:                cfg.RuntimeConfig.Runsc.CASPoolDir,
+			RestoreMapUnit:            cfg.RuntimeConfig.Runsc.RestoreMapUnit,
+			LazyDemandOnly:            cfg.RuntimeConfig.Runsc.LazyDemandOnly,
+			ExcludeCommittedZeroPages: cfg.RuntimeConfig.Runsc.ExcludeCommittedZeroPages,
+			MemoryDirtyTracking:       cfg.RuntimeConfig.Runsc.MemoryDirtyTracking,
+			MemoryCASMode:             memoryCASMode,
+			MemoryCASCompression:      memoryCASCompression,
+			MaxPacksPerSnapshot:       maxPacks,
+			FilestoreFormat:           filestoreFormat,
 		}),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
@@ -207,6 +254,7 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 	}
 	start := time.Now()
 	if err := r.runsc.Create(ctx, startArgs); err != nil {
+		r.cleanupOnFailure(ctx, traceID.String(), config.ID, "runsc create failed")
 		if cleanupNVProxyRootfs != nil {
 			return errors.Join(err, cleanupNVProxyRootfs())
 		}
@@ -236,7 +284,7 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 		return fmt.Errorf("prepare hosts checkpoint materials: %w", err)
 	}
 	if err := r.runsc.Checkpoint(
-		ctx,
+		withCheckpointTenant(ctx, config.TenantID),
 		config.ID,
 		config.Directory,
 		config.Compress,
@@ -282,9 +330,22 @@ func (r *Handler) Restore(
 	if err != nil {
 		return err
 	}
-	adoptDir, err := filestoreRestoreDirectory(config.CheckpointDir)
+	readDir, err := r.checkpointRoots.restoreDir(config.CheckpointDir)
 	if err != nil {
-		return fmt.Errorf("validate runsc checkpoint filestores: %w", err)
+		return fmt.Errorf("resolve runsc checkpoint read view: %w", err)
+	}
+	isCASFilestore, err := isFilestoreCASCheckpoint(readDir)
+	if err != nil {
+		return fmt.Errorf("inspect runsc CAS filestore: %w", err)
+	}
+	var adoptDir, filestoreCASOrigin string
+	if isCASFilestore {
+		filestoreCASOrigin = filepath.Join(readDir, filestoreDirectoryName)
+	} else {
+		adoptDir, err = filestoreRestoreDirectory(readDir)
+		if err != nil {
+			return fmt.Errorf("validate runsc checkpoint filestores: %w", err)
+		}
 	}
 	if managedFilestores && adoptDir == "" {
 		return fmt.Errorf("managed file-backed tmpfs restore requires filestore artifacts")
@@ -341,7 +402,7 @@ func (r *Handler) Restore(
 	cleanupFailure := func() error {
 		cleanupCtx, cancel := context.WithTimeout(
 			context.Background(),
-			runscRestoreCleanupTimeout,
+			runscCleanupTimeout,
 		)
 		defer cancel()
 		cleanupErr := r.runsc.Delete(cleanupCtx, config.ID, true)
@@ -367,6 +428,8 @@ func (r *Handler) Restore(
 		RootOverlay:        rootOverlay,
 		SeededRootfs:       privateManagedHosts(managedHosts),
 		FilestoreAdoptDir:  adoptDir,
+		FilestoreCASOrigin: filestoreCASOrigin,
+		TenantID:           config.TenantID,
 		Network: NetworkConfig{
 			Interface:   config.Network.Interface,
 			LinkAddress: config.Network.GuestHardwareAddr(),
@@ -379,9 +442,15 @@ func (r *Handler) Restore(
 	if err := r.runsc.Create(ctx, startArgs); err != nil {
 		return errors.Join(err, cleanupFailure())
 	}
-	imagePath := filepath.Join(config.CheckpointDir, checkpointImageName)
+	imagePath := filepath.Join(readDir, checkpointImageName)
 	if err := r.runsc.Restore(ctx, startArgs, imagePath); err != nil {
 		return errors.Join(err, cleanupFailure())
+	}
+	if underRoot(readDir, r.checkpointRoots.ro) {
+		logrus.WithFields(logrus.Fields{
+			"sandbox_id": config.ID, "checkpoint_dir": config.CheckpointDir,
+			"read_dir": readDir, "filestore_adopt_dir": adoptDir,
+		}).Info("restored runsc checkpoint through read-only client")
 	}
 	logrus.WithField(trace.ContextKeyTraceId, traceID).Debugf(
 		"call runsc create/restore, args: %+v, cost: %v",
@@ -456,7 +525,10 @@ func (r *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 
 func (r *Handler) cleanupOnFailure(ctx context.Context, traceID, sandboxID, msg string) {
 	logrus.WithField(trace.ContextKeyTraceId, traceID).Debugf("%s", msg)
-	if err := r.runsc.Delete(ctx, sandboxID, true); err != nil {
+	// A detached sentry can survive cancellation of the Start RPC.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runscCleanupTimeout)
+	defer cancel()
+	if err := r.runsc.Delete(cleanupCtx, sandboxID, true); err != nil {
 		logrus.WithField(trace.ContextKeyTraceId, traceID).Warnf(
 			"cleanup runsc sandbox %s after failure: %v", sandboxID, err,
 		)
