@@ -97,7 +97,12 @@ func setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, r
 		return "", fmt.Errorf("inspect network namespace %s: %w", path, err)
 	}
 
-	peer, err := netlink.LinkByName(resource.Interface.Name)
+	host, err := netlink.NewHandle(unix.NETLINK_ROUTE)
+	if err != nil {
+		return "", err
+	}
+	defer host.Close()
+	peer, err := host.LinkByName(resource.Interface.Name)
 	if err != nil {
 		return "", fmt.Errorf("find ephemeral peer veth %s: %w", resource.Interface.Name, err)
 	}
@@ -111,14 +116,19 @@ func setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, r
 	keepNamespace := false
 	defer func() {
 		if !keepNamespace {
-			retErr = errors.Join(retErr, deleteEphemeralNetNS(path))
+			retErr = rollbackError(retErr, (&InterfaceManager{}).deleteLeasedNamespace(&NetResource{NetNSPath: path, NetNSInode: resource.NetNSInode}))
 		}
 	}()
 
-	if err := netlink.LinkSetDown(peer); err != nil {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(namespace), &stat); err != nil {
+		return "", fmt.Errorf("identify created network namespace: %w", err)
+	}
+	resource.NetNSInode = stat.Ino
+	if err := host.LinkSetDown(peer); err != nil {
 		return "", fmt.Errorf("set ephemeral peer veth down: %w", err)
 	}
-	if err := netlink.LinkSetNsFd(peer, int(namespace)); err != nil {
+	if err := host.LinkSetNsFd(peer, int(namespace)); err != nil {
 		return "", fmt.Errorf("move ephemeral peer veth into netns: %w", err)
 	}
 
@@ -161,33 +171,41 @@ func setupEphemeralNetwork(sandboxID string, resource *NetResource) (_ string, r
 		return "", fmt.Errorf("configure ephemeral default route: %w", err)
 	}
 
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(namespace), &stat); err != nil {
-		return "", fmt.Errorf("identify created network namespace: %w", err)
-	}
-	resource.NetNSInode = stat.Ino
 	keepNamespace = true
 	return path, nil
 }
 
 func createNamedNetNS(name string) (netns.NsHandle, error) {
-	goruntime.LockOSThread()
-	defer goruntime.UnlockOSThread()
-	original, err := netns.Get()
-	if err != nil {
-		return netns.None(), fmt.Errorf("open current network namespace: %w", err)
+	// NewNamed can fail after unshare. A goroutine that cannot restore
+	// its namespace exits still locked, retiring the contaminated thread.
+	done := make(chan struct{})
+	ns := netns.None()
+	var createErr, restoreErr error
+	go func() {
+		defer close(done)
+		goruntime.LockOSThread()
+		original, err := netns.Get()
+		if err != nil {
+			goruntime.UnlockOSThread()
+			createErr = err
+			return
+		}
+		defer original.Close()
+		ns, createErr = netns.NewNamed(name)
+		restoreErr = netns.Set(original)
+		if restoreErr == nil {
+			goruntime.UnlockOSThread()
+		}
+	}()
+	<-done
+	if createErr != nil {
+		return netns.None(), fmt.Errorf("create named network namespace %s: %w", name, errors.Join(createErr, restoreErr))
 	}
-	defer original.Close()
-	namespace, err := netns.NewNamed(name)
-	if err != nil {
-		return netns.None(), fmt.Errorf("create named network namespace %s: %w", name, err)
+	if restoreErr != nil {
+		_ = ns.Close()
+		return netns.None(), rollbackError(fmt.Errorf("restore current network namespace: %w", restoreErr), netns.DeleteNamed(name))
 	}
-	if err := netns.Set(original); err != nil {
-		_ = namespace.Close()
-		_ = netns.DeleteNamed(name)
-		return netns.None(), fmt.Errorf("restore current network namespace: %w", err)
-	}
-	return namespace, nil
+	return ns, nil
 }
 
 func (m *InterfaceManager) namespaceInode(path string) (uint64, error) {

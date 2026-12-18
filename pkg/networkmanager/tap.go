@@ -77,68 +77,68 @@ func interfaceFromLink(link netlink.Link) *net.Interface {
 	}
 }
 
-func (m *InterfaceManager) createTapDevice(ip string) (netlink.Link, error) {
-	parsedIP := net.ParseIP(ip)
-	if parsedIP.To4() == nil {
-		return nil, fmt.Errorf("create TAP requires IPv4, got %q", ip)
+// The nonpersistent FD owns the entire partial create. A failed exclusive
+// attach cannot confer ownership of an existing same-name device.
+func (m *InterfaceManager) createTapDevice(ip string) (*NetResource, error) {
+	parsed := net.ParseIP(ip)
+	if parsed.To4() == nil {
+		return nil, fmt.Errorf("TAP requires IPv4: %s", ip)
 	}
 	name := util.IpToTap(ip)
-	if existing, err := netlink.LinkByName(name); err == nil && existing != nil {
-		return nil, fmt.Errorf("refuse to replace existing TAP %s", name)
-	} else if err != nil {
-		var notFound netlink.LinkNotFoundError
-		if !errors.As(err, &notFound) {
-			return nil, fmt.Errorf("query TAP %s: %w", name, err)
-		}
-	}
-
-	attrs := netlink.NewLinkAttrs()
-	attrs.Name = name
-	if m.bridgeLink != nil && m.bridgeLink.Attrs().MTU > 0 {
-		attrs.MTU = m.bridgeLink.Attrs().MTU
-	}
-	tap := &netlink.Tuntap{
-		LinkAttrs: attrs,
-		Mode:      netlink.TUNTAP_MODE_TAP,
-		Flags:     netlink.TuntapFlag(unix.IFF_NO_PI),
-	}
-	if err := netlink.LinkAdd(tap); err != nil {
-		return nil, fmt.Errorf("create persistent TAP %s: %w", name, err)
-	}
-	cleanup := func() {
-		if current, err := netlink.LinkByName(name); err == nil {
-			_ = netlink.LinkDel(current)
-		}
-	}
-
-	current, err := netlink.LinkByName(name)
+	req, err := unix.NewIfreq(name)
 	if err != nil {
-		cleanup()
-		return nil, fmt.Errorf("find created TAP %s: %w", name, err)
-	}
-	hostMAC, err := tapHostMAC(parsedIP)
-	if err != nil {
-		cleanup()
 		return nil, err
 	}
-	if err := netlink.LinkSetHardwareAddr(current, hostMAC); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("set TAP %s host MAC: %w", name, err)
-	}
-	if err := netlink.LinkSetMaster(current, m.bridgeLink); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("attach TAP %s to %s: %w", name, BridgeName, err)
-	}
-	if err := netlink.LinkSetDown(current); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("set idle TAP %s down: %w", name, err)
-	}
-	current, err = netlink.LinkByName(name)
+	req.SetUint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_TUN_EXCL)
+	ops, closeLinks, err := m.openLinks()
 	if err != nil {
-		cleanup()
-		return nil, fmt.Errorf("reload TAP %s: %w", name, err)
+		return nil, err
 	}
-	return current, nil
+	defer closeLinks()
+	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(fd)
+	if err = unix.IoctlIfreq(fd, unix.TUNSETIFF, req); err != nil {
+		return nil, fmt.Errorf("create exclusive TAP %s: %w", name, err)
+	}
+	link, err := ops.LinkByName(name)
+	if err != nil {
+		return nil, err
+	}
+	bridge := m.bridge()
+	if mtu := bridge.Attrs().MTU; mtu > 0 && mtu != link.Attrs().MTU {
+		if err = ops.LinkSetMTU(link, mtu); err != nil {
+			return nil, err
+		}
+	}
+	mac, _ := tapHostMAC(parsed)
+	if err = ops.LinkSetHardwareAddr(link, mac); err != nil {
+		return nil, err
+	}
+	if err = ops.LinkSetMaster(link, bridge); err != nil {
+		return nil, err
+	}
+	if err = ops.LinkSetDown(link); err != nil {
+		return nil, err
+	}
+	current, err := ops.LinkByName(name)
+	if err != nil {
+		return nil, err
+	}
+	if current.Type() != "tuntap" || current.Attrs().Index != link.Attrs().Index {
+		return nil, fmt.Errorf("unexpected TAP identity for %s", name)
+	}
+	r, err := m.tapResource(current, parsed)
+	if err != nil {
+		return nil, err
+	}
+	// No fallible work after persistence. Further cleanup requires this index.
+	if err = unix.IoctlSetInt(fd, unix.TUNSETPERSIST, 1); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 func (m *InterfaceManager) tapResource(link netlink.Link, ip net.IP) (*NetResource, error) {
@@ -184,7 +184,12 @@ func (m *InterfaceManager) setTapState(resource *NetResource, up bool) error {
 			expectedName,
 		)
 	}
-	link, err := m.links().LinkByName(expectedName)
+	ops, closeLinks, err := m.openLinks()
+	if err != nil {
+		return err
+	}
+	defer closeLinks()
+	link, err := ops.LinkByName(expectedName)
 	if err != nil {
 		return fmt.Errorf("find pooled TAP %s: %w", expectedName, err)
 	}
@@ -201,7 +206,7 @@ func (m *InterfaceManager) setTapState(resource *NetResource, up bool) error {
 		return fmt.Errorf("pooled TAP %s has no %s to attach to", expectedName, BridgeName)
 	}
 	if link.Attrs().MasterIndex != m.bridgeLink.Attrs().Index {
-		if err := m.links().LinkSetMaster(link, m.bridgeLink); err != nil {
+		if err := ops.LinkSetMaster(link, m.bridge()); err != nil {
 			return fmt.Errorf(
 				"reattach pooled TAP %s to %s: %w", expectedName, BridgeName, err,
 			)
@@ -213,7 +218,7 @@ func (m *InterfaceManager) setTapState(resource *NetResource, up bool) error {
 	}
 	expectedHostMAC, _ := tapHostMAC(ip4)
 	if !bytes.Equal(link.Attrs().HardwareAddr, expectedHostMAC) {
-		if err := m.links().LinkSetHardwareAddr(link, expectedHostMAC); err != nil {
+		if err := ops.LinkSetHardwareAddr(link, expectedHostMAC); err != nil {
 			return fmt.Errorf(
 				"restore pooled TAP %s host MAC to %s: %w", expectedName, expectedHostMAC, err,
 			)
@@ -247,12 +252,12 @@ func (m *InterfaceManager) setTapState(resource *NetResource, up bool) error {
 		resource.Interface.Index = link.Attrs().Index
 	}
 	if up {
-		if err := m.links().LinkSetUp(link); err != nil {
+		if err := ops.LinkSetUp(link); err != nil {
 			return fmt.Errorf("activate pooled TAP %s: %w", expectedName, err)
 		}
 		return nil
 	}
-	if err := m.links().LinkSetDown(link); err != nil {
+	if err := ops.LinkSetDown(link); err != nil {
 		return fmt.Errorf("deactivate pooled TAP %s: %w", expectedName, err)
 	}
 	return nil

@@ -181,7 +181,7 @@ func TestEphemeralDestroyRetryAndSetupOwnership(t *testing.T) {
 		_, peer := util.IpToVeth(ip)
 		_, err := m.reserveEphemeralSlot()
 		require.NoError(t, err)
-		return m.finishEphemeral(id, (&NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}).ToString())
+		return m.finishEphemeral(id, &vethCreation{resource: &NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}})
 	}
 	a, err := allocate("10.88.0.2")
 	require.NoError(t, err)

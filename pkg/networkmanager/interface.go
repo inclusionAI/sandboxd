@@ -68,7 +68,8 @@ type InterfaceManager struct {
 	mu sync.Mutex
 	// total = usingInterfaces.count() + interfaces.Length() + in-flight
 	// creates. Authoritative count checked against size. Guarded by mu.
-	total int
+	total    int
+	stranded []string
 	// deviceMu serializes kernel TAP/veth create and destroy operations. The maintenance
 	// goroutine owns normal pool resizing, while Discard may synchronously
 	// destroy a poisoned lease from a request rollback.
@@ -115,6 +116,8 @@ type InterfaceManager struct {
 const defaultInterfaceSysctlRoot = "/proc/sys/net/ipv4/conf"
 
 type linkOperations interface {
+	LinkAdd(netlink.Link) error
+	LinkSetMTU(netlink.Link, int) error
 	LinkByName(string) (netlink.Link, error)
 	LinkDel(netlink.Link) error
 	LinkSetMaster(link, master netlink.Link) error
@@ -124,6 +127,11 @@ type linkOperations interface {
 }
 
 type systemLinkOperations struct{}
+
+func (systemLinkOperations) LinkAdd(l netlink.Link) error { return netlink.LinkAdd(l) }
+func (systemLinkOperations) LinkSetMTU(l netlink.Link, mtu int) error {
+	return netlink.LinkSetMTU(l, mtu)
+}
 
 func (systemLinkOperations) LinkByName(name string) (netlink.Link, error) {
 	return netlink.LinkByName(name)
@@ -367,56 +375,37 @@ func (m *InterfaceManager) doCreate() (string, error) {
 	if ip == "" {
 		return "", fmt.Errorf("no idle ip available")
 	}
-	tapLink, err := m.createTapDevice(ip)
+	r, err := m.createTapDevice(ip)
 	if err != nil {
-		m.idleIp.Push(ip)
+		m.failedCreate(ip, err)
 		return "", err
 	}
-	netResource, err := m.tapResource(tapLink, net.ParseIP(ip))
-	if err != nil {
-		_ = netlink.LinkDel(tapLink)
-		m.idleIp.Push(ip)
-		return "", err
-	}
-	logrus.Debugf("add network interface %v", netResource.ToString())
-	return netResource.ToString(), nil
+	return r.ToString(), nil
 }
 
-// doCreateEphemeral builds the veth endpoint used exclusively by runc. Unlike
-// pooled TAPs, its peer is moved into a named network namespace and destroyed
-// when the sandbox is released.
-func (m *InterfaceManager) doCreateEphemeral() (string, error) {
+func (m *InterfaceManager) failedCreate(ip string, err error) {
+	if errors.Is(err, errStranded) {
+		m.mu.Lock()
+		m.stranded = append(m.stranded, ip)
+		m.total++ // offset caller's reservation release
+		m.mu.Unlock()
+		return
+	}
+	m.idleIp.Push(ip)
+}
+
+func (m *InterfaceManager) doCreateEphemeral() (*vethCreation, error) {
 	m.deviceMu.Lock()
 	defer m.deviceMu.Unlock()
-
 	ip := m.idleIp.Pop()
 	if ip == "" {
-		return "", fmt.Errorf("no idle ip available")
+		return nil, fmt.Errorf("no idle ip available")
 	}
-	peerLink, err := m.createDevice(ip)
+	v, err := m.createVeth(ip)
 	if err != nil {
-		m.idleIp.Push(ip)
-		return "", err
+		m.failedCreate(ip, err)
 	}
-	attrs := peerLink.Attrs()
-	netResource := &NetResource{
-		SchemaVersion: NetResourceSchemaVersion,
-		EndpointType:  EndpointTypeVeth,
-		GuestMAC:      append(net.HardwareAddr(nil), attrs.HardwareAddr...),
-		Interface: &net.Interface{
-			Index:        attrs.Index,
-			MTU:          attrs.MTU,
-			Name:         attrs.Name,
-			HardwareAddr: append(net.HardwareAddr(nil), attrs.HardwareAddr...),
-			Flags:        attrs.Flags,
-		},
-		Ip:      append(net.IP(nil), net.ParseIP(ip)...),
-		Mask:    append(net.IPMask(nil), m.mask...),
-		Gateway: append(net.IP(nil), m.BridgeIp...),
-		Type:    "bridge",
-	}
-	logrus.Debugf("add network interface %v", netResource.ToString())
-	return netResource.ToString(), nil
+	return v, err
 }
 
 // doDestroy tears down one TAP or veth endpoint and returns its IP to the pool on
@@ -570,29 +559,24 @@ func (m *InterfaceManager) AllocateEphemeral(sandboxID string) (string, error) {
 	return m.finishEphemeral(sandboxID, created)
 }
 
-func (m *InterfaceManager) finishEphemeral(sandboxID, created string) (string, error) {
-	resource, err := NewNetResource(created)
-	if err != nil {
-		return "", errors.Join(err, m.rollbackEphemeralCreation(created))
-	}
+func (m *InterfaceManager) finishEphemeral(sandboxID string, v *vethCreation) (string, error) {
+	resource := v.resource
 	resource.Lifecycle = InterfaceLifecycleEphemeral
 	resource.OwnerID, resource.LeaseID = sandboxID, rand.Text()
-	// setup owns all cleanup until it returns a newly created mount. On
-	// EEXIST even a quarantined device must carry no path to someone else's mount.
 	path, err := m.setupEphemeral(sandboxID, resource)
-	if err != nil {
-		return "", errors.Join(err, m.rollbackEphemeralCreation(resource.ToString()))
+	if err == nil {
+		resource.NetNSPath = path
+		key := resource.ToString()
+		m.usingInterfaces.add(key)
+		if err = m.store(); err == nil {
+			return key, nil
+		}
+		m.usingInterfaces.remove(key)
 	}
-	resource.NetNSPath = path
-	created = resource.ToString()
-	m.usingInterfaces.add(created)
-	m.storeMark.Store(true)
-	if err := m.store(); err != nil {
-		m.leaseMu.Lock()
-		defer m.leaseMu.Unlock()
-		return "", errors.Join(err, m.releaseDestroyed(created, resource))
-	}
-	return created, nil
+	err = rollbackError(err, m.rollbackVeth(v))
+	m.failedCreate(resource.Ip.String(), err)
+	m.releaseReservedSlot()
+	return "", err
 }
 
 func (m *InterfaceManager) reserveEphemeralSlot() (string, error) {
@@ -616,16 +600,6 @@ func (m *InterfaceManager) releaseReservedSlot() {
 		m.total--
 	}
 	m.mu.Unlock()
-}
-
-func (m *InterfaceManager) rollbackEphemeralCreation(resource string) error {
-	if err := m.doDestroy(resource); err != nil {
-		m.usingInterfaces.add(resource)
-		m.storeMark.Store(true)
-		return err
-	}
-	m.releaseReservedSlot()
-	return nil
 }
 
 // markUsing moves a freshly popped/created interface string into the using set.
@@ -1279,67 +1253,14 @@ func cleanBridge(ipRange string, natBackend string) error {
 	return errors.Join(errs...)
 }
 
-// createDevice adds one veth pair and returns the peer link. The caller must
-// hold deviceMu. The returned peer link's attrs
-// (Index/MTU/Name/HardwareAddr) let the caller build the NetResource without a
-// net.Interfaces() full dump.
-func (m *InterfaceManager) createDevice(ip string) (netlink.Link, error) {
-	hostVethName, peerVethName := util.IpToVeth(ip)
-	/*
-		    On Host
-			ip link add vethPair.hostVeth type veth peer name vethPair.peerVeth
-			ip link set dev vethPair.hostVeth up
-			ip link set dev vethPair.hostVeth master br0
-			ip link set vethPair.peerVeth netns nsPath
-	*/
-	// try to get host veth
-	hostVeth, err := netlink.LinkByName(hostVethName)
-	if err != nil && !strings.Contains(err.Error(), "not found") {
-		return nil, fmt.Errorf("get host device %s failed: %v", hostVethName, err)
-	}
-
-	// 3. host device not exists. create it.
-	if hostVeth == nil {
-		// Generate and add the interface pipe host <-> netns
-		hostVeth = &netlink.Veth{
-			LinkAttrs: netlink.LinkAttrs{Name: hostVethName},
-			PeerName:  peerVethName}
-		if err = netlink.LinkAdd(hostVeth); err != nil {
-			return nil, fmt.Errorf("create ip link failed: %v", err)
-		}
-	}
-
-	// 4. set host veth up.
-	if err = netlink.LinkSetUp(hostVeth); err != nil {
-		return nil, fmt.Errorf("set host veth up failed: %v", err)
-	}
-
-	// 5. set bridge for host Veth.
-	if hostVeth.Attrs().MasterIndex == 0 {
-		if err = netlink.LinkSetMaster(hostVeth, m.bridgeLink); err != nil {
-			return nil, fmt.Errorf("LinkSetMaster failed: %v", err)
-		}
-	}
-
-	// get link of peer veth and set it up.
-	peerVeth, err := netlink.LinkByName(peerVethName)
-	if err != nil {
-		return nil, fmt.Errorf("get peer device %s failed: %v", peerVethName, err)
-	}
-
-	if err = netlink.LinkSetUp(peerVeth); err != nil {
-		return nil, fmt.Errorf("set peer veth up failed: %v", err)
-	}
-	if err = m.disablePeerForwarding(peerVethName); err != nil {
-		return nil, err
-	}
-
-	return peerVeth, nil
-}
-
 func (m *InterfaceManager) destroyDevice(dev net.Interface) error {
+	ops, closeLinks, err := m.openLinks()
+	if err != nil {
+		return err
+	}
+	defer closeLinks()
 	if strings.HasPrefix(dev.Name, config.TapPrefix) {
-		tap, err := m.links().LinkByName(dev.Name)
+		tap, err := ops.LinkByName(dev.Name)
 		if err != nil {
 			var notFound netlink.LinkNotFoundError
 			if errors.As(err, &notFound) {
@@ -1351,7 +1272,7 @@ func (m *InterfaceManager) destroyDevice(dev net.Interface) error {
 			if dev.Index != 0 && (tap.Attrs().Index != dev.Index || tap.Type() != "tuntap") {
 				return fmt.Errorf("refuse to delete replaced TAP %s", dev.Name)
 			}
-			if err := m.links().LinkDel(tap); err != nil {
+			if err := ops.LinkDel(tap); err != nil {
 				return fmt.Errorf("delete TAP device %s: %w", dev.Name, err)
 			}
 		}
@@ -1364,7 +1285,7 @@ func (m *InterfaceManager) destroyDevice(dev net.Interface) error {
 			ip link del vethPair.hostVeth
 	*/
 	// try to get host veth
-	hostVeth, err := m.links().LinkByName(hostVethName)
+	hostVeth, err := ops.LinkByName(hostVethName)
 	if err != nil {
 		var notFound netlink.LinkNotFoundError
 		if errors.As(err, &notFound) {
@@ -1375,7 +1296,7 @@ func (m *InterfaceManager) destroyDevice(dev net.Interface) error {
 
 	// 3. host device exists. delete it.
 	if hostVeth != nil {
-		if err = m.links().LinkDel(hostVeth); err != nil {
+		if err = ops.LinkDel(hostVeth); err != nil {
 			return err
 		}
 	}

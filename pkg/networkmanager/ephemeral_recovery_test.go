@@ -78,7 +78,7 @@ func (f *ephemeralFixture) start(t *testing.T, m *InterfaceManager, id, ip strin
 	_, err := m.reserveEphemeralSlot()
 	require.NoError(t, err)
 	_, peer := util.IpToVeth(ip)
-	key, err := m.finishEphemeral(id, (&NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}).ToString())
+	key, err := m.finishEphemeral(id, &vethCreation{resource: &NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}})
 	require.NoError(t, err)
 	dir := filepath.Join(f.root, id)
 	require.NoError(t, os.MkdirAll(dir, 0700))

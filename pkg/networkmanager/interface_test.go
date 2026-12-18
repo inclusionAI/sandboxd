@@ -240,6 +240,7 @@ func TestDisablePeerForwardingRejectsNonPeerInterface(t *testing.T) {
 }
 
 type fakeLinkOperations struct {
+	systemLinkOperations
 	link           netlink.Link
 	lookupErr      error
 	deleteErr      error
@@ -527,13 +528,7 @@ func TestInterfaceDiscardQuarantinesLeaseWhenDestroyFails(t *testing.T) {
 }
 
 func TestAllocateEphemeralCreatesDedicatedLease(t *testing.T) {
-	base := (&NetResource{
-		Interface: &net.Interface{Name: config.PeerVethPrefix + "0a580002"},
-		Ip:        net.ParseIP("10.88.0.2"),
-		Mask:      net.CIDRMask(16, 32),
-		Gateway:   net.ParseIP("10.88.0.1"),
-		Type:      "bridge",
-	}).ToString()
+	base := &NetResource{Interface: &net.Interface{Name: config.PeerVethPrefix + "0a580002"}, Ip: net.ParseIP("10.88.0.2")}
 	db := store.NewMockStore()
 	m := &InterfaceManager{
 		db:         db,
@@ -549,7 +544,7 @@ func TestAllocateEphemeralCreatesDedicatedLease(t *testing.T) {
 	createPatch := gomonkey.ApplyPrivateMethod(
 		m,
 		"doCreateEphemeral",
-		func(*InterfaceManager) (string, error) { return base, nil },
+		func(*InterfaceManager) (*vethCreation, error) { return &vethCreation{resource: base}, nil },
 	)
 	defer createPatch.Reset()
 
