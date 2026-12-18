@@ -67,7 +67,16 @@ cgroup_cache_size = 1
 # Budget for runtime startup as well as the workload; this is not a guest
 # process limit. Omit or set to 0 for unlimited.
 # pids_max = 4096
+# Zero disables the pool and requires all three options below to be zero or omitted.
 interface_cache_size = 1
+# Omit to inherit the CPU-capped cache size. Zero skips startup prewarming.
+# An explicit target up to the instance limit also raises idle retention,
+# even above interface_cache_size and the CPU cap.
+# interface_prewarm_size = 0
+# Refill to the effective idle target after 250ms of quiet. Zero disables.
+# interface_refill_low_watermark = 0
+# 0 = min(8, instance limit, GOMAXPROCS), 1 = serial, maximum 32.
+# interface_create_concurrency = 0
 cgroup_root_name = "/sandboxd"
 max_instance_num = 32
 

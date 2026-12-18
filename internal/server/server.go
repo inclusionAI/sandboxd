@@ -915,6 +915,14 @@ func decodeSandboxConfig(data []byte) (config.Config, error) {
 	if _, _, err := cfg.ResourceConfig.CgroupPool(networkmanager.MaxSandboxLimit(cfg.MaxInstanceNum), true); err != nil {
 		return cfg, err
 	}
+	if _, err := networkmanager.PoolOptions(cfg.ResourceConfig); err != nil {
+		return cfg, err
+	}
+	if cfg.InterfaceCacheSize > 0 {
+		if _, _, err := util.IPv4Pool(cfg.IPRange, uint32(networkmanager.MaxSandboxLimit(cfg.MaxInstanceNum))); err != nil {
+			return cfg, err
+		}
+	}
 	return cfg, validateFirecrackerRestoreConfig(cfg.ResourceConfig)
 }
 
@@ -1185,11 +1193,8 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 
 	var interfaceMgr *networkmanager.InterfaceManager
 	if cfg.InterfaceCacheSize > 0 {
-		interfaceMgr, err = networkmanager.NewInterfaceManager(
-			s.store,
-			cfg.IPRange,
-			maxSandboxLimit,
-			cfg.InterfaceCacheSize,
+		interfaceMgr, err = networkmanager.NewInterfaceManagerWithConfig(
+			s.store, cfg.IPRange, cfg.ResourceConfig,
 			cfg.NatBackend,
 			sandboxRoot,
 		)

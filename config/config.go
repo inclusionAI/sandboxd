@@ -385,8 +385,41 @@ type ResourceConfig struct {
 	// helpers, in each sandbox cgroup. It is not a guest process count.
 	// Zero leaves the kernel default of unlimited processes unchanged.
 	PidsMax int64 `toml:"pids_max" json:"pidsMax"`
-	// InterfaceCacheSize is the size of interface cache. Default is same as max_instance_num.
-	InterfaceCacheSize int `toml:"interface_cache_size" json:"interfaceCacheSize"`
+	// InterfaceCacheSize sets the CPU-capped idle target. Zero disables the service pool.
+	InterfaceCacheSize          int  `toml:"interface_cache_size" json:"interfaceCacheSize"`
+	InterfaceCreateConcurrency  int  `toml:"interface_create_concurrency" json:"interfaceCreateConcurrency"`
+	InterfacePrewarmSize        *int `toml:"interface_prewarm_size" json:"interfacePrewarmSize,omitempty"`
+	InterfaceRefillLowWatermark int  `toml:"interface_refill_low_watermark" json:"interfaceRefillLowWatermark"`
+}
+
+type InterfacePoolOptions struct {
+	CPUHigh, High, Prewarm, Low, Workers int
+}
+
+// InterfacePool preserves an explicit prewarm target even above the CPU cap.
+func (r ResourceConfig) InterfacePool(limit, cpuHigh int) (InterfacePoolOptions, error) {
+	o := InterfacePoolOptions{CPUHigh: cpuHigh, High: cpuHigh, Prewarm: cpuHigh, Low: r.InterfaceRefillLowWatermark, Workers: r.InterfaceCreateConcurrency}
+	if p := r.InterfacePrewarmSize; p != nil {
+		if *p < 0 || *p > limit {
+			return o, fmt.Errorf("interface_prewarm_size must be in 0..%d", limit)
+		}
+		o.Prewarm = *p
+		o.High = max(o.High, *p)
+	}
+	if r.InterfaceCacheSize <= 0 && (o.Prewarm > 0 || o.Low > 0 || o.Workers > 0) {
+		return o, fmt.Errorf("interface prewarm, refill and concurrency require positive interface_cache_size")
+	}
+	if o.Low < 0 || o.Low > o.High {
+		return o, fmt.Errorf("interface_refill_low_watermark must be in 0..%d", o.High)
+	}
+	if o.Workers < 0 || o.Workers > 32 {
+		return o, fmt.Errorf("interface_create_concurrency must be in 0..32")
+	}
+	if o.Workers == 0 {
+		o.Workers = min(8, runtime.GOMAXPROCS(0))
+	}
+	o.Workers = min(limit, o.Workers)
+	return o, nil
 }
 
 // CgroupPool resolves both default and decoded configurations against

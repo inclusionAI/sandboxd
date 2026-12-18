@@ -41,6 +41,7 @@ type InterfaceManager struct {
 	// exceed it. Named "size" for historical reasons.
 	size      int
 	cacheSize int
+	options   config.InterfacePoolOptions
 	IpRange   string
 	BridgeIp  net.IP
 	idleIp    *util.Queue[string]
@@ -301,7 +302,7 @@ func (m *InterfaceManager) fillToCacheSize() {
 		}
 
 		m.mu.Lock()
-		if m.interfaces.Length() >= m.cacheSize || m.total >= m.size {
+		if m.interfaces.Length() >= m.options.Prewarm || m.total >= m.size {
 			m.mu.Unlock()
 			return
 		}
@@ -1024,6 +1025,29 @@ func NewInterfaceManager(
 	natBackend string,
 	sandboxRoots ...string,
 ) (*InterfaceManager, error) {
+	return NewInterfaceManagerWithConfig(db, ipRange, config.ResourceConfig{MaxInstanceNum: size, InterfaceCacheSize: cacheSize}, natBackend, sandboxRoots...)
+}
+
+func PoolOptions(cfg config.ResourceConfig) (config.InterfacePoolOptions, error) {
+	n := MaxSandboxLimit(cfg.MaxInstanceNum)
+	c := min(n, max(0, cfg.InterfaceCacheSize))
+	if c == 0 {
+		return cfg.InterfacePool(n, 0)
+	}
+	return cfg.InterfacePool(n, min(c, calcluteCacheSize(c)))
+}
+
+func NewInterfaceManagerWithConfig(db store.DbStore, ipRange string, cfg config.ResourceConfig, natBackend string, sandboxRoots ...string) (*InterfaceManager, error) {
+	size := MaxSandboxLimit(cfg.MaxInstanceNum)
+	options, err := PoolOptions(cfg)
+	if err != nil {
+		return nil, err
+	}
+	gatewayIp, mask, ips, err := util.GenerateIp(ipRange, uint32(size))
+	if err != nil {
+		return nil, err
+	}
+	logrus.Infof("interface pool N=%d H_cpu=%d H_eff=%d P=%d L=%d W=%d", size, options.CPUHigh, options.High, options.Prewarm, options.Low, options.Workers)
 	// load using id from db
 	idData, err := db.LoadRaw(config.BridgeIpBucket)
 	if err != nil && !errord.IsNotFound(err) {
@@ -1036,11 +1060,6 @@ func NewInterfaceManager(
 		} else {
 			logrus.Infof("load network interface using id num: %v", len(usingID.Items))
 		}
-	}
-
-	gatewayIp, mask, ips, err := util.GenerateIp(ipRange, maxVethNum)
-	if err != nil {
-		return nil, err
 	}
 
 	bridgeFound, err := bridgeExists()
@@ -1065,19 +1084,13 @@ func NewInterfaceManager(
 		return nil, err
 	}
 
-	if size > maxVethNum {
-		size = maxVethNum
-	}
-
-	cacheSize = calcluteCacheSize(cacheSize)
-
 	var sandboxRoot string
 	if len(sandboxRoots) > 0 {
 		sandboxRoot = sandboxRoots[0]
 	}
 	manager := &InterfaceManager{
-		db:          db,
-		cacheSize:   cacheSize,
+		db:        db,
+		cacheSize: options.High, options: options,
 		idleIp:      util.New(""),
 		size:        size,
 		createReqs:  make(chan *createRequest, size),
@@ -1413,10 +1426,6 @@ func calcluteCacheSize(cacheSize int) int {
 
 	minTaskSize := 0.5 // 0.5c
 	maxTaskCount := int(math.Ceil(float64(cellNum) / minTaskSize))
-	maxInterfaceCount := int(math.Ceil(float64(maxTaskCount) * float64(1.1))) // give 10% buffer
-
-	logrus.Infof("max task count: %v, max calculative interface count: %v", maxTaskCount, maxInterfaceCount)
-
 	if cacheSize > maxTaskCount {
 		cacheSize = maxTaskCount
 	}
