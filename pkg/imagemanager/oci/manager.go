@@ -1123,6 +1123,9 @@ func copyLayerTree(ctx context.Context, sourceRoot string, targetRoot string) er
 }
 
 func copyLayerDirectory(ctx context.Context, sourceRoot string, targetRoot string, links map[layerFileID]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := os.Lstat(sourceRoot)
 	if err != nil {
 		return fmt.Errorf("failed to stat source lowerdir %s: %w", sourceRoot, err)

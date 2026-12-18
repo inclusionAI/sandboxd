@@ -15,6 +15,8 @@
 package imageregistry
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -152,3 +155,21 @@ type testAddr string
 
 func (a testAddr) Network() string { return string(a) }
 func (a testAddr) String() string  { return string(a) }
+
+func TestPullDeadlineInterruptsBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		tr := pullTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusGatewayTimeout, Body: http.NoBody}, nil
+		})}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "GET", "https://registry.example/v2/", nil)
+		_, err := tr.RoundTrip(req)
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 1 || time.Since(start) != 300*time.Millisecond {
+			t.Fatalf("calls=%d elapsed=%s error=%v", calls, time.Since(start), err)
+		}
+	})
+}

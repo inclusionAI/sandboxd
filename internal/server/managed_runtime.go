@@ -77,7 +77,9 @@ func managedProfileSelection(request *runtime.StartRequest) (string, error) {
 }
 
 func profileFingerprint(profile config.ManagedRuntimeProfile) string {
-	// Access policy for fresh collections does not change the saved runtime layout.
+	// Access policy and request deadlines do not change the saved runtime layout.
+	profile.PullTimeout = 0
+	profile.OCIFallbackOnNydusError = false
 	profile.AllowedTenants = nil
 	profile.SourceRegistryAuthFiles = nil
 	data, _ := json.Marshal(profile)
@@ -113,11 +115,15 @@ func managedRegistryAuth(path, host string) (string, error) {
 }
 
 func managedDockerAuths(profile config.ManagedRuntimeProfile) (map[string]map[string]string, error) {
+	auths := map[string]map[string]string{}
+	if profile.DinD {
+		return auths, nil
+	}
 	publishAuth, err := managedRegistryAuth(profile.RegistryAuthFile, profile.Registry)
 	if err != nil {
 		return nil, err
 	}
-	auths := map[string]map[string]string{managedDockerConfigKey(profile.Registry): {"auth": publishAuth}}
+	auths[managedDockerConfigKey(profile.Registry)] = map[string]string{"auth": publishAuth}
 	for host, path := range profile.SourceRegistryAuthFiles {
 		if _, err := name.NewRegistry(host, name.StrictValidation); err != nil || !filepath.IsAbs(path) {
 			return nil, errors.New("invalid managed source Registry configuration")
@@ -194,7 +200,8 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 	if !filepath.IsAbs(profile.BootstrapRoot) {
 		return nil, fmt.Errorf("managed runtime requires an operator-owned bootstrap root")
 	}
-	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" || profile.WritableMB < 1 || profile.ProviderURL == "" || profile.BuildkitEndpoint == "" || profile.Registry == "" {
+	buildIncomplete := !profile.DinD && (profile.ProviderURL == "" || profile.BuildkitEndpoint == "")
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" || profile.WritableMB < 1 || buildIncomplete || profile.Registry == "" {
 		return nil, fmt.Errorf("managed runtime operator profile is incomplete")
 	}
 	hasBootstrap := false
@@ -318,15 +325,20 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			rollback()
 			return nil, err
 		}
-		if err := os.Mkdir(filepath.Join(collection, ".metadata"), 0755); err != nil {
-			rollback()
-			return nil, err
+		profileData := map[string]any{"writable_mb": profile.WritableMB}
+		if profile.DinD {
+			profileData["dind"] = "http://" + h.dindAddress()
+		} else {
+			if err := os.Mkdir(filepath.Join(collection, ".metadata"), 0755); err != nil {
+				rollback()
+				return nil, err
+			}
+			if err := writePrivateJSON(filepath.Join(collection, ".metadata", "plan.json"), map[string]any{"images": []any{}, "automatic": true}, 0444); err != nil {
+				rollback()
+				return nil, err
+			}
+			profileData = map[string]any{"registry": profile.Registry, "registry_insecure": profile.RegistryInsecure, "prefix": prefix + "/" + id, "endpoint": profile.BuildkitEndpoint, "builder": "akernel-remote", "provider": profile.ProviderURL, "token_file": "/run/akernel-build/token", "plan": "/opt/akernel-images/.metadata/plan.json", "writable_mb": profile.WritableMB}
 		}
-		if err := writePrivateJSON(filepath.Join(collection, ".metadata", "plan.json"), map[string]any{"images": []any{}, "automatic": true}, 0444); err != nil {
-			rollback()
-			return nil, err
-		}
-		profileData := map[string]any{"registry": profile.Registry, "registry_insecure": profile.RegistryInsecure, "prefix": prefix + "/" + id, "endpoint": profile.BuildkitEndpoint, "builder": "akernel-remote", "provider": profile.ProviderURL, "token_file": "/run/akernel-build/token", "plan": "/opt/akernel-images/.metadata/plan.json", "writable_mb": profile.WritableMB}
 		if err := writePrivateJSON(filepath.Join(guest, "profile.json"), profileData, 0400); err != nil {
 			rollback()
 			return nil, err

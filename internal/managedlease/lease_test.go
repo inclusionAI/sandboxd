@@ -50,12 +50,17 @@ func TestRetirementDrainsOperationsAndFencesLatePins(t *testing.T) {
 	if err := s.Create(id); err != nil {
 		t.Fatal(err)
 	}
-	operation, err := s.Lock(ctx, id, false)
+	operation, err := s.ReadLock(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	timeout, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
+	other, err := s.ReadLock(timeout, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
 	called := false
 	if _, err := s.Collect(timeout, id, func() error { called = true; return nil }); !errors.Is(err, context.DeadlineExceeded) || called {
 		t.Fatalf("retirement did not drain operation: %v", err)

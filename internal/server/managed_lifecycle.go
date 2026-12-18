@@ -139,17 +139,45 @@ func (h *sandboxService) holdManagedCheckpoint(ctx context.Context, sandboxID st
 	return h.pinManagedOperation(ctx, record)
 }
 
+type managedImage struct {
+	pendingChain string
+	Reference    string `json:"reference"`
+	Root         string `json:"root"`
+}
+
 type managedPlan struct {
-	Images []struct {
-		Reference string `json:"reference"`
-		Root      string `json:"root"`
-	} `json:"images"`
+	Images []managedImage `json:"images"`
 }
 
 func (h *sandboxService) managedPlan(id string) (*managedPlan, error) {
 	record, err := h.managedRecordForCollection(id)
 	if err != nil {
 		return nil, err
+	}
+	profile := h.config.ManagedRuntimeProfiles[record.Profile]
+	if profile.DinD {
+		// A tools image upgrade does not change existing pinned backends.
+		images, err := h.imageMod.DinDMounts(id)
+		if err != nil {
+			return nil, err
+		}
+		var plan managedPlan
+		for chain, m := range images {
+			image := dindImage(chain, m.Backend)
+			if m.Pending {
+				// An interrupted pull without an export can retry on demand.
+				mounted, err := mountinfo.Mounted(h.exportPath(id, image))
+				if err != nil && !os.IsNotExist(err) {
+					return nil, err
+				}
+				if !mounted {
+					continue
+				}
+				image.pendingChain = chain
+			}
+			plan.Images = append(plan.Images, image)
+		}
+		return &plan, nil
 	}
 	path := filepath.Join(h.config.ManagedRuntimeRoot, "collections", id, ".metadata", "plan.json")
 	info, err := os.Lstat(path)
@@ -186,8 +214,7 @@ func (h *sandboxService) managedPlan(id string) (*managedPlan, error) {
 			unique = append(unique, image)
 		}
 	}
-	plan.Images = unique
-	return &plan, nil
+	return &managedPlan{Images: unique}, nil
 }
 
 func (h *sandboxService) collectManagedCollection(ctx context.Context, id string) (bool, error) {
@@ -347,12 +374,12 @@ func (h *sandboxService) recoverManagedCollections(ctx context.Context) error {
 			return err
 		}
 		for _, image := range plan.Images {
-			mount, err := h.imageMod.AcquireManagedImage(ctx, id, image.Reference)
-			if err != nil {
-				lease.Close()
-				return err
+			if image.pendingChain != "" {
+				err = h.prepareDinD(ctx, id, image.pendingChain, h.config.ManagedRuntimeProfiles[record.Profile], liveCollections[id])
+			} else {
+				err = h.bindManagedImage(ctx, id, image, liveCollections[id])
 			}
-			if err := h.recoverManagedBinding(id, image.Root, mount.MountPath, liveCollections[id]); err != nil {
+			if err != nil {
 				lease.Close()
 				return err
 			}
@@ -397,8 +424,17 @@ func (h *sandboxService) recoverManagedCollectionRoot(id string, live bool) erro
 	return unix.Mount("", root, "", unix.MS_SHARED, "")
 }
 
-func (h *sandboxService) recoverManagedBinding(id, guestRoot, source string, live bool) error {
-	destination := filepath.Join(h.config.ManagedRuntimeRoot, "collections", id, filepath.Base(guestRoot))
+func (h *sandboxService) exportPath(id string, image managedImage) string {
+	return filepath.Join(h.config.ManagedRuntimeRoot, "collections", id, filepath.Base(image.Root))
+}
+
+func (h *sandboxService) bindManagedImage(ctx context.Context, id string, image managedImage, live bool) error {
+	mount, err := h.imageMod.AcquireManagedImage(ctx, id, image.Reference)
+	if err != nil {
+		return err
+	}
+	source := mount.MountPath
+	destination := h.exportPath(id, image)
 	mounts, err := mountinfo.GetMounts(nil)
 	if err != nil {
 		return err
@@ -415,8 +451,12 @@ func (h *sandboxService) recoverManagedBinding(id, guestRoot, source string, liv
 	if from == nil {
 		return fmt.Errorf("recovered managed ROFS is not mounted")
 	}
-	if to != nil && from.Major == to.Major && from.Minor == to.Minor && from.Root == to.Root && strings.Contains(","+to.Options+",", ",ro,") {
-		return nil
+	if to != nil && from.Major == to.Major && from.Minor == to.Minor && from.Root == to.Root {
+		if strings.Contains(","+to.Options+",", ",ro,") {
+			return nil
+		}
+		// The process may have stopped between bind and read-only remount.
+		return unix.Mount("", destination, "", unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY, "")
 	}
 	if live {
 		return fmt.Errorf("live managed collection has a stale export; refusing replacement")
@@ -430,10 +470,15 @@ func (h *sandboxService) recoverManagedBinding(id, guestRoot, source string, liv
 		return err
 	}
 	if err := unix.Mount(source, destination, "", unix.MS_BIND, ""); err != nil {
+		_ = os.Remove(destination)
 		return err
 	}
 	if err := unix.Mount("", destination, "", unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY, ""); err != nil {
-		return errors.Join(err, unix.Unmount(destination, 0))
+		if unmountErr := unix.Unmount(destination, 0); unmountErr != nil {
+			return errors.Join(err, unmountErr)
+		}
+		_ = os.Remove(destination)
+		return err
 	}
 	return nil
 }

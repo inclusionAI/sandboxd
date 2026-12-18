@@ -245,3 +245,35 @@ func TestCanceledMaterializationLeavesNoTree(t *testing.T) {
 		t.Fatalf("partial lowerdirs %v: %v", entries, err)
 	}
 }
+
+func TestCancelSharedChainWait(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	// Single layers with whiteouts share an empty OverlayFS base.
+	root := t.TempDir()
+	index := newDirectoryIndex()
+	index.hasWhiteout = true
+	if err := index.save(root); err != nil {
+		t.Fatal(err)
+	}
+	const key = materializedCachePrefix + "empty"
+	unlock := m.acquireChainLock(key)
+	defer unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := m.ensureChainLowerDirs(ctx, []layerDigest{"layer"}, []string{filepath.Join(root, "fs")})
+		done <- err
+	}()
+	waitForCancellationLockWaiter(t, m, m.chainLocks, key)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter still blocked on chain lock")
+	}
+}

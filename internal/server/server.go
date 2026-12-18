@@ -119,6 +119,7 @@ type sandboxService struct {
 	runscACLRecoveryPending           atomic.Bool
 	checkpointMu                      sync.Mutex
 	checkpointing                     map[string]string
+	stopGuestPull                     func()
 	managedGCCancel                   chan struct{}
 	managedGCWait                     sync.WaitGroup
 	restoreAdmissionMu                sync.Mutex
@@ -645,6 +646,9 @@ func (h *sandboxService) Run() error {
 		}
 		break
 	}
+	if err := h.startGuestPull(); err != nil {
+		return err
+	}
 	h.recoveryReady.Store(true)
 	// Manager.Start is the blocking event loop. Launch deferred cleanup first.
 	h.startDeferredCleanup()
@@ -655,6 +659,9 @@ func (h *sandboxService) Run() error {
 func (h *sandboxService) Shutdown() {
 	h.ready.Store(false)
 	h.recoveryReady.Store(false)
+	if h.stopGuestPull != nil {
+		h.stopGuestPull()
+	}
 	if h.managedGCCancel != nil {
 		close(h.managedGCCancel)
 		h.managedGCWait.Wait()
@@ -867,6 +874,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
 		return nil, err
 	}
+	for name, profile := range cfg.ManagedRuntimeProfiles {
+		if profile.DinD && profile.PullTimeout <= 0 {
+			return nil, fmt.Errorf("managed runtime profile %q: pull_timeout must be positive", name)
+		}
+	}
 	if err := validateRuntimeFilestore(cfg.RuntimeConfig); err != nil {
 		return nil, err
 	}
@@ -973,6 +985,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	}
 	imgMod, err := imagemanager.NewModule(imagemanager.Config{
 		RegistrySchemes:   registrySchemes,
+		ManagedPulls:      cfg.HasGuestPulls(),
 		ManagementSocket:  cfg.ManagementSocket,
 		OCIZeroRefTTL:     cfg.OCIZeroRefTTL,
 		Root:              cfg.ImageManagerRoot,
