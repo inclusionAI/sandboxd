@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	registrytransport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
 )
 
@@ -18,6 +19,10 @@ const MaxMetadataBytes = 16 << 20
 // credential/keychain and standard Registry challenge protocol as image pulls.
 // Runtime adapters never receive passwords or implement Bearer token exchange.
 func (c *Client) Metadata(ctx context.Context, reference, kind string, insecure bool) ([]byte, string, error) {
+	return c.metadata(ctx, reference, kind, insecure, "")
+}
+
+func (c *Client) metadata(ctx context.Context, reference, kind string, insecure bool, proxy string) ([]byte, string, error) {
 	if c == nil {
 		return nil, "", fmt.Errorf("Registry metadata client is unavailable")
 	}
@@ -41,7 +46,7 @@ func (c *Client) Metadata(ctx context.Context, reference, kind string, insecure 
 	if configured {
 		scheme = policyScheme
 	}
-	key := scheme + "://" + repo.Name()
+	key := proxy + "|" + scheme + "://" + repo.Name()
 	c.metadataMu.Lock()
 	transport := c.metadataAuth[key]
 	c.metadataMu.Unlock()
@@ -52,7 +57,7 @@ func (c *Client) Metadata(ctx context.Context, reference, kind string, insecure 
 		}
 		// Network I/O must not hold the cache lock. A concurrent first miss may
 		// authenticate twice; later requests reuse the standard refreshable token.
-		created, err := registrytransport.NewWithContext(ctx, repo.Registry, auth, c.getOrCreateTransport(""), []string{repo.Scope(registrytransport.PullScope)})
+		created, err := registrytransport.NewWithContext(ctx, repo.Registry, auth, c.getOrCreateTransport(proxy), []string{repo.Scope(registrytransport.PullScope)})
 		if err != nil {
 			return nil, "", fmt.Errorf("authenticate Registry metadata: %w", err)
 		}
@@ -97,4 +102,33 @@ func (c *Client) Metadata(ctx context.Context, reference, kind string, insecure 
 		return nil, "", fmt.Errorf("Registry metadata size or digest mismatch")
 	}
 	return payload, strings.Split(response.Header.Get("Content-Type"), ";")[0], nil
+}
+
+// ConfigBlob uses the same proxy-first policy as node image pulls.
+func (c *Client) ConfigBlob(ctx context.Context, reference, proxy string) ([]byte, string, error) {
+	if proxy != "" {
+		data, media, err := c.metadata(ctx, reference, "blobs", true, proxy)
+		if err == nil || ctx.Err() != nil {
+			return data, media, err
+		}
+	}
+	return c.Metadata(ctx, reference, "blobs", false)
+}
+
+// Manifest preserves the original registry response, including multi-platform indexes.
+func (c *Client) Manifest(ctx context.Context, ref name.Reference, proxy string) (*remote.Descriptor, error) {
+	get := func(target name.Reference, via string) (*remote.Descriptor, error) {
+		return remote.Get(target, remote.WithContext(ctx), remote.WithAuthFromKeychain(c.keychain), remote.WithTransport(c.getOrCreateTransport(via)))
+	}
+	if proxy != "" {
+		target, err := name.ParseReference(ref.Name(), name.Insecure)
+		if err != nil {
+			return nil, err
+		}
+		desc, err := get(target, proxy)
+		if err == nil || ctx.Err() != nil {
+			return desc, err
+		}
+	}
+	return get(ref, "")
 }

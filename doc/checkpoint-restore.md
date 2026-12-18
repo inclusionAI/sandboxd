@@ -579,6 +579,31 @@ For both source and publishing registries, Sandboxd looks up the exact Buildx lo
 
 The total writable quota must cover `writable_mb` plus `minimum_root_mb` (4096 MiB when omitted or zero). For the example 4096 MiB upper, the platform advertises an 8192 MiB minimum through ADXlet node resource labels. The SDK reserves this floor and restricts placement before creating an environment; explicit undersized requests or limits fail early. Sandboxd independently rejects a smaller total quota before creating any collection state, leaving a usable root layer rather than accepting a one-MiB remainder. Regenerate node metadata from the same profile when changing geometry.
 
+Set `dind = true` on a dedicated managed runsc profile for native Docker
+pulls. Enable this profile only for tenants trusted to pull any image accessible
+to the node's Image Manager. Registry credentials, transport and proxy
+settings come from sandboxd. The collection token identifies the sandbox
+and scopes its mounts. It grants no separate per-repository policy.
+
+The sandbox egress ACL and node ingress firewall must allow TCP from the
+DinD sandbox to `<sandboxd bridge IPv4>:15272` (for example,
+`10.88.0.1:15272`) for both `/v2/` and `POST /snapshot/prepare`. Use the
+actual bridge address on each node. Keep this HTTP endpoint private.
+Registry requests originate on the node, so sandbox egress rules do
+not restrict the registries reachable through this service.
+
+Only tags on the configured private registry qualify for Nydus sibling
+lookup. Use immutable tags and trusted conversion outputs. The first
+pull can use the original OCI digest while conversion runs. Other
+registries and cold digest-only pulls use OCI.
+
+The Image Manager stores each collection's chain IDs and pinned backends
+in `mount_records.db`. Recovery reacquires only prepared images without
+resolving the tags again. The last owner or checkpoint release removes
+the collection's references and records. Finish pulls before checkpointing.
+DinD requires the same node and bridge address on restore. The build
+profile below retains its separate broker and registration plan.
+
 Fresh environments acquire different opaque image collections. Sandboxd injects
 read-only collection/configuration mounts into the outer sandbox and configures
 the private file-backed upper. The node broker authenticates a private capability

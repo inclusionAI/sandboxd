@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/sirupsen/logrus"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
@@ -38,6 +39,7 @@ import (
 
 // Config corresponds to the [plugin.image] sandboxd configuration section.
 type Config struct {
+	ManagedPulls      bool
 	Conversion        conversion.Config
 	RegistrySchemes   map[string]string // Trusted exact-authority policy derived from managed profiles.
 	ManagementSocket  string            // Optional private Unix API for trusted runtime image preparation.
@@ -68,6 +70,8 @@ type Module struct {
 	mgr        distillfs.Manager
 	ociMgr     *oci.Manager
 	worker     *api.HttpWorker
+	registry   *imageregistry.Client
+	metadata   *lru.Cache[string, registryJSON]
 	service    api.Service
 	management *api.ManagementServer
 	closedOnce sync.Once
@@ -97,11 +101,11 @@ func NewModule(cfg Config) (*Module, error) {
 
 	var sharedRegistryClient *imageregistry.Client
 	var nydusClient *nydus.RegistryClient
-	if cfg.RegistryAuthsPath != "" || len(cfg.RegistrySchemes) > 0 {
+	if cfg.ManagedPulls || cfg.RegistryAuthsPath != "" || len(cfg.RegistrySchemes) > 0 {
 		var rerr error
 		sharedRegistryClient, rerr = imageregistry.NewClientWithRegistrySchemes(cfg.RegistryAuthsPath, cfg.RegistrySchemes)
 		if rerr != nil {
-			if len(cfg.RegistrySchemes) > 0 || cfg.Conversion.Enabled {
+			if cfg.ManagedPulls || len(cfg.RegistrySchemes) > 0 || cfg.Conversion.Enabled {
 				return nil, fmt.Errorf("managed Registry client: %w", rerr)
 			}
 			logrus.Warnf("imagemanager: registry client init failed (%v); proceeding without registry auth", rerr)
@@ -149,10 +153,13 @@ func NewModule(cfg Config) (*Module, error) {
 	}
 
 	var shared api.Service = worker
-	if cfg.ManagementSocket != "" {
+	if cfg.ManagementSocket != "" || cfg.ManagedPulls {
 		shared = api.NewSharedOCIService(worker)
 	}
-	m := &Module{cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, service: shared}
+	m := &Module{registry: sharedRegistryClient, cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, service: shared}
+	if cfg.ManagedPulls {
+		m.metadata, _ = lru.New[string, registryJSON](128)
+	}
 	if cfg.ManagementSocket != "" {
 		management, err := api.ListenManagement(cfg.ManagementSocket, shared, sharedRegistryClient)
 		if err != nil {
@@ -161,6 +168,8 @@ func NewModule(cfg Config) (*Module, error) {
 			return nil, fmt.Errorf("image management socket: %w", err)
 		}
 		m.management = management
+	} else if cfg.ManagedPulls {
+		m.management = api.NewManagement(shared)
 	}
 	m.healthy.Store(true)
 	return m, nil
@@ -193,7 +202,10 @@ func (m *Module) ReleaseManagedImages(ctx context.Context, owner string) error {
 	if m.management == nil {
 		return fmt.Errorf("managed image service unavailable")
 	}
-	return m.management.ReleaseOwner(ctx, owner)
+	if err := m.management.ReleaseOwner(ctx, owner); err != nil || !m.cfg.ManagedPulls {
+		return err
+	}
+	return m.worker.DropDinD(owner)
 }
 
 // Start currently has nothing to drive because the manager and worker start

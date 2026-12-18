@@ -1,0 +1,140 @@
+// Copyright (c) 2026 Ant Group Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/opencontainers/go-digest"
+	bolt "go.etcd.io/bbolt"
+)
+
+// A pending mount has a durable backend but may have been interrupted
+// before or after the bind. Only a successful bind can clear Pending.
+type DinDMount struct {
+	Backend string
+	Pending bool
+}
+
+type dindRecord struct {
+	Source string
+	Tag    string
+	DinDMount
+}
+
+func dindBucket(owner string) []byte { return []byte("dind/" + owner) }
+
+func (w *HttpWorker) dindRecord(owner, chain string) (r dindRecord, err error) {
+	err = w.mountStore.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(dindBucket(owner))
+		if b == nil {
+			return nil
+		}
+		if value := b.Get([]byte(chain)); value != nil {
+			return json.Unmarshal(value, &r)
+		}
+		return nil
+	})
+	return
+}
+
+func (w *HttpWorker) saveDinD(owner, chain string, r dindRecord) error {
+	value, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return w.mountStore.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(dindBucket(owner))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(chain), value)
+	})
+}
+
+func (w *HttpWorker) RegisterDinD(ctx context.Context, owner, chain, source, tag string) error {
+	unlock, err := w.dindOperations.Acquire(ctx, owner+"/"+chain)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r, err := w.dindRecord(owner, chain)
+	// The digest GET following a tag HEAD must not erase the conversion tag.
+	if err != nil || r.Backend != "" || r.Source != "" && tag == "" {
+		return err
+	}
+	return w.saveDinD(owner, chain, dindRecord{Source: source, Tag: tag})
+}
+
+func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, bind func(string) error) error {
+	unlock, err := w.dindOperations.Acquire(ctx, owner+"/"+chain)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r, err := w.dindRecord(owner, chain)
+	if err != nil {
+		return err
+	}
+	if r.Backend == "" {
+		source, err := name.NewDigest(r.Source, name.StrictValidation)
+		if err != nil {
+			return fmt.Errorf("unresolved image chain %s", chain)
+		}
+		r.Backend = source.Name()
+		if r.Tag != "" {
+			r.Backend = w.ManagedPullBackend(ctx, r.Tag, source)
+		}
+		r.Pending = true
+		if err := w.saveDinD(owner, chain, r); err != nil {
+			return err
+		}
+	}
+	if !r.Pending {
+		return nil
+	}
+	if err := bind(r.Backend); err != nil {
+		return err
+	}
+	r.Pending = false
+	return w.saveDinD(owner, chain, r)
+}
+
+func (w *HttpWorker) DinDMounts(owner string) (map[string]DinDMount, error) {
+	images := map[string]DinDMount{}
+	err := w.mountStore.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(dindBucket(owner))
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			var r dindRecord
+			if err := json.Unmarshal(v, &r); err != nil {
+				return err
+			}
+			if r.Backend != "" {
+				chain, err := digest.Parse(string(k))
+				if err != nil || chain.Algorithm() != digest.SHA256 {
+					return fmt.Errorf("invalid DinD chain")
+				}
+				images[string(k)] = r.DinDMount
+			}
+			return nil
+		})
+	})
+	return images, err
+}
+
+func (w *HttpWorker) DropDinD(owner string) error {
+	return w.mountStore.db.Update(func(tx *bolt.Tx) error {
+		key := dindBucket(owner)
+		if tx.Bucket(key) == nil {
+			return nil
+		}
+		return tx.DeleteBucket(key)
+	})
+}

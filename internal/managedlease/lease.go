@@ -53,6 +53,15 @@ func syncDirectory(path string) error {
 // Lock serializes retirement, reference changes, and the node broker's image
 // operations. The broker uses flock(LOCK_EX) on this same regular file.
 func (s Store) Lock(ctx context.Context, id string, allowRetired bool) (*os.File, error) {
+	return s.lock(ctx, id, allowRetired, unix.LOCK_EX)
+}
+
+// ReadLock lets independent pulls run concurrently while fencing collection.
+func (s Store) ReadLock(ctx context.Context, id string) (*os.File, error) {
+	return s.lock(ctx, id, false, unix.LOCK_SH)
+}
+
+func (s Store) lock(ctx context.Context, id string, allowRetired bool, mode int) (*os.File, error) {
 	if !collectionID.MatchString(id) {
 		return nil, fmt.Errorf("invalid managed collection identity")
 	}
@@ -66,7 +75,7 @@ func (s Store) Lock(ctx context.Context, id string, allowRetired bool) (*os.File
 			f.Close()
 			return nil, err
 		}
-		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		err = unix.Flock(fd, mode|unix.LOCK_NB)
 		if err == nil {
 			break
 		}

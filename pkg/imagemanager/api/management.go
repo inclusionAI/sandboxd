@@ -31,7 +31,6 @@ type RegistryMetadataReader interface {
 type ManagementServer struct {
 	server  *http.Server
 	done    chan struct{}
-	release func()
 	cancel  context.CancelFunc
 	active  sync.WaitGroup
 	closing sync.Mutex
@@ -71,6 +70,12 @@ func (s *ManagementServer) ReleaseOwner(ctx context.Context, owner string) error
 	}
 	defer done()
 	return s.mounts.releaseOwner(ctx, owner)
+}
+
+// NewManagement shares managed owners without opening the private broker API.
+func NewManagement(service ManagedImageMounter) *ManagementServer {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &ManagementServer{ctx: ctx, cancel: cancel, mounts: newManagedMounts(service)}
 }
 
 // ListenManagement is opt-in and only accepts immutable image references.
@@ -137,7 +142,7 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "media_type": mediaType})
 		})
 	}
-	mounts := newManagedMounts(service)
+	result := NewManagement(service)
 	ownerPattern := regexp.MustCompile(`^[a-f0-9]{32}$`)
 	mux.HandleFunc("/oci_mount", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -168,7 +173,7 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 			http.Error(w, "immutable sha256 image reference required", http.StatusBadRequest)
 			return
 		}
-		response, err := mounts.acquire(r.Context(), request.Owner, &request.OCIMountRequest)
+		response, err := result.mounts.acquire(r.Context(), request.Owner, &request.OCIMountRequest)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -176,8 +181,7 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(response)
 	})
-	serverCtx, cancel := context.WithCancel(context.Background())
-	result := &ManagementServer{done: make(chan struct{}), cancel: cancel, mounts: mounts, ctx: serverCtx}
+	result.done = make(chan struct{})
 	result.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		result.closing.Lock()
 		if result.closed {
@@ -189,8 +193,8 @@ func ListenManagement(path string, service ManagedImageMounter, readers ...Regis
 		result.closing.Unlock()
 		defer result.active.Done()
 		mux.ServeHTTP(w, r)
-	}), BaseContext: func(net.Listener) context.Context { return serverCtx }, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
-	result.release = mounts.close
+	}), BaseContext: func(net.Listener) context.Context { return result.ctx }, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+
 	go func() { defer close(result.done); _ = result.server.Serve(listener) }()
 	return result, nil
 }
@@ -201,15 +205,17 @@ func (s *ManagementServer) Close() {
 		s.closed = true
 		s.closing.Unlock()
 		s.cancel()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := s.server.Shutdown(ctx); err != nil {
-			_ = s.server.Close()
+		if s.server != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := s.server.Shutdown(ctx); err != nil {
+				_ = s.server.Close()
+			}
+			<-s.done
 		}
-		<-s.done
 		// Closing sockets alone does not join handlers. Their preparation/rollback
 		// must finish before releasing service-owned image leases.
 		s.active.Wait()
-		s.release()
+		s.mounts.close()
 	})
 }
