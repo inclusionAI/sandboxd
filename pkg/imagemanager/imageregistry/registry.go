@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -162,6 +163,16 @@ func (c *Client) FetchImageWithFallback(ctx context.Context, imageRef string, pr
 	return c.FetchImage(ctx, normalized, "", false)
 }
 
+// Resolve metadata and backing images for the same native platform.
+func (c *Client) remoteOptions(ctx context.Context, proxy string) []remote.Option {
+	return []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithPlatform(v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}),
+		remote.WithAuthFromKeychain(c.keychain),
+		remote.WithTransport(c.getOrCreateTransport(proxy)),
+	}
+}
+
 // FetchImage fetches an image from the registry with authentication and optional proxy.
 func (c *Client) FetchImage(ctx context.Context, imageRef string, proxyURL string, useHTTP bool) (v1.Image, error) {
 	if c == nil {
@@ -183,13 +194,11 @@ func (c *Client) FetchImage(ctx context.Context, imageRef string, proxyURL strin
 	parseDuration := time.Since(stageStart)
 
 	stageStart = time.Now()
-	options := []remote.Option{remote.WithAuthFromKeychain(c.keychain), remote.WithContext(ctx)}
+	options := c.remoteOptions(ctx, proxyURL)
 	if _, ok := ctx.Value(rateLimitCancelKey{}).(context.CancelCauseFunc); ok {
 		// Bootstrap preparation owns retries and their deadline.
 		options = append(options, remote.WithRetryBackoff(remote.Backoff{Steps: 1}))
 	}
-	transport := c.getOrCreateTransport(proxyURL)
-	options = append(options, remote.WithTransport(transport))
 	transportDuration := time.Since(stageStart)
 
 	stageStart = time.Now()

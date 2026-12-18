@@ -118,7 +118,7 @@ func (c *Client) ConfigBlob(ctx context.Context, reference, proxy string) ([]byt
 // Manifest preserves the original registry response, including multi-platform indexes.
 func (c *Client) Manifest(ctx context.Context, ref name.Reference, proxy string) (*remote.Descriptor, error) {
 	get := func(target name.Reference, via string) (*remote.Descriptor, error) {
-		return remote.Get(target, remote.WithContext(ctx), remote.WithAuthFromKeychain(c.keychain), remote.WithTransport(c.getOrCreateTransport(via)))
+		return remote.Get(target, c.remoteOptions(ctx, via)...)
 	}
 	if proxy != "" {
 		target, err := name.ParseReference(ref.Name(), name.Insecure)
