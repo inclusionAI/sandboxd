@@ -56,7 +56,7 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		return err
 	}
 
-	hostIPs := sets.New[string]()
+	hostIPs, conflicts := sets.New[string](), sets.New[string]()
 	peerByIP := make(map[string]net.Interface)
 	tapByIP := make(map[string]net.Interface)
 	for _, dev := range devs {
@@ -64,6 +64,12 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		case strings.HasPrefix(dev.Name, config.HostVethPrefix):
 			ip := util.VethToIp(dev.Name)
 			if ip.To4() != nil && ipv4Net.Contains(ip) {
+				host, _ := util.IpToVeth(ip.String())
+				if _, err := lookupHostVeth(m.links(), dev.Name); err != nil || host != dev.Name {
+					logrus.Warnf("protect IP %s: unverified host veth %q (%v)", ip, dev.Name, err)
+					conflicts.Insert(ip.String())
+					continue
+				}
 				hostIPs.Insert(ip.String())
 			}
 		case strings.HasPrefix(dev.Name, config.PeerVethPrefix):
@@ -140,12 +146,22 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 		return err
 	}
 	knownNetNS := bundles.uncertain.Clone()
-	held := bundles.uncertainIPs.Clone()
+	held := bundles.uncertainIPs.Union(conflicts)
 	for path, owner := range bundles.published {
 		knownNetNS.Insert(path)
 		// A matching durable key is accounted for below, after recovery.
 		if !m.usingInterfaces.has(owner.key) {
-			held.Insert(owner.resource.Ip.String())
+			ip := owner.resource.Ip.String()
+			// Only track generated addresses withheld solely by publication.
+			// Multiple old tokens must clear their paths independently.
+			if ips.Has(ip) && durableIPs[ip] == 0 && activeTapByIP[ip] == "" &&
+				!conflicts.Has(ip) && !bundles.uncertainIPs.Has(ip) && !bundles.writtenIPs.Has(ip) {
+				if m.heldBundles == nil {
+					m.heldBundles = make(map[string]*NetResource)
+				}
+				m.heldBundles[owner.key] = owner.resource
+			}
+			held.Insert(ip)
 		}
 	}
 	for _, claim := range ephemeralLeases {
@@ -165,7 +181,7 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 			err = fmt.Errorf("multiple durable leases")
 		case tapOnHost || m.retiring[claim.key]:
 			err = fmt.Errorf("conflicting TAP or discard intent")
-		case bundles.uncertainIPs.Has(ip):
+		case bundles.uncertainIPs.Has(ip) || conflicts.Has(ip):
 			err = fmt.Errorf("ambiguous ephemeral IP ownership")
 		case shared:
 			err = m.retireLease(claim.key)
@@ -214,6 +230,9 @@ func (m *InterfaceManager) loadLeases(ips sets.Set[string], keys []string) error
 			stored, parseErr := NewNetResource(activeID)
 			if parseErr != nil {
 				return parseErr
+			}
+			if conflicts.Has(ip) {
+				return fmt.Errorf("active pooled TAP for %s conflicts with an unverified host device", ip)
 			}
 			// An ifindex mismatch on an active lease means the kernel device
 			// was replaced externally: sandboxd never recreates a leased TAP
@@ -582,6 +601,28 @@ func (m *InterfaceManager) retryRuncDelete(key string, r *NetResource) error {
 		checkRuntimeMarkers(filepath.Join(m.sandboxRoot, r.OwnerID)) != errAwaitRuncDelete {
 		return fmt.Errorf("cannot verify exclusive runc bundle for %s", ip)
 	}
+	if err := m.verifyRuncVacancy(key, r); err != nil {
+		if err == errCompetingIP {
+			return quarantineConflict()
+		}
+		return err
+	}
+	if err := m.deleteLeasedNamespace(r); err != nil {
+		return err
+	}
+	if _, err := m.namespaceInode(r.NetNSPath); !os.IsNotExist(err) {
+		return fmt.Errorf("cannot confirm removal of namespace %s", r.NetNSPath)
+	}
+	return m.dropDestroyed(key, ip)
+}
+
+var errCompetingIP = errors.New("competing network lease")
+
+// A nonempty key must still own the durable lease. After Drop no key
+// may claim the IP or path. Both cases require an empty host inventory
+// for this IP, and neither permits deleting a new device.
+func (m *InterfaceManager) verifyRuncVacancy(key string, r *NetResource) error {
+	ip := r.Ip.String()
 	if m.db == nil {
 		return fmt.Errorf("missing network lease store")
 	}
@@ -593,16 +634,16 @@ func (m *InterfaceManager) retryRuncDelete(key string, r *NetResource) error {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return err
 	}
-	if !slices.Contains(state.Items, key) || slices.Contains(state.Retiring, key) {
+	if key != "" && (!slices.Contains(state.Items, key) || slices.Contains(state.Retiring, key)) {
 		return fmt.Errorf("cannot verify durable lease for %s", ip)
 	}
-	for _, other := range append(state.Items, m.usingInterfaces.snapshot()...) {
-		if other == key {
+	for _, other := range append(append(state.Items, state.Retiring...), m.usingInterfaces.snapshot()...) {
+		if key != "" && other == key {
 			continue
 		}
 		next, err := NewNetResource(other)
 		if err == nil && next.Ip.Equal(r.Ip) {
-			return quarantineConflict()
+			return errCompetingIP
 		}
 		if err != nil || filepath.Clean(next.NetNSPath) == r.NetNSPath {
 			return fmt.Errorf("cannot exclude competing lease for %s", ip)
@@ -619,11 +660,5 @@ func (m *InterfaceManager) retryRuncDelete(key string, r *NetResource) error {
 			return fmt.Errorf("replacement device for %s", ip)
 		}
 	}
-	if err := m.deleteLeasedNamespace(r); err != nil {
-		return err
-	}
-	if _, err := m.namespaceInode(r.NetNSPath); !os.IsNotExist(err) {
-		return fmt.Errorf("cannot confirm removal of namespace %s", r.NetNSPath)
-	}
-	return m.dropDestroyed(key, ip)
+	return nil
 }

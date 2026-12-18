@@ -86,6 +86,7 @@ type InterfaceManager struct {
 	tornDown           map[string]string
 	compensations      map[string]*vethCreation
 	quarantined        map[string]error
+	heldBundles        map[string]*NetResource // publication surviving Drop, outside total
 
 	stopCh    chan struct{}
 	runDoneCh chan struct{}
@@ -292,7 +293,7 @@ func (m *InterfaceManager) Deactivate(id string) error {
 	unlock, _ := m.leaseLocks.Acquire(context.Background(), id)
 	defer unlock()
 	m.mu.Lock()
-	skip := !m.usingInterfaces.has(id) || m.tornDown[id] != "" || m.retiring[id]
+	skip := !m.usingInterfaces.has(id) || m.tornDown[id] != ""
 	m.mu.Unlock()
 	if skip {
 		return nil
@@ -307,12 +308,12 @@ func (m *InterfaceManager) Deactivate(id string) error {
 
 func (m *InterfaceManager) deactivate(id string, r *NetResource) (*NetResource, error) {
 	m.mu.Lock()
-	idle := m.down[id]
+	idle, retiring := m.down[id], m.retiring[id]
 	m.mu.Unlock()
 	if idle != nil {
 		return idle, nil
 	}
-	if err := m.setTapState(r, false); err != nil {
+	if err := m.applyTapState(r, false, retiring); err != nil {
 		return nil, err
 	}
 	r.OwnerID, r.LeaseID = "", ""
@@ -331,7 +332,11 @@ func (m *InterfaceManager) releaseKey(id string, discard, runcDeleted bool, atte
 	defer unlock()
 	m.mu.Lock()
 	if !m.usingInterfaces.has(id) {
+		held := m.heldBundles[id]
 		m.mu.Unlock()
+		if runcDeleted && held != nil {
+			m.recheckBundle(id, held, true)
+		}
 		return nil
 	}
 	if m.frozen != nil {
@@ -399,6 +404,57 @@ func (m *InterfaceManager) releaseKey(id string, discard, runcDeleted bool, atte
 		}
 	}
 	return m.dropDestroyed(id, r.Ip.String())
+}
+
+// A crash after Drop can leave a published bundle as the only reason
+// an IP was withheld at startup. The path lock excludes another setup
+// while we check the disk, namespace and host. Never tear anything down.
+func (m *InterfaceManager) recheckBundle(key string, r *NetResource, confirmed bool) {
+	path, ip := r.NetNSPath, r.Ip.String()
+	unlock, _ := m.pathLocks.Acquire(context.Background(), path)
+	defer unlock()
+	id, err := sandboxIDFromEphemeralNetNSPath(path)
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(m.sandboxRoot, id)
+	_, err = os.Lstat(dir)
+	missing := os.IsNotExist(err)
+	// The server confirms runc Delete before removing the directory.
+	// Only that exact token can discharge its own remaining publication.
+	if !missing && (!confirmed || err != nil || r.OwnerID != id || r.LeaseID == "" ||
+		r.NetNSInode == 0 || checkRuntimeMarkers(dir) != errAwaitRuncDelete) {
+		return
+	}
+	if _, err := m.namespaceInode(path); !os.IsNotExist(err) {
+		return
+	}
+	b, err := m.ephemeralBundles("")
+	if err != nil || b.uncertain.Has(path) || b.uncertainIPs.Has(ip) || b.written[path] != "" || b.writtenIPs.Has(ip) {
+		return
+	}
+	if missing {
+		if b.published[path].key != "" || len(b.byIP[ip]) != 0 {
+			return
+		}
+	} else if b.published[path].key != key || len(b.byIP[ip]) != 1 {
+		return
+	}
+	if m.verifyRuncVacancy("", r) != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed && m.frozen == nil && m.heldBundles[key] == r {
+		delete(m.heldBundles, key)
+		for _, other := range m.heldBundles {
+			if other.Ip.Equal(r.Ip) {
+				return
+			}
+		}
+		m.idleIp.Push(ip)
+		m.wakeHead()
+	}
 }
 
 func (m *InterfaceManager) dropDestroyed(id, ip string) error {
@@ -838,29 +894,30 @@ func (m *InterfaceManager) destroyDevice(dev net.Interface) error {
 		return nil
 	}
 	ip := util.VethToIp(dev.Name)
-	hostVethName, _ := util.IpToVeth(ip.String())
-	/*
-		    On Host
-			ip link del vethPair.hostVeth
-	*/
-	// try to get host veth
-	hostVeth, err := ops.LinkByName(hostVethName)
+	host, peer := util.IpToVeth(ip.String())
+	if ip.To4() == nil || (dev.Name != host && dev.Name != peer) {
+		return fmt.Errorf("invalid veth name %q", dev.Name)
+	}
+	link, err := lookupHostVeth(ops, host)
 	if err != nil {
-		var notFound netlink.LinkNotFoundError
-		if errors.As(err, &notFound) {
+		var missing netlink.LinkNotFoundError
+		if errors.As(err, &missing) {
 			return nil
 		}
-		return fmt.Errorf("get host device %s failed: %w", hostVethName, err)
+		return err
 	}
+	return ops.LinkDel(link)
+}
 
-	// 3. host device exists. delete it.
-	if hostVeth != nil {
-		if err = ops.LinkDel(hostVeth); err != nil {
-			return err
-		}
+func lookupHostVeth(ops linkOperations, name string) (netlink.Link, error) {
+	link, err := ops.LinkByName(name)
+	if err != nil {
+		return nil, fmt.Errorf("get host device %s: %w", name, err)
 	}
-
-	return nil
+	if link == nil || link.Attrs().Name != name || link.Type() != "veth" {
+		return nil, fmt.Errorf("cannot verify host veth %s", name)
+	}
+	return link, nil
 }
 
 type NetResource struct {
@@ -899,6 +956,10 @@ func NewNetResource(str string) (*NetResource, error) {
 // So an interface cache larger than maxTaskCount is meaningless.
 func calcluteCacheSize(cacheSize int) int {
 	cellNum, err := getLocalCpuNum()
+	return cacheSizeForCPU(cacheSize, cellNum, err)
+}
+
+func cacheSizeForCPU(cacheSize, cellNum int, err error) int {
 	if err != nil {
 		logrus.Errorf("get local cpu num failed: %v", err)
 		return cacheSize

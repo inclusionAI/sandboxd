@@ -701,3 +701,69 @@ func TestPoolHighWatermarkAboveCPU(t *testing.T) {
 	require.Equal(t, 8, o.High)
 	require.Equal(t, 8, o.Workers)
 }
+
+// Also run alone in a fresh race-enabled test binary to exercise sync.Once.
+func TestPoolOptionsColdStart(t *testing.T) {
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			if _, err := PoolOptions(config.ResourceConfig{MaxInstanceNum: 32, InterfaceCacheSize: 4}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestPoolEvictionWithHeldIP(t *testing.T) {
+	m := testPool(2, 1)
+	require.Equal(t, "10.88.0.2", m.idleIp.Pop())
+	idle := seedTap(m)
+	m.size = 0
+	_, err := m.AllocateEphemeral("sbox-over")
+	require.ErrorIs(t, err, errord.ErrResourceExhausted)
+	m.size = 2
+	r, err := m.admit(context.Background(), true)
+	require.NoError(t, err)
+	require.Equal(t, 1, m.creating)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = m.handoff(ctx, "sbox-cancel", r, true, &allocationTiming{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Same(t, idle, m.interfaces.Top())
+	ops := m.linkOps.(*poolLinks)
+	ops.del = func(netlink.Link) error { return unix.EBUSY }
+	_, err = m.AllocateEphemeral("sbox-busy")
+	require.ErrorIs(t, err, unix.EBUSY)
+	require.Same(t, idle, m.interfaces.Top())
+	ops.del = nil
+	key, err := m.AllocateEphemeral("sbox-new")
+	require.NoError(t, err)
+	require.Equal(t, "10.88.0.3", idleResource(key).Ip.String())
+	require.Equal(t, 1, m.total)
+	require.Zero(t, m.creating)
+	require.Empty(t, m.idleIp.List())
+}
+
+func TestPoolFrozenAccounting(t *testing.T) {
+	for _, ephemeral := range []bool{true, false} {
+		m := testPool(1, 1)
+		db := &ambiguousStore{DbStore: m.db, unreadable: true}
+		m.db = db
+		ops := m.linkOps.(*poolLinks)
+		ops.down = func(netlink.Link) error { t.Fatal("unexpected Down"); return nil }
+		ops.del = ops.down
+		m.deleteNetNS = func(string) error { t.Fatal("unexpected unmount"); return nil }
+		key, err := m.allocate(context.Background(), "sbox-frozen", ephemeral)
+		require.Error(t, err)
+		require.Empty(t, key)
+		require.True(t, m.isFrozen())
+		using, idle := m.Status()
+		require.Equal(t, []string{"10.88.0.2"}, using)
+		require.Equal(t, m.total, len(using)+len(idle))
+		require.Equal(t, 1, db.writes)
+	}
+}

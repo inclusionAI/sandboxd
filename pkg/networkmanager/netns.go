@@ -132,7 +132,7 @@ func (m *InterfaceManager) setupEphemeralNetwork(sandboxID string, resource *Net
 		return "", fmt.Errorf("move ephemeral peer veth into netns: %w", err)
 	}
 
-	handle, err := netlink.NewHandleAt(namespace)
+	handle, err := openNamespaceRoute(namespace)
 	if err != nil {
 		return "", fmt.Errorf("open ephemeral netns netlink handle: %w", err)
 	}
@@ -252,4 +252,8 @@ func deleteEphemeralNetNS(path string) error {
 		return fmt.Errorf("delete network namespace %s: %w", path, err)
 	}
 	return nil
+}
+
+func openNamespaceRoute(namespace netns.NsHandle) (*netlink.Handle, error) {
+	return netlink.NewHandleAt(namespace, unix.NETLINK_ROUTE)
 }

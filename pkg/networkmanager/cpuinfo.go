@@ -44,9 +44,6 @@ var (
 )
 
 func getLocalCpuNum() (int, error) {
-	if cpuNum > 0 {
-		return cpuNum, nil
-	}
 	fetchCpu.Do(func() {
 		cpuNum, cpuError = detectLocalCpuNum(cgroups.Mode(), os.ReadFile)
 	})

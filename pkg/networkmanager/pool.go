@@ -83,7 +83,7 @@ func (m *InterfaceManager) admit(ctx context.Context, ephemeral bool) (reservati
 				}
 			}
 			canGrow := m.total < m.size && m.idleIp.Length() > 0
-			evict := ephemeral && m.total == m.size && m.interfaces.Length() > 0
+			evict := ephemeral && !canGrow && m.total <= m.size && m.interfaces.Length() > 0
 			if canGrow || evict {
 				if m.creating < max(1, m.options.Workers) {
 					m.creating++
@@ -297,6 +297,7 @@ func (m *InterfaceManager) prepareTap(ctx context.Context, id string, r reservat
 		}
 	}
 	if m.isFrozen() {
+		m.putBack(r, err)
 		return "", err
 	}
 	err = rollbackError(err, m.setTapState(tap, false))
@@ -343,6 +344,7 @@ func (m *InterfaceManager) prepareVeth(ctx context.Context, id string, r reserva
 		}
 	}
 	if m.isFrozen() {
+		m.putBack(r, err)
 		return "", nil, err
 	}
 	if v != nil {

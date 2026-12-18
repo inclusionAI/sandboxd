@@ -134,7 +134,7 @@ func TestEphemeralRecoveryProtectsSameIDSuccessor(t *testing.T) {
 				mountDir := t.TempDir()
 				require.NoError(t, os.WriteFile(filepath.Join(mountDir, "runc-sbox-retry"), nil, 0600))
 				host, _ := util.IpToVeth("10.88.0.3")
-				links := &fakeLinkOperations{link: &netlink.Dummy{}}
+				links := &fakeLinkOperations{link: &netlink.Veth{}}
 				m := &InterfaceManager{IpRange: "10.88.0.1/16", sandboxRoot: root, linkOps: links, idleIp: util.New(""), interfaces: util.New[*NetResource](nil),
 					listLinks:   func() ([]net.Interface, error) { return []net.Interface{{Name: host}}, nil },
 					listNetNS:   func() ([]os.DirEntry, error) { return os.ReadDir(mountDir) },
@@ -157,7 +157,7 @@ func TestEphemeralRecoveryProtectsSameIDSuccessor(t *testing.T) {
 
 func TestEphemeralDestroyRetryAndSetupOwnership(t *testing.T) {
 	const id = "sbox-retry"
-	links := &fakeLinkOperations{link: &netlink.Dummy{}}
+	links := &fakeLinkOperations{link: &netlink.Veth{}}
 	mounted := false
 	unmounts := 0
 	m := &InterfaceManager{db: store.NewMockStore(), linkOps: links, idleIp: util.New(""), interfaces: util.New[*NetResource](nil), size: 2,

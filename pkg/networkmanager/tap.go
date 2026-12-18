@@ -159,6 +159,10 @@ func (m *InterfaceManager) tapResource(link netlink.Link, ip net.IP) (*NetResour
 }
 
 func (m *InterfaceManager) setTapState(resource *NetResource, up bool) error {
+	return m.applyTapState(resource, up, false)
+}
+
+func (m *InterfaceManager) applyTapState(resource *NetResource, up, retiring bool) error {
 	if resource == nil || resource.Interface == nil {
 		return errors.New("TAP resource interface is missing")
 	}
@@ -170,6 +174,9 @@ func (m *InterfaceManager) setTapState(resource *NetResource, up bool) error {
 		)
 	}
 	if resource.EndpointType != EndpointTypeTap {
+		if retiring {
+			return fmt.Errorf("cannot verify retiring TAP")
+		}
 		return nil
 	}
 	ip4 := resource.Ip.To4()
@@ -193,8 +200,19 @@ func (m *InterfaceManager) setTapState(resource *NetResource, up bool) error {
 	if err != nil {
 		return fmt.Errorf("find pooled TAP %s: %w", expectedName, err)
 	}
+	if link == nil || link.Attrs().Name != expectedName {
+		return fmt.Errorf("cannot verify pooled TAP %s", expectedName)
+	}
 	if link.Type() != "tuntap" {
 		return fmt.Errorf("pooled endpoint %s has type %q, want tuntap", expectedName, link.Type())
+	}
+	// A failed Discard can leave a live TAP. Fence only that device,
+	// without repairing or adopting a replacement.
+	if retiring {
+		if resource.Interface.Index <= 0 || link.Attrs().Index != resource.Interface.Index {
+			return fmt.Errorf("cannot verify retiring TAP %s", expectedName)
+		}
+		return ops.LinkSetDown(link)
 	}
 	// Host-side drift (stale bridge attach, host MAC randomised by an
 	// unclean predecessor or foreign tooling) is repaired in place instead of

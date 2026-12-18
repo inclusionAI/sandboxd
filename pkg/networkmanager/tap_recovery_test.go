@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/inclusionAI/sandboxd/internal/util"
@@ -297,4 +298,41 @@ func TestLoadFinishesDiscardOnlyOnOriginalTAP(t *testing.T) {
 	require.Empty(t, original.manager.interfaces.List())
 	require.True(t, original.manager.idleIp.Has("10.88.0.5"))
 	require.Equal(t, storedInterfaceIDs{Items: []string{}}, readLeaseSnapshot(t, leases.db))
+}
+
+func TestDiscardBusyStillFencesOriginalTap(t *testing.T) {
+	f := newTapRecoveryFixture(t, convergedTap(t, 13))
+	m, ops := f.manager, f.linkOps
+	m.db, m.total = newEphemeralFixture(t).db, 1
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
+	key, err := m.AllocateFor("sbox-busy")
+	require.NoError(t, err)
+	ops.deleteErr = unix.EBUSY
+	require.ErrorIs(t, m.Discard(key), unix.EBUSY)
+	require.Equal(t, []string{key}, readLeaseSnapshot(t, m.db).Retiring)
+	ops.link.Attrs().Index++
+	require.Error(t, m.Deactivate(key))
+	require.Zero(t, ops.setDownCount)
+	ops.link.Attrs().Index--
+	ops.setDownErr = unix.EIO
+	require.ErrorIs(t, m.Deactivate(key), unix.EIO)
+	ops.setDownErr, ops.deleteErr = nil, nil
+	require.NoError(t, m.Deactivate(key))
+	require.NoError(t, m.Deactivate(key))
+	require.Equal(t, 2, ops.setDownCount)
+	require.NoError(t, m.Release(key))
+	require.Zero(t, m.interfaces.Length())
+	require.Zero(t, m.total)
+	require.Equal(t, "10.88.0.5", m.idleIp.Pop())
+	m.interfaces.Push(idleResource(activeLeaseWithIfindex(t, 13)))
+	m.total++
+	next, err := m.AllocateFor("sbox-next")
+	require.NoError(t, err)
+	ops.deleted = nil
+	require.NoError(t, m.Deactivate(key))
+	require.NoError(t, m.Discard(key))
+	require.NoError(t, m.Release(key))
+	require.Nil(t, ops.deleted)
+	require.True(t, m.usingInterfaces.has(next))
+	require.Equal(t, 2, ops.setDownCount)
 }

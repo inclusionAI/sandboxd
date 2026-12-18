@@ -38,7 +38,7 @@ func newEphemeralFixture(t *testing.T) *ephemeralFixture {
 	db, err := store.Open(filepath.Join(t.TempDir(), "network.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	return &ephemeralFixture{t.TempDir(), t.TempDir(), db, &fakeLinkOperations{link: &netlink.Dummy{}}}
+	return &ephemeralFixture{t.TempDir(), t.TempDir(), db, &fakeLinkOperations{link: &netlink.Veth{}}}
 }
 
 func (f *ephemeralFixture) manager(hosts ...string) *InterfaceManager {
@@ -655,4 +655,98 @@ func allocateFixtureVeth(m *InterfaceManager, id, ip string) (string, error) {
 		return &vethCreation{resource: &NetResource{Interface: &net.Interface{Name: peer}, Ip: net.ParseIP(ip)}}, nil
 	}
 	return m.AllocateEphemeral(id)
+}
+
+func TestRuncPostDropRecovery(t *testing.T) {
+	const ip = "10.88.0.2"
+	for _, confirmed := range []bool{false, true} {
+		f := newEphemeralFixture(t)
+		first := f.manager()
+		key := f.startRunc(t, first)
+		require.NoError(t, first.ReleaseAfterRuncDelete(key))
+		require.Empty(t, f.snapshot(t))
+		if !confirmed {
+			other := f.manager()
+			require.NoError(t, other.ReleaseAfterRuncDelete(f.start(t, other, "sbox-b", ip, true)))
+		}
+		m := f.manager()
+		m.size, m.buildVeth = 1, first.buildVeth
+		require.NoError(t, m.load(sets.New(ip)))
+		require.NoError(t, m.Release(key))
+		m.maintainLeases()
+		require.Empty(t, m.idleIp.List())
+		dir := filepath.Join(f.root, "sbox-a")
+		if confirmed {
+			require.NoError(t, m.ReleaseAfterRuncDelete(key))
+			require.NoError(t, os.RemoveAll(dir))
+		} else {
+			require.NoError(t, os.RemoveAll(dir))
+			m.maintainLeases()
+			require.Empty(t, m.idleIp.List())
+			require.NoError(t, os.RemoveAll(filepath.Join(f.root, "sbox-b")))
+			m.maintainLeases()
+		}
+		require.Equal(t, []string{ip}, m.idleIp.List())
+		require.NoError(t, m.ReleaseAfterRuncDelete(key))
+		m.maintainLeases()
+		require.Equal(t, []string{ip}, m.idleIp.List())
+		next, err := m.AllocateEphemeral("sbox-a")
+		require.NoError(t, err)
+		require.NotEqual(t, key, next)
+		require.NoError(t, m.ReleaseAfterRuncDelete(key))
+		m.maintainLeases()
+		require.Empty(t, m.idleIp.List())
+		require.Equal(t, []string{next}, f.snapshot(t))
+		require.FileExists(t, filepath.Join(f.mounts, "runc-sbox-a"))
+	}
+}
+
+func TestRuncPostDropConflict(t *testing.T) {
+	const ip = "10.88.0.2"
+	f := newEphemeralFixture(t)
+	first := f.manager()
+	key := f.startRunc(t, first)
+	require.NoError(t, first.ReleaseAfterRuncDelete(key))
+	m := f.manager()
+	require.NoError(t, m.load(sets.New(ip)))
+	mount := filepath.Join(f.mounts, "runc-sbox-a")
+	require.NoError(t, os.WriteFile(mount, nil, 0600))
+	require.NoError(t, m.ReleaseAfterRuncDelete(key))
+	require.Empty(t, m.idleIp.List())
+	require.NoError(t, os.Remove(mount))
+	require.NoError(t, os.RemoveAll(filepath.Join(f.root, "sbox-a")))
+	m.listLinks = f.manager(ip).listLinks
+	m.maintainLeases()
+	require.Empty(t, m.idleIp.List())
+	m.listLinks = first.listLinks
+	other := f.start(t, f.manager(), "sbox-other", ip, true)
+	m.maintainLeases()
+	require.Empty(t, m.idleIp.List())
+	require.NoError(t, os.RemoveAll(filepath.Join(f.root, "sbox-other")))
+	m.maintainLeases()
+	require.Empty(t, m.idleIp.List())
+	require.Equal(t, []string{other}, f.snapshot(t))
+}
+
+func TestHostVethIdentity(t *testing.T) {
+	const ip = "10.88.0.2"
+	host, peer := util.IpToVeth(ip)
+	attrs := netlink.LinkAttrs{Name: host, Index: 73}
+	for _, link := range []netlink.Link{
+		&netlink.Dummy{LinkAttrs: attrs}, &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "other"}},
+		&netlink.GenericLink{LinkAttrs: attrs, LinkType: "veth"},
+	} {
+		f := newEphemeralFixture(t)
+		m := f.manager(ip)
+		f.links.link = link
+		require.NoError(t, m.load(sets.New(ip)))
+		if link.Type() == "veth" && link.Attrs().Name == host {
+			require.Same(t, link, f.links.deleted)
+			require.Equal(t, []string{ip}, m.idleIp.List())
+			continue
+		}
+		require.Empty(t, m.idleIp.List())
+		require.Error(t, m.destroyDevice(net.Interface{Name: peer}))
+		require.Nil(t, f.links.deleted)
+	}
 }

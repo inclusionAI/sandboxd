@@ -165,36 +165,24 @@ func TestLoadRejectsActiveLegacyPooledVeth(t *testing.T) {
 }
 
 func TestCalcluteCacheSize(t *testing.T) {
-	rawCacheSize := 10000
-	getLocalCpuNumPatches := gomonkey.ApplyFunc(getLocalCpuNum, func() (int, error) {
-		return 2, nil
-	})
-	cacheSize := calcluteCacheSize(rawCacheSize)
-	getLocalCpuNumPatches.Reset()
-	assert.Equal(t, 4, cacheSize)
-
-	getLocalCpuNumPatches = gomonkey.ApplyFunc(getLocalCpuNum, func() (int, error) {
-		return 1, errors.New("fake error for getLocalCpuNum")
-	})
-	defer getLocalCpuNumPatches.Reset()
-
-	cacheSize = calcluteCacheSize(rawCacheSize)
-	assert.Equal(t, rawCacheSize, cacheSize)
+	assert.Equal(t, 4, cacheSizeForCPU(10000, 2, nil))
+	assert.Equal(t, 1, cacheSizeForCPU(1, 2, nil))
+	assert.Equal(t, 10000, cacheSizeForCPU(10000, 1, errors.New("read CPU limit")))
 }
 
 func TestDestroyDevice(t *testing.T) {
 	t.Run("missing link", func(t *testing.T) {
 		ops := &fakeLinkOperations{lookupErr: netlink.LinkNotFoundError{}}
 		m := &InterfaceManager{linkOps: ops}
-		assert.NoError(t, m.destroyDevice(net.Interface{Name: "eth0"}))
+		assert.NoError(t, m.destroyDevice(net.Interface{Name: "pv.0a580002"}))
 		assert.Nil(t, ops.deleted)
 	})
 
 	t.Run("delete link", func(t *testing.T) {
-		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "host-veth"}}
+		link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "hv.0a580002"}}
 		ops := &fakeLinkOperations{link: link}
 		m := &InterfaceManager{linkOps: ops}
-		assert.NoError(t, m.destroyDevice(net.Interface{Name: "eth0"}))
+		assert.NoError(t, m.destroyDevice(net.Interface{Name: "pv.0a580002"}))
 		assert.Same(t, link, ops.deleted)
 		assert.NotEmpty(t, ops.lookupName)
 	})
@@ -202,17 +190,17 @@ func TestDestroyDevice(t *testing.T) {
 	t.Run("lookup error", func(t *testing.T) {
 		ops := &fakeLinkOperations{lookupErr: errors.New("lookup failed")}
 		m := &InterfaceManager{linkOps: ops}
-		err := m.destroyDevice(net.Interface{Name: "eth0"})
+		err := m.destroyDevice(net.Interface{Name: "pv.0a580002"})
 		assert.ErrorContains(t, err, "lookup failed")
 	})
 
 	t.Run("delete error", func(t *testing.T) {
 		ops := &fakeLinkOperations{
-			link:      &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "host-veth"}},
+			link:      &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "hv.0a580002"}},
 			deleteErr: errors.New("delete failed"),
 		}
 		m := &InterfaceManager{linkOps: ops}
-		err := m.destroyDevice(net.Interface{Name: "eth0"})
+		err := m.destroyDevice(net.Interface{Name: "pv.0a580002"})
 		assert.ErrorContains(t, err, "delete failed")
 	})
 }
@@ -408,6 +396,9 @@ func TestInterfaceShutdownRefusesReplacementBridge(t *testing.T) {
 
 func (f *fakeLinkOperations) LinkByName(name string) (netlink.Link, error) {
 	f.lookupName = name
+	if v, ok := f.link.(*netlink.Veth); ok && v.Name == "" {
+		return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}}, f.lookupErr
+	}
 	return f.link, f.lookupErr
 }
 
@@ -474,7 +465,7 @@ func TestInterfaceDiscardDestroysPoisonedLease(t *testing.T) {
 		Ip:        net.ParseIP("10.88.0.2"),
 		Type:      "bridge",
 	}).ToString()
-	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: config.HostVethPrefix + "0a580002"}}
+	link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: config.HostVethPrefix + "0a580002"}}
 	m := &InterfaceManager{
 		interfaces: util.New[*NetResource](nil),
 		idleIp:     util.New(""),
@@ -642,7 +633,7 @@ func TestReleaseEphemeralDestroysInsteadOfRecycling(t *testing.T) {
 		NetNSPath: "/var/run/netns/runc-sbox-release",
 		Lifecycle: InterfaceLifecycleEphemeral,
 	}).ToString()
-	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: config.HostVethPrefix + "0a580002"}}
+	link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: config.HostVethPrefix + "0a580002"}}
 	var deletedNetNS string
 	m := &InterfaceManager{
 		db:         store.NewMockStore(),
@@ -679,6 +670,7 @@ func TestLoadReservesIPForEphemeralPeerOutsideHostNamespace(t *testing.T) {
 		Lifecycle: InterfaceLifecycleEphemeral,
 	}).ToString()
 	m := &InterfaceManager{
+		linkOps:    &fakeLinkOperations{link: &netlink.Veth{}},
 		IpRange:    "10.88.0.1/16",
 		BridgeIp:   net.ParseIP("10.88.0.1"),
 		mask:       net.CIDRMask(16, 32),
@@ -708,7 +700,7 @@ func TestLoadDeletesEphemeralLeaseWithoutSandboxMetadata(t *testing.T) {
 		NetNSPath: "/var/run/netns/runc-sbox-orphan",
 		Lifecycle: InterfaceLifecycleEphemeral,
 	}).ToString()
-	host := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: config.HostVethPrefix + "0a580002"}}
+	host := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: config.HostVethPrefix + "0a580002"}}
 	links := &fakeLinkOperations{link: host}
 	var deletedNetNS string
 	m := &InterfaceManager{

@@ -18,11 +18,13 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
 	"github.com/stretchr/testify/assert"
@@ -150,4 +152,32 @@ func TestCreateRollbackVethHostProof(t *testing.T) {
 	ops.deleteErr = nil
 	require.NoError(t, m.rollbackVeth(next))
 	require.Same(t, ops.host, ops.deleted)
+}
+
+// Keep the process-wide FD limit local to a child of this test.
+func TestNamespaceRouteFD(t *testing.T) {
+	if os.Getenv("SANDBOXD_ROUTE_FD_CHILD") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestNamespaceRouteFD$")
+		cmd.Env = append(os.Environ(), "SANDBOXD_ROUTE_FD_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+	var old unix.Rlimit
+	require.NoError(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &old))
+	before, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	fd, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(fd))
+	require.NoError(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: uint64(fd + 1), Max: old.Max}))
+	h, err := openNamespaceRoute(netns.None())
+	require.NoError(t, err)
+	_, full := openNamespaceRoute(netns.None())
+	h.Close()
+	require.NoError(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &old))
+	require.ErrorIs(t, full, unix.EMFILE)
+	after, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	require.Len(t, after, len(before))
 }

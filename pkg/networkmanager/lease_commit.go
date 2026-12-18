@@ -242,12 +242,16 @@ func (m *InterfaceManager) maintainLeases() {
 		}
 	}
 	pending := maps.Clone(m.compensations)
+	held := maps.Clone(m.heldBundles)
 	frozen := m.frozen != nil
 	stats := m.stats
 	m.stats = commitStats{}
 	m.mu.Unlock()
 	if frozen {
 		return
+	}
+	for key, r := range held {
+		m.recheckBundle(key, r, false)
 	}
 	for key, v := range pending {
 		if err := m.releaseKey(key, false, false, v); err != nil {
