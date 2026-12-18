@@ -138,7 +138,8 @@ func TestAllocationRefreshKeepsLeaseAndExternalStringConsistent(t *testing.T) {
 	// consumer); markUsing is the post-pop validation Allocate runs.
 	stale := activeLeaseWithIfindex(t, 7)
 
-	handedOut, err := f.manager.markUsing(stale, "sbox-owner")
+	f.manager.interfaces.Push(stale)
+	handedOut, err := f.manager.AllocateFor("sbox-owner")
 	require.NoError(t, err)
 
 	// The stored key IS the handed-out string (with current bookkeeping).
@@ -204,14 +205,14 @@ func TestDiscardSelfHealsOnSubsequentStoreSuccess(t *testing.T) {
 	leases := newEphemeralFixture(t)
 	f, key := prepareTAPDiscard(t, leases.db)
 	m := f.manager
-	m.storeMark.Store(false)
+
 	db := &gatedLeaseStore{DbStore: leases.db, entered: make(chan []byte, 2), proceed: make(chan error, 2)}
 	m.db = db
 	db.proceed <- nil
 	db.proceed <- errors.New("retirement failed")
 	require.ErrorContains(t, m.Discard(key), "retirement failed")
 	require.NotNil(t, f.linkOps.deleted)
-	require.True(t, m.storeMark.Load())
+	require.Equal(t, "10.88.0.5", m.tornDown[key])
 	require.True(t, m.usingInterfaces.has(key))
 	require.Empty(t, m.idleIp.List())
 	require.Equal(t, 1, m.total)

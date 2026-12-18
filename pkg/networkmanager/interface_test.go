@@ -286,18 +286,17 @@ func TestInterfaceShutdownCleansSNATAndOwnedBridge(t *testing.T) {
 	}
 	links := &fakeLinkOperations{link: bridge}
 	m := &InterfaceManager{
-		interfaces:  util.New(""),
-		idleIp:      util.New(""),
-		createReqs:  make(chan *createRequest, 1),
-		IpRange:     "172.30.252.1/22",
-		bridgeLink:  bridge,
-		linkOps:     links,
-		natBackend:  backend,
-		stopCh:      make(chan struct{}),
-		runDoneCh:   make(chan struct{}),
-		storeDoneCh: make(chan struct{}),
+		interfaces: util.New(""),
+		idleIp:     util.New(""),
+		createReqs: make(chan *createRequest, 1),
+		IpRange:    "172.30.252.1/22",
+		bridgeLink: bridge,
+		linkOps:    links,
+		natBackend: backend,
+		stopCh:     make(chan struct{}),
+		runDoneCh:  make(chan struct{}),
 	}
-	m.keepStoring()
+
 	go m.run()
 
 	assert.NoError(t, m.ShutDown())
@@ -344,7 +343,7 @@ func TestInterfaceShutdownWaitsForAllocationHandoff(t *testing.T) {
 		func(manager *InterfaceManager, value string) (string, error) {
 			close(handoffStarted)
 			<-finishHandoff
-			manager.usingInterfaces.add(value)
+
 			return value, nil
 		},
 	)
@@ -650,8 +649,7 @@ func TestAllocateQuarantinesEndpointWhenRollbackFails(t *testing.T) {
 	using, idle := f.manager.Status()
 	assert.Empty(t, idle, "an endpoint that cannot be proven idle must not be reusable")
 	require.Len(t, using, 1)
-	assert.True(t, f.manager.storeMark.Load(),
-		"the quarantined lease stays pending for the periodic store")
+	assert.Zero(t, f.manager.usingInterfaces.count(), "uncommitted rollback must stay out of later snapshots")
 }
 
 func TestReleaseEphemeralDestroysInsteadOfRecycling(t *testing.T) {

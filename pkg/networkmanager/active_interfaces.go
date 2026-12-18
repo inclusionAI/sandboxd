@@ -7,7 +7,7 @@ import "sync"
 
 // The full serialized key is the capability, including owner and token.
 // A single critical section covers the entire copy, even when replacement
-// tokens hash differently. This is a leaf lock: never acquire leaseMu,
+// tokens hash differently. This is a leaf lock: never acquire manager locks,
 // storeMu, queue locks or perform I/O while holding it.
 type activeInterfaces struct {
 	mu      sync.Mutex

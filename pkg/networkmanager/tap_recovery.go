@@ -559,7 +559,7 @@ func (m *InterfaceManager) recoverEphemeral(claim ephemeralClaim, b *ephemeralBu
 	return m.retireLease(claim.key)
 }
 
-// Caller holds leaseMu. The host end was absent at startup. Never delete
+// Caller holds the lease and path locks. The host end was absent at startup. Never delete
 // a link that has appeared since then, even if it has the expected name.
 func (m *InterfaceManager) retryRuncDelete(key string, r *NetResource) error {
 	ip := r.Ip.String()
@@ -569,6 +569,8 @@ func (m *InterfaceManager) retryRuncDelete(key string, r *NetResource) error {
 	}
 	// A competing bundle can disappear while its namespace remains mounted.
 	quarantineConflict := func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		m.quarantined[key] = fmt.Errorf("conflicting network lease for %s", ip)
 		return m.quarantined[key]
 	}
@@ -623,10 +625,5 @@ func (m *InterfaceManager) retryRuncDelete(key string, r *NetResource) error {
 	if _, err := m.namespaceInode(r.NetNSPath); !os.IsNotExist(err) {
 		return fmt.Errorf("cannot confirm removal of namespace %s", r.NetNSPath)
 	}
-	if err := m.retireLease(key); err != nil {
-		return err
-	}
-	delete(m.quarantined, key)
-	m.returnDestroyed(key, ip)
-	return nil
+	return m.dropDestroyed(key, ip)
 }

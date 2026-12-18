@@ -204,6 +204,7 @@ func TestTAPRecycleWaitsForDurableRemoval(t *testing.T) {
 	require.True(t, m.usingInterfaces.has(a))
 	db.rawErr = nil
 	require.NoError(t, m.Recycle(a))
+	require.Equal(t, 1, m.linkOps.(*fakeLinkOperations).setDownCount)
 	require.Len(t, m.interfaces.List(), 1)
 	require.False(t, m.usingInterfaces.has(a))
 }

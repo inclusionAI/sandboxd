@@ -706,6 +706,9 @@ func (h *sandboxService) Shutdown() {
 	if h.cgroupMgr != nil {
 		h.cgroupMgr.StopRefill()
 	}
+	if h.interfaceMgr != nil {
+		h.interfaceMgr.StopRefill()
+	}
 	h.ready.Store(false)
 	h.recoveryReady.Store(false)
 	h.starts.Wait()
@@ -738,6 +741,11 @@ func (h *sandboxService) Shutdown() {
 		if h.cgroupMgr != nil {
 			if err := h.cgroupMgr.SaveState(); err != nil {
 				logrus.WithError(err).Error("shutdown: failed to save retained cgroup allocations")
+			}
+		}
+		if h.interfaceMgr != nil {
+			if err := h.interfaceMgr.ClosePreserving(); err != nil {
+				logrus.WithError(err).Error("save retained network leases")
 			}
 		}
 		logrus.Error("sandbox service shutdown incomplete; preserving resources for unfinished cleanup")
@@ -1205,7 +1213,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		metrics.RecordResourceGauge("interface", float64(interfaceMgr.CacheSizeLimit()))
 		defer func() {
 			if retErr != nil {
-				_ = interfaceMgr.ShutDown()
+				retErr = errors.Join(retErr, interfaceMgr.ClosePreserving())
 			}
 		}()
 	}

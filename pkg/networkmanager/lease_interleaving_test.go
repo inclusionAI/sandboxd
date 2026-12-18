@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/util"
@@ -82,11 +81,11 @@ func TestEveryTAPSnapshotRecoversAcrossTokenHandoff(t *testing.T) {
 	require.Zero(t, m.interfaces.Length())
 	recoverCommit(a)
 	db.proceed <- nil
-	<-db.entered
-	require.Eventually(t, func() bool { return m.storeRequest.Load() == 3 }, time.Second, time.Millisecond)
-	keys := m.usingInterfaces.snapshot()
-	require.Len(t, keys, 1)
-	b := keys[0]
+	var candidate storedInterfaceIDs
+	require.NoError(t, json.Unmarshal(<-db.entered, &candidate))
+	require.Len(t, candidate.Items, 1)
+	b := candidate.Items[0]
+	require.False(t, m.usingInterfaces.has(b))
 	old, err := NewNetResource(a)
 	require.NoError(t, err)
 	next, err := NewNetResource(b)
@@ -227,4 +226,81 @@ func TestEphemeralInodeMismatchRetainsLease(t *testing.T) {
 	require.ErrorContains(t, m.Release(r.ToString()), "replaced network namespace")
 	require.True(t, m.usingInterfaces.has(r.ToString()))
 	require.Empty(t, m.idleIp.List())
+}
+
+type blockedDown struct {
+	*fakeLinkOperations
+	entered, proceed chan struct{}
+}
+
+func (o *blockedDown) LinkSetDown(l netlink.Link) error {
+	close(o.entered)
+	<-o.proceed
+	return o.fakeLinkOperations.LinkSetDown(l)
+}
+
+func TestEveryTAPOperationRechecksExactToken(t *testing.T) {
+	f := newTapRecoveryFixture(t, convergedTap(t, 13))
+	m := f.manager
+	m.interfaces.Push(activeLeaseWithIfindex(t, 13))
+	a, err := m.AllocateFor("sbox-a")
+	require.NoError(t, err)
+	ops := &blockedDown{f.linkOps, make(chan struct{}), make(chan struct{})}
+	m.linkOps = ops
+	results := make(chan error, 4)
+	go func() { results <- m.Release(a) }()
+	<-ops.entered
+	for _, op := range []func(string) error{m.Discard, m.Release, m.Deactivate} {
+		go func() { results <- op(a) }()
+	}
+	close(ops.proceed)
+	for range 4 {
+		require.NoError(t, <-results)
+	}
+	b, err := m.AllocateFor("sbox-a")
+	require.NoError(t, err)
+	require.NotEqual(t, a, b)
+	require.NoError(t, m.Discard(a))
+	require.Nil(t, ops.deleted)
+	require.Equal(t, 1, ops.setDownCount)
+	require.True(t, m.usingInterfaces.has(b))
+}
+
+func TestDiscardIntentFailureNeverRecycles(t *testing.T) {
+	db := &flakyRawStore{MockStore: store.NewMockStore()}
+	f, key := prepareTAPDiscard(t, db)
+	db.rawErr = unix.EIO
+	require.ErrorIs(t, f.manager.Discard(key), unix.EIO)
+	require.Nil(t, f.linkOps.deleted)
+	require.Empty(t, f.manager.retiring)
+	db.rawErr = nil
+	require.NoError(t, f.manager.store())
+	require.Empty(t, readLeaseSnapshot(t, db).Retiring)
+	require.NoError(t, f.manager.Release(key))
+	require.NotNil(t, f.linkOps.deleted)
+	require.Zero(t, f.manager.interfaces.Length())
+	require.Zero(t, f.manager.total)
+}
+
+func TestDiscardCutCannotPublishLaterTeardown(t *testing.T) {
+	f, key := prepareTAPDiscard(t, newEphemeralFixture(t).db)
+	m := f.manager
+	require.NoError(t, m.commit(leaseTicket{key: key}))
+	db := &gatedLeaseStore{DbStore: m.db, entered: make(chan []byte), proceed: make(chan error)}
+	m.db = db
+	done := make(chan error, 1)
+	go func() { done <- m.store() }()
+	<-db.entered
+	m.mu.Lock()
+	m.tornDown = map[string]string{key: "10.88.0.5"}
+	m.mu.Unlock()
+	db.proceed <- nil
+	require.NoError(t, <-done)
+	require.Equal(t, 1, m.total)
+	require.True(t, m.usingInterfaces.has(key))
+	m.db = db.DbStore
+	require.NoError(t, m.Discard(key))
+	require.Zero(t, m.total)
+	require.Len(t, m.idleIp.List(), 1)
+	require.Nil(t, f.linkOps.deleted)
 }
