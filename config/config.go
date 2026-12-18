@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 )
@@ -82,6 +83,8 @@ type ManagedRuntimeProfile struct {
 	AllowedTenants          []string          `toml:"allowed_tenants" json:"allowedTenants"`
 	WritableMB              int               `toml:"writable_mb" json:"writableMB"`
 	MinimumRootMB           int               `toml:"minimum_root_mb" json:"minimumRootMB"`
+	// PullTimeout applies separately to DinD metadata and snapshot requests.
+	PullTimeout time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout,omitempty"`
 }
 
 // MinimumStorageMB includes the private image upper and a usable root layer.

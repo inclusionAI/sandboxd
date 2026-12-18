@@ -874,6 +874,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
 		return nil, err
 	}
+	for name, profile := range cfg.ManagedRuntimeProfiles {
+		if profile.DinD && profile.PullTimeout <= 0 {
+			return nil, fmt.Errorf("managed runtime profile %q: pull_timeout must be positive", name)
+		}
+	}
 	if err := validateRuntimeFilestore(cfg.RuntimeConfig); err != nil {
 		return nil, err
 	}

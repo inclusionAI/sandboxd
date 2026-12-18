@@ -102,7 +102,7 @@ func (h *sandboxService) guestPull(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid collection", http.StatusForbidden)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), profile.PullTimeout)
 	defer cancel()
 	body, media, err := h.resolveGuestPull(ctx, r, id, profile.Registry)
 	if err != nil {

@@ -585,6 +585,8 @@ to the node's Image Manager. Registry credentials, transport and proxy
 settings come from sandboxd. The collection token identifies the sandbox
 and scopes its mounts. It grants no separate per-repository policy.
 
+Set `pull_timeout = "30m"` in the DinD profile to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
+
 The sandbox egress ACL and node ingress firewall must allow TCP from the
 DinD sandbox to `<sandboxd bridge IPv4>:15272` (for example,
 `10.88.0.1:15272`) for both `/v2/` and `POST /snapshot/prepare`. Use the

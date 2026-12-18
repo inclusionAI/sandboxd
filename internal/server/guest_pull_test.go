@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/inclusionAI/sandboxd/config"
+	"github.com/pelletier/go-toml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,4 +45,20 @@ func TestDinDToken(t *testing.T) {
 	h.config.ManagedRuntimeProfiles["compose-v1"] = p
 	_, _, ok = h.pullProfile(token)
 	require.False(t, ok)
+}
+
+func TestDinDPullTimeout(t *testing.T) {
+	var cfg config.Config
+	require.NoError(t, toml.Unmarshal([]byte(`
+[plugin.managed_runtime.profiles.standard]
+dind = true
+[plugin.managed_runtime.profiles.large]
+dind = true
+pull_timeout = "30m"
+`), &cfg))
+	standard := cfg.ManagedRuntimeProfiles["standard"]
+	large := cfg.ManagedRuntimeProfiles["large"]
+	require.Equal(t, 10*time.Minute, standard.PullTimeout)
+	require.Equal(t, 30*time.Minute, large.PullTimeout)
+	require.Equal(t, profileFingerprint(standard), profileFingerprint(large))
 }
