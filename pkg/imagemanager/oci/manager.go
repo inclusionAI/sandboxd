@@ -453,7 +453,7 @@ func (m *Manager) MountImageConfigWithContext(ctx context.Context, imageURL stri
 		return "", nil, nil, err
 	}
 	stageStart = time.Now()
-	chainPaths, err := m.ensureChainLowerDirs(chainIDs, layerPaths)
+	chainPaths, err := m.ensureChainLowerDirs(ctx, chainIDs, layerPaths)
 	if err != nil {
 		timing.RecordError(err)
 		return "", nil, nil, err
@@ -1043,7 +1043,7 @@ func buildChainIDs(diffIDs []v1.Hash) ([]string, error) {
 	return chainIDs, nil
 }
 
-func (m *Manager) ensureChainLowerDirs(chainIDs []string, layerPaths []string) ([]string, error) {
+func (m *Manager) ensureChainLowerDirs(ctx context.Context, chainIDs []string, layerPaths []string) ([]string, error) {
 	if len(chainIDs) != len(layerPaths) {
 		return nil, fmt.Errorf("chain count mismatch: chainIDs=%d paths=%d", len(chainIDs), len(layerPaths))
 	}
@@ -1059,7 +1059,7 @@ func (m *Manager) ensureChainLowerDirs(chainIDs []string, layerPaths []string) (
 			m.rollbackReservedChainRefs(reservedChainIDs)
 			return nil, fmt.Errorf("layer path at index %d is empty", i)
 		}
-		path, err := m.getOrCreateChainLowerDir(chainID, layerPaths[i])
+		path, err := m.getOrCreateChainLowerDir(ctx, chainID, layerPaths[i])
 		if err != nil {
 			m.rollbackReservedChainRefs(reservedChainIDs)
 			return nil, err
@@ -1070,8 +1070,11 @@ func (m *Manager) ensureChainLowerDirs(chainIDs []string, layerPaths []string) (
 	return paths, nil
 }
 
-func (m *Manager) getOrCreateChainLowerDir(chainID string, layerPath string) (string, error) {
-	unlock := m.acquireChainLock(chainID)
+func (m *Manager) getOrCreateChainLowerDir(ctx context.Context, chainID string, layerPath string) (string, error) {
+	unlock, err := m.acquireKeyLock(ctx, m.chainLocks, chainID)
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 
 	record, err := m.store.getChain(chainID)
@@ -1108,7 +1111,7 @@ func (m *Manager) getOrCreateChainLowerDir(chainID string, layerPath string) (st
 		return targetPath, nil
 	}
 
-	if err := m.materializeChainLowerDir(layerPath, targetPath); err != nil {
+	if err := m.materializeChainLowerDir(ctx, layerPath, targetPath); err != nil {
 		return "", fmt.Errorf("failed to build lowerdir for chain %s from %s: %w", chainID, layerPath, err)
 	}
 
@@ -1132,7 +1135,7 @@ func (m *Manager) getOrCreateChainLowerDir(chainID string, layerPath string) (st
 	return targetPath, nil
 }
 
-func (m *Manager) materializeChainLowerDir(sourcePath string, targetPath string) error {
+func (m *Manager) materializeChainLowerDir(ctx context.Context, sourcePath string, targetPath string) error {
 	parentDir := filepath.Dir(targetPath)
 	tmpDir := filepath.Join(parentDir, fmt.Sprintf("tmp-%d", m.now().UnixNano()))
 
@@ -1142,10 +1145,13 @@ func (m *Manager) materializeChainLowerDir(sourcePath string, targetPath string)
 	if err := os.RemoveAll(tmpDir); err != nil {
 		return fmt.Errorf("failed to cleanup chain lowerdir temp dir %s: %w", tmpDir, err)
 	}
-	if err := buildHardlinkTree(sourcePath, tmpDir); err != nil {
+	defer os.RemoveAll(tmpDir)
+	if err := buildHardlinkTree(ctx, sourcePath, tmpDir); err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpDir)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if err := os.RemoveAll(targetPath); err != nil {
 		return fmt.Errorf("failed to cleanup chain lowerdir target %s: %w", targetPath, err)
@@ -1156,7 +1162,10 @@ func (m *Manager) materializeChainLowerDir(sourcePath string, targetPath string)
 	return nil
 }
 
-func buildHardlinkTree(sourceRoot string, targetRoot string) error {
+func buildHardlinkTree(ctx context.Context, sourceRoot string, targetRoot string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := os.Lstat(sourceRoot)
 	if err != nil {
 		return fmt.Errorf("failed to stat source lowerdir %s: %w", sourceRoot, err)
@@ -1173,6 +1182,9 @@ func buildHardlinkTree(sourceRoot string, targetRoot string) error {
 		return fmt.Errorf("failed to read source lowerdir %s: %w", sourceRoot, err)
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		sourcePath := filepath.Join(sourceRoot, entry.Name())
 		targetPath := filepath.Join(targetRoot, entry.Name())
 
@@ -1183,7 +1195,7 @@ func buildHardlinkTree(sourceRoot string, targetRoot string) error {
 
 		switch {
 		case entryInfo.IsDir():
-			if err := buildHardlinkTree(sourcePath, targetPath); err != nil {
+			if err := buildHardlinkTree(ctx, sourcePath, targetPath); err != nil {
 				return err
 			}
 			if err := copyDirectoryMetadata(sourcePath, targetPath, entryInfo); err != nil {
