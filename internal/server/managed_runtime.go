@@ -114,6 +114,20 @@ func managedRegistryAuth(path, host string) (string, error) {
 	return auth, nil
 }
 
+// DinD pulls use the node's credentials. Builds may only use a separately
+// authorized remote builder. Never forward the node's auth files here.
+func dinDGuestProfile(profile config.ManagedRuntimeProfile, bridge, prefix string) map[string]any {
+	data := map[string]any{"dind": bridge, "writable_mb": profile.WritableMB}
+	if profile.DinDBuild {
+		data["endpoint"] = profile.BuildkitEndpoint
+		data["builder"] = "akernel-remote"
+		data["registry"] = profile.Registry
+		data["prefix"] = prefix
+		data["registry_insecure"] = profile.RegistryInsecure
+	}
+	return data
+}
+
 func managedDockerAuths(profile config.ManagedRuntimeProfile) (map[string]map[string]string, error) {
 	auths := map[string]map[string]string{}
 	if profile.DinD {
@@ -199,6 +213,9 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 	root := h.config.ManagedRuntimeRoot
 	if !filepath.IsAbs(profile.BootstrapRoot) {
 		return nil, fmt.Errorf("managed runtime requires an operator-owned bootstrap root")
+	}
+	if profile.DinDBuild && (!profile.DinD || strings.TrimSpace(profile.BuildkitEndpoint) == "") {
+		return nil, errors.New("dind_build requires dind and a buildkit_endpoint")
 	}
 	buildIncomplete := !profile.DinD && (profile.ProviderURL == "" || profile.BuildkitEndpoint == "")
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" || profile.WritableMB < 1 || buildIncomplete || profile.Registry == "" {
@@ -325,9 +342,9 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			rollback()
 			return nil, err
 		}
-		profileData := map[string]any{"writable_mb": profile.WritableMB}
+		var profileData map[string]any
 		if profile.DinD {
-			profileData["dind"] = "http://" + h.dindAddress()
+			profileData = dinDGuestProfile(profile, "http://"+h.dindAddress(), prefix+"/"+id)
 		} else {
 			if err := os.Mkdir(filepath.Join(collection, ".metadata"), 0755); err != nil {
 				rollback()

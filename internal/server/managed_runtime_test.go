@@ -289,6 +289,25 @@ func TestManagedProfileAuthorizationPrecedesFilesystemChanges(t *testing.T) {
 	}
 }
 
+func TestRejectIncompleteDinDBuild(t *testing.T) {
+	for _, dind := range []bool{false, true} {
+		h := managedTestService(t)
+		p := h.config.ManagedRuntimeProfiles["compose-v1"]
+		p.DinD, p.DinDBuild = dind, true
+		if dind {
+			p.BuildkitEndpoint = ""
+		}
+		h.config.ManagedRuntimeProfiles["compose-v1"] = p
+		_, err := h.prepareManagedRuntime(t.Context(), &runtime.StartRequest{
+			ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Runtime: "runsc",
+			Labels: map[string]string{"adx.tenant_id": "allowed"}, WritableLayerLimitBytes: 8192 << 20,
+		}, "")
+		if err == nil || !strings.Contains(err.Error(), "dind_build requires") {
+			t.Fatalf("unexpected dind_build validation result: %v", err)
+		}
+	}
+}
+
 func TestManagedProfileCannotOverridePlatformMountsOrUpper(t *testing.T) {
 	for _, request := range []*runtime.StartRequest{
 		{ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Mounts: []*runtime.Mount{{Target: "/opt/akernel-images", Source: &runtime.Mount_HostPath{HostPath: "/etc"}}}},

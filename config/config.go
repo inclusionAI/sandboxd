@@ -70,6 +70,7 @@ type ManagedRuntimeConfig struct {
 
 type ManagedRuntimeProfile struct {
 	DinD             bool   `toml:"dind" json:"dind,omitempty"`
+	DinDBuild        bool   `toml:"dind_build" json:"dindBuild,omitempty"`
 	Image            string `toml:"image" json:"image"`
 	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
 	Registry         string `toml:"registry" json:"registry"`

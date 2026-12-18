@@ -585,6 +585,8 @@ to the node's Image Manager. Registry credentials, transport and proxy
 settings come from sandboxd. The collection token identifies the sandbox
 and scopes its mounts. It grants no separate per-repository policy.
 
+For trusted build tenants, set `dind_build = true` and `buildkit_endpoint` on the DinD profile. This exposes the remote builder endpoint, registry and collection-specific output prefix to a matching tool image. Pull-only profiles stay unchanged, even if they already specify a builder. Sandboxd keeps node credentials out of DinD. Authorize build submissions and registry writes separately and use a dedicated durable repository. The prefix separates names only. Finish builds and pulls before checkpointing and retain their registry digests while sandboxes or checkpoints need them. Changing the build opt-in changes the profile fingerprint.
+
 Set `pull_timeout = "30m"` in the DinD profile to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
 
 For private tags, a confirmed missing Nydus sibling allows OCI and can trigger asynchronous conversion. Other probe failures (including registry timeouts) fail the pull by default. Set `oci_fallback_on_nydus_error = true` in the DinD profile to allow a full OCI download on probe failure while the request is still active. Cancellation and pull deadlines stop backend selection even with this option enabled. A retry can probe Nydus again. Once a backend is recorded for binding, retries and recovery keep that choice.

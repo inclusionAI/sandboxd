@@ -47,6 +47,36 @@ func TestDinDToken(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestDinDBuildProfile(t *testing.T) {
+	var cfg config.Config
+	require.NoError(t, toml.Unmarshal([]byte(`
+[plugin.managed_runtime.profiles.dind]
+dind = true
+dind_build = true
+buildkit_endpoint = "tcp://buildkit:1234"
+registry = "registry.test"
+`), &cfg))
+	p := cfg.ManagedRuntimeProfiles["dind"]
+	require.True(t, p.DinDBuild)
+	p.DinDBuild = false
+	p.RegistryAuthFile = "/node/registry.json"
+	p.SourceRegistryAuthFiles = map[string]string{"private.example": "/node/another.json"}
+	const bridge, prefix = "http://bridge:15272", "builds/collection"
+	pull := map[string]any{"dind": bridge, "writable_mb": p.WritableMB}
+	require.Equal(t, pull, dinDGuestProfile(p, bridge, prefix))
+	original := profileFingerprint(p)
+	p.DinDBuild = true
+	require.NotEqual(t, original, profileFingerprint(p))
+	require.Equal(t, map[string]any{
+		"dind": bridge, "writable_mb": p.WritableMB,
+		"registry": p.Registry, "prefix": prefix, "registry_insecure": false,
+		"endpoint": p.BuildkitEndpoint, "builder": "akernel-remote",
+	}, dinDGuestProfile(p, bridge, prefix))
+	auths, err := managedDockerAuths(p)
+	require.NoError(t, err)
+	require.Empty(t, auths)
+}
+
 func TestDinDPullTimeout(t *testing.T) {
 	var cfg config.Config
 	require.NoError(t, toml.Unmarshal([]byte(`
@@ -59,6 +89,7 @@ oci_fallback_on_nydus_error = true
 `), &cfg))
 	standard := cfg.ManagedRuntimeProfiles["standard"]
 	large := cfg.ManagedRuntimeProfiles["large"]
+	require.False(t, standard.DinDBuild)
 	require.Equal(t, 10*time.Minute, standard.PullTimeout)
 	require.Equal(t, 30*time.Minute, large.PullTimeout)
 	require.False(t, standard.OCIFallbackOnNydusError)
