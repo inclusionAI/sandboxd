@@ -58,8 +58,18 @@ type PluginConfig struct {
 
 	XPUConfig `toml:"xpu" json:"xpu"`
 
+	DinD                 *DinDConfig `toml:"dind" json:"dind,omitempty"`
 	ImageManagerConfig   `toml:"image" json:"image"`
 	ManagedRuntimeConfig `toml:"managed_runtime" json:"managedRuntime"`
+}
+
+// DinDConfig grants image access without selecting a sandbox rootfs.
+type DinDConfig struct {
+	AllowedTenants          []string      `toml:"allowed_tenants" json:"allowedTenants"`
+	Registry                string        `toml:"registry" json:"registry"`
+	RegistryInsecure        bool          `toml:"registry_insecure" json:"registryInsecure"`
+	PullTimeout             time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout"`
+	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError"`
 }
 
 // ManagedRuntimeConfig is deployment-owned. Guests select a profile name only.

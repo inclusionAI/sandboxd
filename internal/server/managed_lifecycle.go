@@ -15,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/inclusionAI/sandboxd/internal/managedlease"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/moby/sys/mountinfo"
 	"github.com/sirupsen/logrus"
@@ -27,6 +27,32 @@ const managedLifecycleVersion = 1
 
 var managedOwnerKey = regexp.MustCompile(`^[a-f0-9]{64}-[a-f0-9]{32}$`)
 
+// The managed root can be operator-supplied. Only reset sandboxd's own
+// subdirectories, and never walk into a live export.
+func resetImageCollections(root string) error {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
+		return fmt.Errorf("invalid image collection root")
+	}
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return nil
+	}
+	mounts, err := mountinfo.GetMounts(nil)
+	if err != nil {
+		return err
+	}
+	for _, m := range mounts {
+		if strings.HasPrefix(m.Mountpoint, root+"/") {
+			return fmt.Errorf("image collection still mounted at %s", m.Mountpoint)
+		}
+	}
+	for _, part := range []string{"collections", "records", "guests", "owners", "pending", "leases", "retired"} {
+		if err := os.RemoveAll(filepath.Join(root, part)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *sandboxService) managedLeases() managedlease.Store {
 	return managedlease.Store{Root: h.config.ManagedRuntimeRoot}
 }
@@ -36,19 +62,13 @@ func managedOwnerName(sandboxID string) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func (h *sandboxService) pinManagedOperation(ctx context.Context, record managedRecord) (func(), error) {
-	if record.LifecycleVersion == 0 {
-		return func() {}, nil
-	}
-	if record.LifecycleVersion != managedLifecycleVersion {
-		return nil, fmt.Errorf("unsupported managed collection lifecycle")
-	}
+func (h *sandboxService) pinManagedOperation(ctx context.Context, id string) (func(), error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(h.config.ManagedRuntimeRoot, "pending", hex.EncodeToString(nonce[:]))
-	if err := h.managedLeases().Pin(ctx, record.CollectionID, path); err != nil {
+	if err := h.managedLeases().Pin(ctx, id, path); err != nil {
 		return nil, err
 	}
 	return func() {
@@ -120,101 +140,26 @@ func (h *sandboxService) releaseManagedSandbox(sandboxID, owner string) error {
 	return err
 }
 
-func (h *sandboxService) holdManagedCheckpoint(ctx context.Context, sandboxID string) (func(), error) {
-	if h.config.ManagedRuntimeRoot == "" {
-		return func() {}, nil
-	}
-	sandbox, err := h.sandboxManager.Get(sandboxID)
+// A crash can leave a pending entry on either side of the bind. Only
+// keep a pending mount if the guest could already see its export.
+func (h *sandboxService) collectionImages(id string, checkpoint bool) (map[string]api.DinDMount, error) {
+	images, err := h.imageMod.DinDImages(id, checkpoint)
 	if err != nil {
 		return nil, err
 	}
-	id := sandbox.Metadata.Labels[managedCollectionLabel]
-	if id == "" {
-		return func() {}, nil
-	}
-	record, err := h.managedRecordForCollection(id)
-	if err != nil {
-		return nil, err
-	}
-	return h.pinManagedOperation(ctx, record)
-}
-
-type managedImage struct {
-	pendingChain string
-	Reference    string `json:"reference"`
-	Root         string `json:"root"`
-}
-
-type managedPlan struct {
-	Images []managedImage `json:"images"`
-}
-
-func (h *sandboxService) managedPlan(id string) (*managedPlan, error) {
-	record, err := h.managedRecordForCollection(id)
-	if err != nil {
-		return nil, err
-	}
-	profile := h.config.ManagedRuntimeProfiles[record.Profile]
-	if profile.DinD {
-		// A tools image upgrade does not change existing pinned backends.
-		images, err := h.imageMod.DinDMounts(id)
-		if err != nil {
+	for chain, image := range images {
+		if !image.Pending {
+			continue
+		}
+		mounted, err := mountinfo.Mounted(h.exportPath(id, chain))
+		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		var plan managedPlan
-		for chain, m := range images {
-			image := dindImage(chain, m.Backend)
-			if m.Pending {
-				// An interrupted pull without an export can retry on demand.
-				mounted, err := mountinfo.Mounted(h.exportPath(id, image))
-				if err != nil && !os.IsNotExist(err) {
-					return nil, err
-				}
-				if !mounted {
-					continue
-				}
-				image.pendingChain = chain
-			}
-			plan.Images = append(plan.Images, image)
-		}
-		return &plan, nil
-	}
-	path := filepath.Join(h.config.ManagedRuntimeRoot, "collections", id, ".metadata", "plan.json")
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > 4<<20 {
-		return nil, fmt.Errorf("invalid managed image plan")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var plan managedPlan
-	if err := json.Unmarshal(data, &plan); err != nil {
-		return nil, err
-	}
-	unique := plan.Images[:0]
-	seen := map[string]bool{}
-	for _, image := range plan.Images {
-		value := strings.TrimPrefix(image.Root, "/opt/akernel-images/")
-		if len(value) != 64 || image.Root != "/opt/akernel-images/"+value {
-			return nil, fmt.Errorf("invalid managed image root")
-		}
-		if _, err := hex.DecodeString(value); err != nil {
-			return nil, err
-		}
-		ref, err := name.NewDigest(image.Reference)
-		if err != nil || ref.DigestStr() != "sha256:"+value || ref.Context().RegistryStr() != record.Registry || !strings.HasPrefix(ref.Context().RepositoryStr(), record.RepositoryPrefix) {
-			return nil, fmt.Errorf("invalid managed image dependency")
-		}
-		if !seen[image.Root] {
-			seen[image.Root] = true
-			unique = append(unique, image)
+		if !mounted {
+			delete(images, chain)
 		}
 	}
-	return &managedPlan{Images: unique}, nil
+	return images, nil
 }
 
 func (h *sandboxService) collectManagedCollection(ctx context.Context, id string) (bool, error) {
@@ -236,7 +181,7 @@ func (h *sandboxService) collectManagedCollection(ctx context.Context, id string
 	}
 	return h.managedLeases().Collect(ctx, id, func() error {
 		collection := filepath.Join(h.config.ManagedRuntimeRoot, "collections", id)
-		// Include exports left by an interrupted prepare before plan publication.
+		// Include exports left by an interrupted prepare before the final database update.
 		// The private collection lock has already drained broker operations. Read
 		// mount metadata only: never enumerate or recurse through a ROFS root.
 		mounts, err := mountinfo.GetMounts(nil)
@@ -281,8 +226,7 @@ func (h *sandboxService) collectManagedCollection(ctx context.Context, id string
 	})
 }
 
-// Recovery runs before accepting new Start requests. Retained local checkpoint
-// links remain independent of sandbox records and survive a source deletion.
+// Reconcile live owners before accepting new requests.
 func (h *sandboxService) recoverManagedCollections(ctx context.Context) error {
 	if h.config.ManagedRuntimeRoot == "" {
 		return nil
@@ -368,16 +312,16 @@ func (h *sandboxService) recoverManagedCollections(ctx context.Context) error {
 			lease.Close()
 			return err
 		}
-		plan, err := h.managedPlan(id)
+		images, err := h.collectionImages(id, false)
 		if err != nil {
 			lease.Close()
 			return err
 		}
-		for _, image := range plan.Images {
-			if image.pendingChain != "" {
-				err = h.prepareDinD(ctx, id, image.pendingChain, h.config.ManagedRuntimeProfiles[record.Profile], liveCollections[id])
+		for chain, image := range images {
+			if image.Pending {
+				err = h.prepareDinD(ctx, id, chain, h.config.ManagedRuntimeProfiles[record.Profile], liveCollections[id])
 			} else {
-				err = h.bindManagedImage(ctx, id, image, liveCollections[id])
+				err = h.bindManagedImage(ctx, id, chain, image.Backend, liveCollections[id])
 			}
 			if err != nil {
 				lease.Close()
@@ -424,17 +368,17 @@ func (h *sandboxService) recoverManagedCollectionRoot(id string, live bool) erro
 	return unix.Mount("", root, "", unix.MS_SHARED, "")
 }
 
-func (h *sandboxService) exportPath(id string, image managedImage) string {
-	return filepath.Join(h.config.ManagedRuntimeRoot, "collections", id, filepath.Base(image.Root))
+func (h *sandboxService) exportPath(id, chain string) string {
+	return filepath.Join(h.config.ManagedRuntimeRoot, "collections", id, strings.TrimPrefix(chain, "sha256:"))
 }
 
-func (h *sandboxService) bindManagedImage(ctx context.Context, id string, image managedImage, live bool) error {
-	mount, err := h.imageMod.AcquireManagedImage(ctx, id, image.Reference)
+func (h *sandboxService) bindManagedImage(ctx context.Context, id, chain, backend string, live bool) error {
+	mount, err := h.imageMod.AcquireManagedImage(ctx, id, backend)
 	if err != nil {
 		return err
 	}
 	source := mount.MountPath
-	destination := h.exportPath(id, image)
+	destination := h.exportPath(id, chain)
 	mounts, err := mountinfo.GetMounts(nil)
 	if err != nil {
 		return err

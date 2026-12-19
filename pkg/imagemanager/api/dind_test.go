@@ -28,7 +28,8 @@ func TestDinDMountLifetime(t *testing.T) {
 	chain := digest.FromString("root").String()
 	source := "example.org/team/app@" + digest.FromString("manifest").String()
 	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, ""))
-	require.NoError(t, w.RegisterDinD(t.Context(), "owner", digest.FromString("unused").String(), source, ""))
+	base := digest.FromString("base").String()
+	require.NoError(t, w.RegisterDinD(t.Context(), "owner", base, source, "example.org/team/app:base"))
 	bindErr := errors.New("bind failed")
 	require.ErrorIs(t, w.PrepareDinD(context.Background(), "owner", chain, false, func(string) error { return bindErr }), bindErr)
 	// The bind succeeded but the final database write failed.
@@ -42,7 +43,7 @@ func TestDinDMountLifetime(t *testing.T) {
 	defer w.mountStore.Close()
 	pending, err := w.DinDMounts("owner")
 	require.NoError(t, err)
-	require.Equal(t, DinDMount{Backend: source, Pending: true}, pending[chain])
+	require.Equal(t, DinDMount{Source: source, Backend: source, Pending: true}, pending[chain])
 	calls := 0
 	for range 2 {
 		require.NoError(t, w.PrepareDinD(t.Context(), "owner", chain, false, func(ref string) error {
@@ -54,11 +55,39 @@ func TestDinDMountLifetime(t *testing.T) {
 	require.Equal(t, 1, calls)
 	mounts, err := w.DinDMounts("owner")
 	require.NoError(t, err)
-	require.Equal(t, map[string]DinDMount{chain: {Backend: source}}, mounts)
+	require.Equal(t, map[string]DinDMount{chain: {Source: source, Backend: source}}, mounts)
+	// A locally pulled prefix can have a source without a mount.
+	saved, err := w.DinDImages("owner", true)
+	require.NoError(t, err)
+	require.Equal(t, DinDMount{Source: source, Tag: "example.org/team/app:base"}, saved[base])
+	require.NoError(t, w.RestoreDinD("copy", base, saved[base]))
+	restored, err := w.DinDImages("copy", true)
+	require.NoError(t, err)
+	require.Equal(t, saved[base], restored[base])
 	require.NoError(t, w.DropDinD("owner"))
 	mounts, err = w.DinDMounts("owner")
 	require.NoError(t, err)
 	require.Empty(t, mounts)
+}
+
+func TestRestoreDinDUsesSavedDigest(t *testing.T) {
+	store, err := OpenMountStore(filepath.Join(t.TempDir(), "mount.db"))
+	require.NoError(t, err)
+	defer store.Close()
+	w := &HttpWorker{mountStore: store}
+	chain := digest.FromString("root").String()
+	const repo = "example.org/team/app@"
+	image := DinDMount{Source: repo + digest.FromString("oci").String(), Backend: repo + digest.FromString("nydus").String()}
+	require.Error(t, w.RestoreDinD("copy", "../bad", image))
+	require.NoError(t, w.RestoreDinD("copy", chain, image))
+	var bound string
+	require.NoError(t, w.PrepareDinD(t.Context(), "copy", chain, true, func(ref string) error { bound = ref; return nil }))
+	require.Equal(t, image.Backend, bound)
+	images, err := w.DinDMounts("copy")
+	require.NoError(t, err)
+	require.Equal(t, image, images[chain])
+	image.Backend = "example.org/team/app:latest"
+	require.Error(t, w.RestoreDinD("other", chain, image))
 }
 
 func TestDinDProbeFailure(t *testing.T) {

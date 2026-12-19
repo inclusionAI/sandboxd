@@ -95,6 +95,14 @@ func (m *Module) DinDMounts(owner string) (map[string]api.DinDMount, error) {
 	return m.worker.DinDMounts(owner)
 }
 
+func (m *Module) DinDImages(owner string, includeUnprepared bool) (map[string]api.DinDMount, error) {
+	return m.worker.DinDImages(owner, includeUnprepared)
+}
+
 func (m *Module) PrepareDinD(ctx context.Context, owner, chain string, fallback bool, bind func(string) error) error {
 	return m.worker.PrepareDinD(ctx, owner, chain, fallback, bind)
+}
+
+func (m *Module) RestoreDinD(owner, chain string, image api.DinDMount) error {
+	return m.worker.RestoreDinD(owner, chain, image)
 }

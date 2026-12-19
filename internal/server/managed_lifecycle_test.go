@@ -2,15 +2,13 @@ package server
 
 import (
 	"context"
-	"encoding/json"
+
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/inclusionAI/sandboxd/config"
-	"github.com/inclusionAI/sandboxd/internal/managedlease"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 )
@@ -89,72 +87,6 @@ func TestRunCollectsNewOrphansWhileSandboxManagerIsRunning(t *testing.T) {
 	}
 }
 
-func TestManagedCheckpointAndCloneOwnIndependentCollectionLeases(t *testing.T) {
-	h := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
-	h.config.ManagedRuntimeRoot = t.TempDir()
-	id := strings.Repeat("a", 32)
-	ctx := context.Background()
-	root := h.config.ManagedRuntimeRoot
-	if err := os.Mkdir(filepath.Join(root, "records"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.managedLeases().Create(id); err != nil {
-		t.Fatal(err)
-	}
-	record := managedRecord{CollectionID: id, LifecycleVersion: managedLifecycleVersion, TenantID: "tenant", Profile: "profile"}
-	if err := writePrivateJSON(filepath.Join(root, "records", id+".json"), record, 0600); err != nil {
-		t.Fatal(err)
-	}
-	storeRunningSandbox(t, h, "source", config.RuntimeNameRunsc)
-	sandbox, err := h.sandboxManager.Get("source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sandbox.Metadata.Labels = map[string]string{managedCollectionLabel: id}
-	owner, _, claimErr := h.claimManagedSandbox(ctx, "source", id)
-	err = claimErr
-	if err != nil {
-		t.Fatal(err)
-	}
-	capture, err := h.holdManagedCheckpoint(ctx, "source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := h.releaseManagedSandbox("source", owner); err != nil {
-		t.Fatal(err)
-	}
-	cleanupCalls := 0
-	cleanup := func() error { cleanupCalls++; return nil }
-	if done, err := h.managedLeases().Collect(ctx, id, cleanup); done || err != nil {
-		t.Fatalf("inflight capture lost lower: %v %v", done, err)
-	}
-	checkpoint := t.TempDir()
-	if err := h.writeManagedRuntimeCheckpoint(ctx, "source", checkpoint); err != nil {
-		t.Fatal(err)
-	}
-	capture()
-	if err := h.managedLeases().VerifyPin(ctx, id, filepath.Join(checkpoint, managedlease.CheckpointFile)); err != nil {
-		t.Fatal(err)
-	}
-	if done, err := h.managedLeases().Collect(ctx, id, cleanup); done || err != nil {
-		t.Fatalf("retained checkpoint lost lower: %v %v", done, err)
-	}
-	_, cloneRelease, err := h.claimManagedSandbox(ctx, "clone", id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.RemoveAll(checkpoint); err != nil {
-		t.Fatal(err)
-	}
-	if done, err := h.managedLeases().Collect(ctx, id, cleanup); done || err != nil {
-		t.Fatalf("restored clone lost lower: %v %v", done, err)
-	}
-	cloneRelease()
-	if done, err := h.managedLeases().Collect(ctx, id, cleanup); !done || err != nil || cleanupCalls != 1 {
-		t.Fatalf("final release: %v %v calls=%d", done, err, cleanupCalls)
-	}
-}
-
 func TestLegacyManagedCollectionIsNeverCollectedFromMissingReferences(t *testing.T) {
 	h := managedTestService(t)
 	id := strings.Repeat("b", 32)
@@ -208,43 +140,33 @@ func TestOldAttemptCleanupCannotReleaseReusedSandboxIdentity(t *testing.T) {
 	}
 }
 
-func TestManagedRecoveryValidatesDependenciesAndCoalescesDigestAliases(t *testing.T) {
-	h := managedTestService(t)
-	id := strings.Repeat("d", 32)
-	root := h.config.ManagedRuntimeRoot
-	if err := os.Mkdir(filepath.Join(root, "records"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePrivateJSON(filepath.Join(root, "records", id+".json"), managedRecord{CollectionID: id, Registry: "registry.test", RepositoryPrefix: "managed/" + id + "/"}, 0600); err != nil {
-		t.Fatal(err)
-	}
-	metadata := filepath.Join(root, "collections", id, ".metadata")
-	if err := os.MkdirAll(metadata, 0700); err != nil {
-		t.Fatal(err)
-	}
-	digest := strings.Repeat("a", 64)
-	guestRoot := "/opt/akernel-images/" + digest
-	one := "registry.test/managed/" + id + "/one@sha256:" + digest
-	two := "registry.test/managed/" + id + "/two@sha256:" + digest
-	write := func(images []map[string]string) {
+func TestPodChangeResetsImageCollections(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, "store")
+	managed := filepath.Join(root, "dind")
+	reset := func() {
 		t.Helper()
-		data, err := json.Marshal(map[string]any{"images": images})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(metadata, "plan.json"), data, 0600); err != nil {
+		if err := resetStateIfPodChanged(store, root, "", managed); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write([]map[string]string{{"reference": one, "root": guestRoot}, {"reference": two, "root": guestRoot}})
-	plan, err := h.managedPlan(id)
-	if err != nil || len(plan.Images) != 1 || plan.Images[0].Reference != one {
-		t.Fatalf("digest aliases were remounted independently: %+v %v", plan, err)
+	reset()
+	record := filepath.Join(managed, "records", "old.json")
+	if err := os.MkdirAll(filepath.Dir(record), 0700); err != nil {
+		t.Fatal(err)
 	}
-	for _, image := range []map[string]string{{"reference": one, "root": digest}, {"reference": one, "root": "/opt/akernel-images/" + strings.Repeat("b", 64)}, {"reference": "registry.test/other@sha256:" + digest, "root": guestRoot}, {"reference": "foreign.test/managed/" + id + "/one@sha256:" + digest, "root": guestRoot}} {
-		write([]map[string]string{image})
-		if _, err := h.managedPlan(id); err == nil {
-			t.Fatalf("invalid dependency accepted: %v", image)
-		}
+	if err := os.WriteFile(record, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reset()
+	if _, err := os.Stat(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, ".pod_host"), []byte("previous-pod"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reset()
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Fatal("old collection survived pod replacement")
 	}
 }

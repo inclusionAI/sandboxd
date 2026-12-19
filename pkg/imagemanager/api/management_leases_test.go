@@ -47,6 +47,20 @@ func TestManagedOwnerReleasePreservesOtherOwnersAndTaskRootfs(t *testing.T) {
 	}
 }
 
+func TestInProcessReleaseForgetsOwner(t *testing.T) {
+	s := NewManagement(&managementMounter{})
+	defer s.Close()
+	if _, err := s.AcquireOwner(t.Context(), "owner", "image"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseOwner(t.Context(), "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.mounts.retired) != 0 {
+		t.Fatal("released collection retained in memory")
+	}
+}
+
 func TestManagedRetirementJoinsPendingAcquire(t *testing.T) {
 	entered := make(chan struct{})
 	finish := make(chan struct{})

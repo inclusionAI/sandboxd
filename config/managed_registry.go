@@ -7,6 +7,9 @@ import "fmt"
 func (c ManagedRuntimeConfig) RegistrySchemes() (map[string]string, error) {
 	schemes := make(map[string]string)
 	for _, profile := range c.ManagedRuntimeProfiles {
+		if profile.Registry == "" {
+			continue
+		}
 		scheme := "https"
 		if profile.RegistryInsecure {
 			scheme = "http"
@@ -20,10 +23,5 @@ func (c ManagedRuntimeConfig) RegistrySchemes() (map[string]string, error) {
 }
 
 func (c ManagedRuntimeConfig) HasGuestPulls() bool {
-	for _, p := range c.ManagedRuntimeProfiles {
-		if p.DinD {
-			return true
-		}
-	}
-	return false
+	return len(c.ManagedRuntimeProfiles) > 0
 }

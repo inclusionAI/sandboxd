@@ -780,7 +780,7 @@ func (h *sandboxService) RegisterServer(server *grpc.Server) {
 // Without this, a recreated pod that reuses a hostPath volume would inherit
 // the previous pod's registrations, sandbox OCI bundles, and bbolt
 // buckets, causing register-with-same-name to silently no-op.
-func resetStateIfPodChanged(storeDir, rootDir, imageManagerRoot string) error {
+func resetStateIfPodChanged(storeDir, rootDir, imageManagerRoot, collectionRoot string) error {
 	current, err := os.Hostname()
 	if err != nil {
 		return fmt.Errorf("get hostname: %w", err)
@@ -790,6 +790,9 @@ func resetStateIfPodChanged(storeDir, rootDir, imageManagerRoot string) error {
 		return nil
 	}
 
+	if err := resetImageCollections(collectionRoot); err != nil {
+		return err
+	}
 	logrus.Infof("pod identity changed (hostname=%q): wiping persisted state in %s, %s, %s", current, storeDir, rootDir, imageManagerRoot)
 	if err := os.RemoveAll(storeDir); err != nil {
 		return fmt.Errorf("remove storeDir %s: %w", storeDir, err)
@@ -874,8 +877,9 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
 		return nil, err
 	}
+	configureDinD(&cfg)
 	for name, profile := range cfg.ManagedRuntimeProfiles {
-		if profile.DinD && profile.PullTimeout <= 0 {
+		if profile.PullTimeout <= 0 {
 			return nil, fmt.Errorf("managed runtime profile %q: pull_timeout must be positive", name)
 		}
 	}
@@ -903,7 +907,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	var gate *rebootGate
 	if path := os.Getenv("AKERNEL_REBOOT_FENCE_PATH"); path != "" {
 		// Validate before resetStateIfPodChanged can remove these directories.
-		gate, err = loadRebootGate(path, cfg.StoreDir, filepath.Join(cfg.RootDir, "containers"), cfg.ImageManagerRoot)
+		gate, err = loadRebootGate(path, cfg.StoreDir, filepath.Join(cfg.RootDir, "containers"), cfg.ManagedRuntimeRoot, cfg.ImageManagerRoot)
 		if err != nil {
 			return nil, fmt.Errorf("load local reboot fence: %w", err)
 		}
@@ -923,7 +927,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		}
 	}
 
-	if err := resetStateIfPodChanged(cfg.StoreDir, cfg.RootDir, cfg.ImageManagerRoot); err != nil {
+	if err := resetStateIfPodChanged(cfg.StoreDir, cfg.RootDir, cfg.ImageManagerRoot, cfg.ManagedRuntimeRoot); err != nil {
 		return nil, fmt.Errorf("reset state on pod change: %w", err)
 	}
 	if err := reconcileHostBoot(cfg.StoreDir); err != nil {
@@ -983,9 +987,12 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	if err != nil {
 		return nil, err
 	}
+	// Keep lifecycle management available for surviving owners even if
+	// new guest requests are no longer admitted.
+	_, recordsErr := os.Stat(filepath.Join(cfg.ManagedRuntimeRoot, "records"))
 	imgMod, err := imagemanager.NewModule(imagemanager.Config{
 		RegistrySchemes:   registrySchemes,
-		ManagedPulls:      cfg.HasGuestPulls(),
+		ManagedPulls:      cfg.HasGuestPulls() || recordsErr == nil,
 		ManagementSocket:  cfg.ManagementSocket,
 		OCIZeroRefTTL:     cfg.OCIZeroRefTTL,
 		Root:              cfg.ImageManagerRoot,
@@ -1869,6 +1876,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		startReq.InjectEntrypoint,
 		sandboxHostsPolicy{
 			runtime:       startReq.Runtime,
+			dind:          startReq.Labels[managedProfileLabel] == dindCollection,
 			rootReadonly:  svc.EffectiveRootReadonly(startReq.Rootfs.GetReadonly(), startReq.WritableLayerLimitBytes, specUpdates),
 			checkpointDir: checkpointDir,
 		},
