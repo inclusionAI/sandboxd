@@ -444,6 +444,9 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 			rollback()
 			return nil, err
 		}
+		if image.Backend == "" {
+			continue
+		}
 		pullCtx, cancel := context.WithTimeout(ctx, profile.PullTimeout)
 		err := h.prepareDinD(pullCtx, id, chain, profile, false)
 		cancel()
@@ -471,7 +474,7 @@ func (h *sandboxService) checkpointExtraImages(ctx context.Context, id, director
 		lease.Close()
 		return nil, err
 	}
-	images, err := h.mountedImages(id)
+	images, err := h.collectionImages(id, true)
 	if err != nil {
 		lease.Close()
 		return nil, err

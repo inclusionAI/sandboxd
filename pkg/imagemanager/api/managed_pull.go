@@ -21,8 +21,17 @@ func (w *HttpWorker) managedPullBackend(ctx context.Context, tag string, source 
 	}
 	fetch := w.nydusClient.FetchImageWithFallback
 	proxy := w.ociMgr.RegistryProxyURL()
+	// A reused prefix may be prepared long after pull, even on another
+	// node. A moved or deleted tag cannot identify the original sibling.
+	hint, err := name.NewTag(tag, name.StrictValidation)
+	if err != nil || hint.Context() != source.Context() {
+		return "", fmt.Errorf("invalid conversion tag for %s", source.Name())
+	}
 	image, err := fetch(ctx, tag, proxy)
 	if err != nil {
+		if imageregistry.MissingManifest(err, hint) {
+			return source.Name(), nil
+		}
 		return "", err
 	}
 	digest, err := image.Digest()
@@ -30,7 +39,7 @@ func (w *HttpWorker) managedPullBackend(ctx context.Context, tag string, source 
 		return "", err
 	}
 	if digest.String() != source.DigestStr() {
-		return "", fmt.Errorf("source tag %s changed during pull", tag)
+		return source.Name(), nil
 	}
 	if isNydus, err := nydus.IsNydusImage(image); err != nil || isNydus {
 		return source.Name(), err

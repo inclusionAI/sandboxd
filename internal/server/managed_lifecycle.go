@@ -147,9 +147,9 @@ func (h *sandboxService) releaseManagedSandbox(sandboxID, owner string) error {
 }
 
 // A crash can leave a pending entry on either side of the bind. Only
-// exports visible to the guest belong in recovery and checkpoint data.
-func (h *sandboxService) mountedImages(id string) (map[string]api.DinDMount, error) {
-	images, err := h.imageMod.DinDMounts(id)
+// keep a pending mount if the guest could already see its export.
+func (h *sandboxService) collectionImages(id string, checkpoint bool) (map[string]api.DinDMount, error) {
+	images, err := h.imageMod.DinDImages(id, checkpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +318,7 @@ func (h *sandboxService) recoverManagedCollections(ctx context.Context) error {
 			lease.Close()
 			return err
 		}
-		images, err := h.mountedImages(id)
+		images, err := h.collectionImages(id, false)
 		if err != nil {
 			lease.Close()
 			return err
