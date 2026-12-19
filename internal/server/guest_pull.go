@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,12 +89,12 @@ func (h *sandboxService) pullProfile(token string) (string, config.ManagedRuntim
 	}
 	hash := sha256.Sum256([]byte(token))
 	profile := h.config.ManagedRuntimeProfiles[record.Profile]
-	return id, profile, profile.DinD && subtle.ConstantTimeCompare([]byte(record.TokenSHA256), []byte(hex.EncodeToString(hash[:]))) == 1 &&
+	// Build profiles retain their session-scoped artifact permissions.
+	if !profile.DinD {
+		profile.RepositoryPrefix = record.RepositoryPrefix
+	}
+	return id, profile, subtle.ConstantTimeCompare([]byte(record.TokenSHA256), []byte(hex.EncodeToString(hash[:]))) == 1 &&
 		slices.Contains(profile.AllowedTenants, record.TenantID)
-}
-
-func dindImage(chain, backend string) managedImage {
-	return managedImage{Reference: backend, Root: "/opt/akernel-images/" + strings.TrimPrefix(chain, "sha256:")}
 }
 
 func (h *sandboxService) guestPull(w http.ResponseWriter, r *http.Request) {
@@ -189,12 +190,17 @@ func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, 
 	if err != nil || ref.Context().RegistryStr() != registry.Name() {
 		return nil, "", errBadPull
 	}
+	if !profile.DinD && (host != profile.Registry || !strings.HasPrefix(key, "sha256:") ||
+		profile.RepositoryPrefix == "" || !strings.HasPrefix(repo, profile.RepositoryPrefix) ||
+		filepath.Clean(repo) != repo) {
+		return nil, "", errNoCollection
+	}
 	convert := host == profile.Registry && !slices.Contains(dockerHubAuthorities, registry.Name())
 	return h.imageMod.DinDMetadata(ctx, owner, ref, blob, convert)
 }
 
 func (h *sandboxService) prepareDinD(ctx context.Context, owner, chain string, profile config.ManagedRuntimeProfile, live bool) error {
 	return h.imageMod.PrepareDinD(ctx, owner, chain, profile.OCIFallbackOnNydusError, func(backend string) error {
-		return h.bindManagedImage(ctx, owner, dindImage(chain, backend), live)
+		return h.bindManagedImage(ctx, owner, chain, backend, live)
 	})
 }

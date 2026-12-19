@@ -107,12 +107,6 @@ func (h *sandboxService) Checkpoint(
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
-	releaseManagedCapture, err := h.holdManagedCheckpoint(ctx, request.ID)
-	if err != nil {
-		return nil, errord.ToGRPC(errors.Join(err, directory.cleanup()))
-	}
-	defer releaseManagedCapture()
-
 	checkpointCtx, cancel := context.WithTimeout(
 		ctx,
 		time.Duration(request.TimeoutSeconds)*time.Second,
@@ -132,12 +126,8 @@ func (h *sandboxService) Checkpoint(
 			resources = sandbox.Status.Get().Resources
 		}
 	}
-	// Establish the actual checkpoint lease before capture, not merely a device
-	// check: separate mount views may reject a hard link even on the same device.
-	// A non-live capture may terminate the source, so predictable metadata/lease
-	// failures must leave it untouched. The existing output cleanup owns this pin
-	// on failure; a successful capture retains it with the checkpoint directory.
-	if err := h.writeManagedRuntimeCheckpoint(checkpointCtx, request.ID, directory.path); err != nil {
+	release, err := h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.Labels[managedCollectionLabel], directory.path)
+	if err != nil {
 		cleanupErr := directory.cleanup()
 		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare managed runtime checkpoint: %w", err), cleanupErr))
 	}
@@ -161,6 +151,7 @@ func (h *sandboxService) Checkpoint(
 			})
 		},
 	)
+	release()
 	stopPending := errors.Is(captureErr, svc.ErrCheckpointSourceStopPending)
 	if captureErr != nil && !stopPending {
 		if checkpointCtx.Err() != nil {
@@ -216,7 +207,7 @@ func (h *sandboxService) Checkpoint(
 	return &runtime.CheckpointResponse{}, nil
 }
 
-// The runtime has already committed the artifact and its managed lease.
+// The runtime has already committed the checkpoint artifact.
 // Retrying Delete can finish the source stop without recapturing the guest.
 func retainedCheckpointError(ctx context.Context, path, id, syncState string, cause error) error {
 	code := codes.Unavailable

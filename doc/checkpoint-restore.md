@@ -591,7 +591,7 @@ allowed_tenants = ["trusted"]
 registry = "registry.example.com"
 ```
 
-Pass `extra_config={"dind": True}` at creation and on same-node restore.
+Pass `extra_config={"dind": True}` at creation and on restore.
 This preserves the requested rootfs and adds one read-only bind at
 `/opt/akernel-images`. The guest reads its token from `.metadata/token`.
 The generated `/etc/hosts` maps `sandboxd.akernel.internal` to the bridge.
@@ -623,34 +623,18 @@ lookup. Use immutable tags and trusted conversion outputs. The first
 pull can use the original OCI digest while conversion runs. Other
 registries and cold digest-only pulls use OCI.
 
-The Image Manager stores each collection's chain IDs and pinned backends
-in `mount_records.db`. Recovery reacquires only prepared images without
-resolving the tags again. The last owner or checkpoint release removes
-the collection's references and records. Finish pulls before checkpointing.
-DinD requires the same node and bridge address on restore. The build
-profile below retains its separate broker and registration plan.
+### Checkpoint and restore of extra images
 
-Fresh environments acquire different opaque image collections. Sandboxd injects
-read-only collection/configuration mounts into the outer sandbox and configures
-the private file-backed upper. The node broker authenticates a private capability
-against Sandboxd's operator-owned record. It permits immutable references under
-that collection's Registry repository prefix. Docker startup flags, Registry
-credentials and node paths are not part of the Harbor job or SDK handle.
+Finish Docker pulls before checkpointing. Sandboxd takes the collection lock through runtime capture so a new image cannot appear between metadata export and the guest snapshot. It writes `extra_images.json` beside the runsc artifacts, including for an empty collection. The file records the tenant and profile fingerprint plus each mounted chain ID, OCI source digest reference and selected backend digest reference. The outer sandbox rootfs follows the existing rootfs contract. Treat the entire checkpoint as trusted private state.
 
-Before the output durability barrier, checkpoint writes `managed-runtime.json`
-containing only the collection ID, tenant and profile fingerprint. Restore
-requires a matching operator profile and existing collection, otherwise it fails
-closed. This file participates in the existing checkpoint directory durability
-and ADX storage contract. The server does not create an empty replacement
-collection on restore, and the SDK must not restart daemons/Compose services.
+Each restore checks current tenant access and profile compatibility, creates a fresh collection and binds the saved backends at their original chain paths before resuming runsc. Missing metadata or an unavailable backend fails restore. No tag lookup, conversion or OCI fallback is attempted for saved mounts. Docker and the snapshotter read the new collection credentials from the read-only mount. Do not start Docker again. The old `managed-runtime.json` format is unsupported. Drain old managed sandboxes and checkpoints before upgrading.
 
-The compatibility fingerprint excludes `allowed_tenants`, which is checked against current policy before restore. Adding or reordering allowed tenants preserves existing authorized snapshots; revoking a tenant still denies recovery. Other captured profile fields remain part of compatibility, including tools, bootstrap and storage geometry. The earlier preview fingerprint format remains incompatible: drain its snapshots before upgrading its profile.
+For another node, transfer the complete checkpoint, including filestores. Use compatible runsc, the same outer image, file-backed mount geometry and bridge address, and a filesystem supporting the selected restore mode. The destination must be able to pull all saved digests. Keep the registry artifacts available for the lifetime of the checkpoint. No source collection, hard link, local image cache or Image Manager database needs to be copied.
 
-New collections record `lifecycle_version = 1`. A private `leases/<collection>` regular file is hard-linked by each live sandbox attempt, each in-flight capture/start operation, and the checkpoint's `.managed-runtime.lease` marker. Before invoking runtime capture, Sandboxd writes the managed descriptor and creates the actual checkpoint hard link in the requested output directory. This rejects incompatible filesystem or mount views before a non-live capture can stop the source; comparing device IDs alone is insufficient. The operation lease remains held throughout capture. Failed preflight or capture removes the output-owned descriptor and lease through normal checkpoint cleanup, while successful capture retains them with the checkpoint. A restored clone acquires a fresh attempt-specific owner before releasing its temporary start pin. Late cleanup from a failed attempt cannot release a replacement using the same sandbox ID. Deleting the original sandbox does not drop a retained checkpoint's reference; physical checkpoint removal releases its own link. Restore verifies the marker's inode identity and fails closed on a missing or copied marker instead of recreating a lease.
+Live sandboxes and in-flight starts hold local owner links. Deleting the last owner allows collection GC even while a checkpoint exists. Other owners keep shared backends alive. Cleanup does not delete registry artifacts. Process restarts reconcile live collections from `mount_records.db` even when new pulls are disabled. Pod replacement resets the local collection directories along with node state.
 
-The node broker and Sandboxd use an exclusive `flock` on the same anchor to serialize privileged image preparation with retirement. After the last reference disappears, the node collector fences new operations, drains existing operations, unmounts only the collection's validated digest exports, releases its management references, and removes private metadata/credentials. It reads mount metadata without traversing ROFS. A partial cleanup failure retains its retirement fence for retry. Service recovery reconciles persisted live owners and local checkpoint links before admitting starts, reacquires retained image references, and refuses to replace a stale export used by a live sandbox. Unknown legacy collections have no provable lease history and remain pinned until an operator drain; upgrading does not automatically discard them.
+Managed Compose pulls published digests with Docker through the same bridge. Build profiles restrict these requests to the session repository prefix. Their private broker supports `/describe` for build metadata only. The client-managed SDK image plan is separate.
 
-This is a same-node, local-filesystem contract. Collection lease anchors and checkpoint output must support hard links through the same local filesystem and mount view; a second bind-mounted view may return `EXDEV`. Exported/copied/S3 checkpoints and cross-node reconstruction are unsupported for versioned managed collections. Collection retention intentionally keeps the referenced ROFS resources alive, so operators must budget both live environments and retained managed checkpoints. Releasing a local mount never authorizes deleting its immutable Registry artifact. Per-tenant credential issuance/revocation and Registry artifact GC remain separate release work.
 The private Registry may use standard scoped Bearer tokens with separate build-publisher and node pull-only accounts. Shared profile accounts are not a production tenant boundary.
 
 The node-private Registry metadata endpoint uses the image manager's own keychain and standard Registry Bearer challenge/refresh client. Runtime brokers receive bounded digest-verified metadata bytes, not Registry credentials, and retain their collection prefix authorization check before requesting metadata. Operators should separate the build publisher account from the node's pull-only account. Registry tokens are short-lived access credentials; neither their expiry nor a refreshed token replaces the snapshot's immutable image dependency or collection retention contract.

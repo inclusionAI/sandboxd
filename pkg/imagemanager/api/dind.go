@@ -17,13 +17,13 @@ import (
 // A pending mount has a durable backend but may have been interrupted
 // before or after the bind. Only a successful bind can clear Pending.
 type DinDMount struct {
-	Backend string
-	Pending bool
+	Source  string `json:"source"`
+	Backend string `json:"backend"`
+	Pending bool   `json:"pending,omitempty"`
 }
 
 type dindRecord struct {
-	Source string
-	Tag    string
+	Tag string
 	DinDMount
 }
 
@@ -68,7 +68,7 @@ func (w *HttpWorker) RegisterDinD(ctx context.Context, owner, chain, source, tag
 	if err != nil || r.Backend != "" || r.Source != "" && tag == "" {
 		return err
 	}
-	return w.saveDinD(owner, chain, dindRecord{Source: source, Tag: tag})
+	return w.saveDinD(owner, chain, dindRecord{DinDMount: DinDMount{Source: source}, Tag: tag})
 }
 
 func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, fallback bool, bind func(string) error) error {
@@ -135,6 +135,25 @@ func (w *HttpWorker) DinDMounts(owner string) (map[string]DinDMount, error) {
 		})
 	})
 	return images, err
+}
+
+// Seed a fresh collection before it is exposed to the guest. PrepareDinD
+// will bind the exact backend without resolving the source tag again.
+func (w *HttpWorker) RestoreDinD(owner, chain string, image DinDMount) error {
+	id, err := digest.Parse(chain)
+	if err != nil || id.Algorithm() != digest.SHA256 {
+		return fmt.Errorf("invalid image chain %q", chain)
+	}
+	src, err := name.NewDigest(image.Source, name.StrictValidation)
+	if err != nil {
+		return err
+	}
+	backend, err := name.NewDigest(image.Backend, name.StrictValidation)
+	if err != nil || backend.Context() != src.Context() {
+		return fmt.Errorf("invalid image backend for %s", chain)
+	}
+	image.Pending = true
+	return w.saveDinD(owner, chain, dindRecord{DinDMount: image})
 }
 
 func (w *HttpWorker) DropDinD(owner string) error {

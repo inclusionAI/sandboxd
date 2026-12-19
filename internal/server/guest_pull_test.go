@@ -101,3 +101,16 @@ allowed_tenants = ["trusted"]
 	require.NoError(t, err)
 	require.Contains(t, string(files.InitialFiles()[0].Content), "10.88.0.1 sandboxd.akernel.internal\n")
 }
+
+func TestBuildProfileRejectsOtherRepositoriesAndTags(t *testing.T) {
+	h := managedTestService(t)
+	id := strings.Repeat("a", 32)
+	require.NoError(t, h.managedLeases().Create(id))
+	require.NoError(t, h.managedLeases().Pin(t.Context(), id, filepath.Join(h.config.ManagedRuntimeRoot, "owners", "live")))
+	profile := config.ManagedRuntimeProfile{Registry: "registry.test", RepositoryPrefix: "managed/session/"}
+	for _, path := range []string{"managed/other/app/manifests/sha256:" + strings.Repeat("a", 64), "managed/session/app/manifests/latest"} {
+		r := httptest.NewRequest("GET", "/v2/"+path+"?ns=registry.test", nil)
+		_, _, err := h.resolveGuestPull(t.Context(), r, id, profile)
+		require.ErrorIs(t, err, errNoCollection)
+	}
+}

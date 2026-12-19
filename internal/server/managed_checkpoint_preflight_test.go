@@ -11,14 +11,19 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
-	"github.com/inclusionAI/sandboxd/internal/managedlease"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/stretchr/testify/require"
 )
 
-// Regression adapted from rcyw's PR #101 review. Invoke the real Checkpoint
-// RPC with a fake runtime and actual hard links, without mounting filesystems.
-func TestManagedCheckpointLeaseGeometryPrecedesRuntimeCapture(t *testing.T) {
+func TestCheckpointExtraImages(t *testing.T) {
+	module, err := imagemanager.NewModule(imagemanager.Config{
+		Root: t.TempDir(), DisableCgroup: true,
+		OSSTemplate: "../../configs/oss.json", NydusTemplate: "../../configs/registry.json",
+		OSSAuthsPath: "../../configs/oss_auths.json", RegistryAuthsPath: "../../configs/registry_auths.json",
+	})
+	require.NoError(t, err)
+	defer module.Stop()
 	for _, test := range []struct {
 		name          string
 		managed       bool
@@ -40,6 +45,7 @@ func TestManagedCheckpointLeaseGeometryPrecedesRuntimeCapture(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			handler := newCheckpointTestHandler()
 			h := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: handler})
+			h.imageMod = module
 			h.config.ManagedRuntimeRoot = t.TempDir()
 			root := h.config.ManagedRuntimeRoot
 			id := strings.Repeat("a", 32)
@@ -79,8 +85,8 @@ func TestManagedCheckpointLeaseGeometryPrecedesRuntimeCapture(t *testing.T) {
 				called = true
 				require.Equal(t, test.leaveRunning, cfg.LeaveRunning)
 				if test.managed {
-					require.NoError(t, h.managedLeases().VerifyPin(ctx, id, filepath.Join(cfg.Directory, managedlease.CheckpointFile)), "capture must already own its persistent lease")
-					require.FileExists(t, filepath.Join(cfg.Directory, managedCheckpointFile))
+					require.NoFileExists(t, filepath.Join(cfg.Directory, ".managed-runtime.lease"))
+					require.FileExists(t, filepath.Join(cfg.Directory, extraImagesFile))
 				}
 				require.NoError(t, os.WriteFile(filepath.Join(cfg.Directory, "checkpoint.img"), []byte("completed capture"), 0600))
 				if test.failCapture {
@@ -95,25 +101,19 @@ func TestManagedCheckpointLeaseGeometryPrecedesRuntimeCapture(t *testing.T) {
 			_, err := h.Checkpoint(ctx, &runtime.CheckpointRequest{
 				ID: "source", CheckpointDir: output, TimeoutSeconds: 5, LeaveRunning: test.leaveRunning,
 			})
-			failed := test.managed && test.foreign || test.failCapture || test.cancelCapture
+			failed := test.failCapture || test.cancelCapture
 			if test.managed {
 				pending, readErr := os.ReadDir(filepath.Join(root, "pending"))
 				require.NoError(t, readErr)
 				require.Empty(t, pending, "operation lease survived RPC completion")
 				anchor, statErr := os.Stat(filepath.Join(root, "leases", id))
 				require.NoError(t, statErr)
-				links := uint64(3) // anchor, live owner and completed checkpoint
-				if failed {
-					links = 2 // failures must release the output-owned link
-				}
+				links := uint64(2) // anchor and live sandbox only
 				require.Equal(t, links, uint64(anchor.Sys().(*syscall.Stat_t).Nlink))
 			}
 			if failed {
 				require.Error(t, err)
-				require.Equal(t, !test.foreign, called, "unsupported lease filesystem must be rejected before runtime capture")
-				if test.foreign {
-					require.ErrorContains(t, err, "invalid cross-device link")
-				}
+				require.True(t, called)
 				if test.existing {
 					entries, readErr := os.ReadDir(output)
 					require.NoError(t, readErr)
