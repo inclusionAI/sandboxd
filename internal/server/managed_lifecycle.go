@@ -62,19 +62,13 @@ func managedOwnerName(sandboxID string) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func (h *sandboxService) pinManagedOperation(ctx context.Context, record managedRecord) (func(), error) {
-	if record.LifecycleVersion == 0 {
-		return func() {}, nil
-	}
-	if record.LifecycleVersion != managedLifecycleVersion {
-		return nil, fmt.Errorf("unsupported managed collection lifecycle")
-	}
+func (h *sandboxService) pinManagedOperation(ctx context.Context, id string) (func(), error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(h.config.ManagedRuntimeRoot, "pending", hex.EncodeToString(nonce[:]))
-	if err := h.managedLeases().Pin(ctx, record.CollectionID, path); err != nil {
+	if err := h.managedLeases().Pin(ctx, id, path); err != nil {
 		return nil, err
 	}
 	return func() {

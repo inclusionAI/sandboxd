@@ -46,7 +46,6 @@ type managedRecord struct {
 	ProfileDigest    string `json:"profile_digest"`
 	Registry         string `json:"registry"`
 	RepositoryPrefix string `json:"repository_prefix"`
-	AuthFile         string `json:"auth_file"`
 	Scheme           string `json:"scheme"`
 	TokenSHA256      string `json:"token_sha256"`
 }
@@ -348,7 +347,7 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 	if profile.RegistryInsecure {
 		scheme = "http"
 	}
-	record := managedRecord{LifecycleVersion: managedLifecycleVersion, CollectionID: id, TenantID: tenant, Profile: profileName, ProfileDigest: profileFingerprint(profile), Registry: profile.Registry, RepositoryPrefix: prefix + "/" + id + "/", AuthFile: profile.RegistryAuthFile, Scheme: scheme, TokenSHA256: hex.EncodeToString(hash[:])}
+	record := managedRecord{LifecycleVersion: managedLifecycleVersion, CollectionID: id, TenantID: tenant, Profile: profileName, ProfileDigest: profileFingerprint(profile), Registry: profile.Registry, RepositoryPrefix: prefix + "/" + id + "/", Scheme: scheme, TokenSHA256: hex.EncodeToString(hash[:])}
 	guest := record.guestDir(root)
 	collection := filepath.Join(root, "collections", id)
 	if err := os.Mkdir(collection, 0755); err != nil {
@@ -408,16 +407,15 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 		discard()
 		return nil, err
 	}
-	finish, err = h.pinManagedOperation(ctx, record)
+	// Publish only after pinning. Before publication GC cannot see the
+	// collection, so a failed start must also remove its anchor.
+	finish, err = h.pinManagedOperation(ctx, id)
+	if err == nil {
+		err = writePrivateJSON(filepath.Join(root, "records", id+".json"), record, 0600)
+	}
 	if err != nil {
 		discard()
-		return nil, err
-	}
-	// Publish the capability only after the initial operation is pinned;
-	// a background collector must never see a new unowned record.
-	if err := writePrivateJSON(filepath.Join(root, "records", id+".json"), record, 0600); err != nil {
-		discard()
-		return nil, err
+		return nil, errors.Join(err, os.Remove(filepath.Join(root, "leases", id)))
 	}
 	bindReadOnly := func(source, target string) {
 		request.Mounts = append(request.Mounts, &runtime.Mount{
