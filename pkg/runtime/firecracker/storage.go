@@ -40,6 +40,7 @@ const (
 )
 
 type firecrackerDrive struct {
+	Pmem      bool
 	IOEngine  string
 	CacheType string
 	ID        string
@@ -48,6 +49,7 @@ type firecrackerDrive struct {
 }
 
 type firecrackerStoragePlan struct {
+	daxRoot         *daxRootContract
 	rootDrive       firecrackerDrive
 	mountDrives     []firecrackerDrive
 	virtioFSExports []firecrackerVirtioFSExport

@@ -293,6 +293,28 @@ func handleWait(connection io.Writer) {
 	}
 }
 
+// Check the effective attributes on a real inode inside the mounted root.
+func verifyDAXRoot(root string) error {
+	dir, err := os.Open(root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	fd, err := unix.Openat2(int(dir.Fd()), "bin/sh", &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS})
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	var st unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size == 0 || st.Attributes_mask&st.Attributes&unix.STATX_ATTR_DAX == 0 {
+		return errors.New("bin/sh lacks STATX_ATTR_DAX")
+	}
+	return nil
+}
+
 func configure(request firecrackerproto.ConfigureRequest) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -328,7 +350,11 @@ func configure(request firecrackerproto.ConfigureRequest) error {
 	}
 	lowerDir := containerLower
 	switch rootFSType {
-	case "erofs":
+	case "erofs", "erofs-dax":
+		opts := ""
+		if rootFSType == "erofs-dax" {
+			opts = "dax=always"
+		}
 		if request.RootDevice == "" {
 			return errors.New("EROFS root block device is required")
 		}
@@ -337,9 +363,17 @@ func configure(request firecrackerproto.ConfigureRequest) error {
 			containerLower,
 			"erofs",
 			unix.MS_RDONLY|unix.MS_NODEV,
-			"",
+			opts,
 		); err != nil {
+			if opts != "" {
+				return fmt.Errorf("EROFS DAX root unavailable: %w", err)
+			}
 			return fmt.Errorf("mount root EROFS %s: %w", request.RootDevice, err)
+		}
+		if opts != "" {
+			if err := verifyDAXRoot(containerLower); err != nil {
+				return fmt.Errorf("EROFS DAX root unavailable: %w", err)
+			}
 		}
 	case "virtiofs":
 		if request.VirtioFSTag == "" {

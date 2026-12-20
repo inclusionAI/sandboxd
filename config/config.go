@@ -285,6 +285,8 @@ type RuncConfig struct {
 
 // FirecrackerConfig contains immutable guest boot artifacts and VM defaults.
 type FirecrackerConfig struct {
+	// PrewarmedEROFSVerity admits only prepared, immutable EROFS images. An empty list disables pmem.
+	PrewarmedEROFSVerity []string `toml:"prewarmed_erofs_verity" json:"prewarmedEROFSVerity,omitempty"`
 	// ShutdownGracePeriodMillis controls the wait after requesting guest
 	// shutdown, before escalating to host signals. Zero preserves 2000ms;
 	// explicit positive values are 1..10000ms.

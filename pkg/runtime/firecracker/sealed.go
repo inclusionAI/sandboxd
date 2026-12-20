@@ -22,6 +22,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/firecrackerproto"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
 
@@ -288,6 +289,8 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		return fmt.Errorf("invalid sealed checkpoint generation: %w", err)
 	}
 	local := filepath.Join(storage, "sealed", "capture-"+gen)
+	pauseStart := time.Now()
+	var resumed time.Time
 	if err := api.pause(ctx); err != nil {
 		return err
 	}
@@ -317,10 +320,20 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		if err := api.resume(ctx); err != nil {
 			return err
 		}
+		resumed = time.Now()
 		released = true
 		if err := releaseSealedGuest(ctx, state, "resume"); err != nil {
 			return err
 		}
+	}
+	// The local capture is retired by finish. st_blocks measures allocated
+	// KVM diff bytes before the helper merges it with its immutable parent.
+	var ramBytes int64
+	var stat unix.Stat_t
+	if err := unix.Stat(filepath.Join(local, "memory"), &stat); err == nil {
+		ramBytes = stat.Blocks * 512
+	} else {
+		ramBytes = -1
 	}
 	if _, err := h.sealedBridgeCall(ctx, "finish", storage, c.Directory); err != nil {
 		return err
@@ -331,12 +344,16 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		Overlay: filepath.Join(c.Directory, firecrackerCheckpointOverlayName),
 	}
 	manifest := &firecrackerCheckpointManifest{
+		DAXRoot:      state.DAXRoot,
 		SnapshotType: firecrackerSnapshotTypeDiff,
 		MemorySize:   int64(state.MemoryMiB) << 20,
 		Compat:       compat,
 	}
 	if err := finalizeFirecrackerCheckpointV2(ctx, out, manifest); err != nil {
 		return err
+	}
+	if !resumed.IsZero() {
+		logrus.WithFields(logrus.Fields{"sandbox_id": state.ID, "pause_us": resumed.Sub(pauseStart).Microseconds(), "publish_us": time.Since(resumed).Microseconds(), "ram_diff_allocated": ramBytes}).Info("sealed checkpoint published")
 	}
 	if !c.LeaveRunning {
 		return h.finishCheckpointedSandbox(ctx, instance)

@@ -73,6 +73,7 @@ var (
 )
 
 type firecrackerPersistedState struct {
+	DAXRoot     *daxRootContract          `json:"dax_root,omitempty"`
 	Sealed      bool                      `json:"sealed,omitempty"`
 	ID          string                    `json:"id"`
 	PID         int                       `json:"pid"`
@@ -222,6 +223,7 @@ func (instance *firecrackerInstance) withActiveArtifacts(action func() error) er
 
 // Handler manages the Firecracker microVM lifecycle.
 type Handler struct {
+	daxImages           map[string]struct{}
 	shutdownGracePeriod time.Duration
 	checkpointCgroup    string
 	checkpointMemoryMax int64
@@ -468,7 +470,15 @@ func NewHandlerForRuntime(
 			return nil, fmt.Errorf("create Firecracker directory %s: %w", path, err)
 		}
 	}
+	daxImages := make(map[string]struct{}, len(firecrackerConfig.PrewarmedEROFSVerity))
+	for _, digest := range firecrackerConfig.PrewarmedEROFSVerity {
+		if !isFirecrackerCompatDigest(digest) {
+			return nil, fmt.Errorf("prewarmed_erofs_verity requires lowercase SHA-256 fs-verity digests")
+		}
+		daxImages[digest] = struct{}{}
+	}
 	handler := &Handler{
+		daxImages:              daxImages,
 		shutdownGracePeriod:    grace,
 		binary:                 binary,
 		sandboxRoot:            sandboxRoot,
@@ -701,6 +711,15 @@ func (handler *Handler) Start(
 		return err
 	}
 	defer unlock()
+	err = handler.startOnce(ctx, startConfig, len(handler.daxImages) > 0)
+	if errors.Is(err, errDAXUnavailable) && ctx.Err() == nil {
+		logrus.WithError(err).Warn("read-only pmem unavailable; retrying new VM with block root")
+		return handler.startOnce(ctx, startConfig, false)
+	}
+	return err
+}
+
+func (handler *Handler) startOnce(ctx context.Context, startConfig runtimecore.StartConfig, allowDAX bool) (retErr error) {
 	if startConfig.DisableCgroup || startConfig.CgroupPath == "" {
 		return errors.New("Firecracker requires a managed cgroup")
 	}
@@ -731,6 +750,15 @@ func (handler *Handler) Start(
 	plan, err := prepareFirecrackerStorage(spec, startConfig, handler.virtioFSEnabled)
 	if err != nil {
 		return err
+	}
+	var daxFile *os.File
+	if allowDAX && plan.rootDrive.Path != "" && len(plan.virtioFSExports) == 0 {
+		file, contract, err := openWarmDAXRoot(plan.rootDrive.Path, handler.daxImages)
+		if err == nil {
+			daxFile = file
+			defer file.Close()
+			plan.useDAX(contract)
+		}
 	}
 	storageDir, err := createFirecrackerStorageDirectory(
 		handler.storageRoot,
@@ -872,6 +900,9 @@ func (handler *Handler) Start(
 		"--api-sock", apiPath,
 		"--id", startConfig.ID,
 	)
+	if daxFile != nil {
+		command.ExtraFiles = []*os.File{daxFile}
+	}
 	command.Env = sealedVMMEnv(false)
 	command.Dir = stateDir
 	command.Stdout = stdout
@@ -882,6 +913,7 @@ func (handler *Handler) Start(
 	}
 	instance := &firecrackerInstance{
 		state: firecrackerPersistedState{
+			DAXRoot:     plan.daxRoot,
 			ID:          startConfig.ID,
 			PID:         command.Process.Pid,
 			BundlePath:  bundlePath,
@@ -991,6 +1023,9 @@ func (handler *Handler) Start(
 		firecrackerproto.MessageConfigure,
 		plan.configure,
 	); err != nil {
+		if daxFile != nil && (strings.Contains(err.Error(), "EROFS DAX root unavailable") || strings.Contains(err.Error(), `unsupported root filesystem "erofs-dax"`)) {
+			return fmt.Errorf("%w: %v", errDAXUnavailable, err)
+		}
 		return fmt.Errorf("configure Firecracker guest: %w", err)
 	}
 	tGuestConfigured := time.Now()

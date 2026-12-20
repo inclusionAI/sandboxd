@@ -34,6 +34,7 @@ import (
 const (
 	firecrackerCheckpointManifestName = "manifest.json"
 	firecrackerCheckpointVersion2     = 2
+	firecrackerCheckpointVersionDAX   = 3
 	// Typical v2 manifests are under 1 KiB. Leave room for future metadata.
 	maxManifestBytes = 1 << 20
 )
@@ -81,6 +82,7 @@ type firecrackerCheckpointCompat struct {
 // directory. It is written last so that its presence marks a self-consistent
 // artifact: a restore never sees a half-written checkpoint.
 type firecrackerCheckpointManifest struct {
+	DAXRoot      *daxRootContract             `json:"dax_root,omitempty"`
 	Version      int                          `json:"version"`
 	SnapshotType string                       `json:"snapshot_type"`
 	MemorySize   int64                        `json:"memory_size"`
@@ -203,6 +205,9 @@ func finalizeFirecrackerCheckpointV2(
 ) (retErr error) {
 	started := time.Now()
 	manifest.Version = firecrackerCheckpointVersion2
+	if manifest.DAXRoot != nil {
+		manifest.Version = firecrackerCheckpointVersionDAX
+	}
 	manifest.CreatedAt = time.Now().UTC()
 	if manifest.VirtioFS != (files.VirtioFSState != "") {
 		return errors.New("Firecracker checkpoint virtio-fs manifest does not match its components")
@@ -390,7 +395,11 @@ func decodeCheckpointManifest(ctx context.Context, r io.Reader) (*firecrackerChe
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if manifest.Version != firecrackerCheckpointVersion2 {
+	if manifest.Version == firecrackerCheckpointVersionDAX {
+		if manifest.VirtioFS || !manifest.DAXRoot.valid() {
+			return nil, errors.New("invalid v3 read-only pmem root contract")
+		}
+	} else if manifest.Version != firecrackerCheckpointVersion2 || manifest.DAXRoot != nil {
 		return nil, fmt.Errorf(
 			"unsupported Firecracker checkpoint manifest version %d",
 			manifest.Version,

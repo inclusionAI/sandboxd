@@ -255,6 +255,12 @@ func configureFirecrackerVM(
 		}
 	}
 	for _, drive := range drives {
+		if drive.Pmem {
+			if err := api.put(ctx, "/pmem/rootfs", map[string]any{"id": "rootfs", "path_on_host": daxFDPath, "read_only": true}); err != nil {
+				return fmt.Errorf("%w: %v", errDAXUnavailable, err)
+			}
+			continue
+		}
 		payload := map[string]any{
 			"drive_id":       drive.ID,
 			"path_on_host":   drive.Path,
