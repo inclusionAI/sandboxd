@@ -6,6 +6,7 @@ package server
 import (
 	"crypto/sha256"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
+	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/pelletier/go-toml"
 	"github.com/stretchr/testify/require"
 )
@@ -64,4 +68,49 @@ oci_fallback_on_nydus_error = true
 	require.False(t, standard.OCIFallbackOnNydusError)
 	require.True(t, large.OCIFallbackOnNydusError)
 	require.Equal(t, profileFingerprint(standard), profileFingerprint(large))
+}
+
+func TestDinDImageAccess(t *testing.T) {
+	h := &sandboxService{}
+	require.NoError(t, toml.Unmarshal([]byte("[plugin.runtime]"), &h.config))
+	configureDinD(&h.config)
+	require.False(t, h.config.HasGuestPulls())
+	require.NoError(t, toml.Unmarshal([]byte(`
+[plugin.dind]
+allowed_tenants = ["trusted"]
+`), &h.config))
+	h.config.RootDir = t.TempDir()
+	configureDinD(&h.config)
+	require.True(t, h.config.HasGuestPulls())
+	require.Equal(t, 10*time.Minute, h.config.ManagedRuntimeProfiles[dindCollection].PullTimeout)
+	schemes, err := h.config.RegistrySchemes()
+	require.NoError(t, err)
+	require.Empty(t, schemes)
+	req := &runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"dind":true}`}
+	key, err := managedProfileSelection(req)
+	require.NoError(t, err)
+	require.Equal(t, dindCollection, key)
+	_, err = h.configureManagedRuntime(req, "")
+	require.ErrorContains(t, err, "not authorized")
+	req.ExtraConfig = `{"dind":"false"}`
+	_, err = managedProfileSelection(req)
+	require.ErrorContains(t, err, "boolean")
+
+	h.interfaceMgr = &networkmanager.InterfaceManager{BridgeIp: net.ParseIP("10.88.0.1")}
+	files, err := h.prepareSandboxFiles("test", svc.SandboxDefaults{}, net.ParseIP("10.88.0.2"), false, nil, nil, "", sandboxHostsPolicy{runtime: "runsc", dind: true})
+	require.NoError(t, err)
+	require.Contains(t, string(files.InitialFiles()[0].Content), "10.88.0.1 sandboxd.akernel.internal\n")
+}
+
+func TestBuildProfileRejectsOtherRepositoriesAndTags(t *testing.T) {
+	h := managedTestService(t)
+	id := strings.Repeat("a", 32)
+	require.NoError(t, h.managedLeases().Create(id))
+	require.NoError(t, h.managedLeases().Pin(t.Context(), id, filepath.Join(h.config.ManagedRuntimeRoot, "owners", "live")))
+	profile := config.ManagedRuntimeProfile{Registry: "registry.test", RepositoryPrefix: "managed/session/"}
+	for _, path := range []string{"managed/other/app/manifests/sha256:" + strings.Repeat("a", 64), "managed/session/app/manifests/latest"} {
+		r := httptest.NewRequest("GET", "/v2/"+path+"?ns=registry.test", nil)
+		_, _, err := h.resolveGuestPull(t.Context(), r, id, profile)
+		require.ErrorIs(t, err, errNoCollection)
+	}
 }

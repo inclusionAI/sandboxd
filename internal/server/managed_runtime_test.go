@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
 )
 
 func managedTestService(t *testing.T) *sandboxService {
@@ -252,7 +252,11 @@ func TestManagedRuntimeRejectsInvalidSourceCredentialsBeforeCreatingCollection(t
 			ExtraConfig:             `{"managedRuntimeProfile":"compose-v1"}`,
 			Labels:                  map[string]string{"adx.tenant_id": "allowed"},
 		}
-		cleanup, err := h.prepareManagedRuntime(context.Background(), request, "")
+		record, err := h.configureManagedRuntime(request, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanup, err := h.prepareManagedRuntime(t.Context(), record, "")
 		if cleanup != nil {
 			cleanup()
 			t.Fatal("invalid credentials created a managed runtime")
@@ -279,7 +283,7 @@ func TestManagedRuntimeRejectsInvalidSourceCredentialsBeforeCreatingCollection(t
 
 func TestManagedProfileAuthorizationPrecedesFilesystemChanges(t *testing.T) {
 	h := managedTestService(t)
-	_, err := h.prepareManagedRuntime(context.Background(), &runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "other"}}, "")
+	_, err := h.configureManagedRuntime(&runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "other"}}, "")
 	if !errors.Is(err, errord.ErrPermissionDenied) {
 		t.Fatalf("authorization: %v", err)
 	}
@@ -298,7 +302,7 @@ func TestManagedProfileCannotOverridePlatformMountsOrUpper(t *testing.T) {
 		request.Runtime = "runsc"
 		request.WritableLayerLimitBytes = 8192 << 20
 		request.Labels = map[string]string{"adx.tenant_id": "allowed"}
-		if _, err := h.prepareManagedRuntime(context.Background(), request, ""); err == nil {
+		if _, err := h.configureManagedRuntime(request, ""); err == nil {
 			t.Fatal("platform profile override accepted")
 		}
 	}
@@ -307,17 +311,21 @@ func TestManagedProfileCannotOverridePlatformMountsOrUpper(t *testing.T) {
 func TestManagedCheckpointRejectsForeignOrChangedProfile(t *testing.T) {
 	h := managedTestService(t)
 	directory := t.TempDir()
-	saved := managedCheckpoint{CollectionID: strings.Repeat("a", 32), TenantID: "foreign", Profile: "compose-v1", ProfileDigest: profileFingerprint(h.config.ManagedRuntimeProfiles["compose-v1"])}
+	saved := extraImages{Version: 1, Images: map[string]api.DinDMount{}, TenantID: "foreign", Profile: "compose-v1", ProfileDigest: profileFingerprint(h.config.ManagedRuntimeProfiles["compose-v1"])}
 	data, _ := json.Marshal(saved)
-	if err := os.WriteFile(filepath.Join(directory, managedCheckpointFile), data, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(directory, extraImagesFile), data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	req := &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: 8192 << 20, ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "allowed"}}
-	if _, err := h.prepareManagedRuntime(context.Background(), req, directory); err == nil {
+	record, err := h.configureManagedRuntime(req, directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.prepareManagedRuntime(t.Context(), record, directory); err == nil {
 		t.Fatal("cross-tenant collection restored")
 	}
-	req.ExtraConfig = ""
-	if _, err := h.prepareManagedRuntime(context.Background(), req, directory); err == nil {
+	req = &runtime.StartRequest{}
+	if _, err := h.configureManagedRuntime(req, directory); err == nil {
 		t.Fatal("managed snapshot restored without profile")
 	}
 }
@@ -325,52 +333,20 @@ func TestManagedCheckpointRejectsForeignOrChangedProfile(t *testing.T) {
 func TestPlainSandboxDoesNotAcquireManagedConfiguration(t *testing.T) {
 	h := managedTestService(t)
 	req := &runtime.StartRequest{Runtime: "runsc"}
-	rollback, err := h.prepareManagedRuntime(context.Background(), req, "")
-	if err != nil || rollback != nil || len(req.Mounts) != 0 {
+	record, err := h.configureManagedRuntime(req, "")
+	if err != nil || record != nil || len(req.Mounts) != 0 {
 		t.Fatalf("plain sandbox changed: %v", err)
 	}
 }
 
-func TestManagedCheckpointReusesAuthorizedCollectionWithoutFreshMounts(t *testing.T) {
+func TestRejectLegacyCheckpoint(t *testing.T) {
 	h := managedTestService(t)
-	id := strings.Repeat("a", 32)
-	root := h.config.ManagedRuntimeRoot
-	profile := h.config.ManagedRuntimeProfiles["compose-v1"]
-	saved := managedCheckpoint{CollectionID: id, TenantID: "allowed", Profile: "compose-v1", ProfileDigest: profileFingerprint(profile)}
 	directory := t.TempDir()
-	if err := writePrivateJSON(filepath.Join(directory, managedCheckpointFile), saved, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(directory, "managed-runtime.json"), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, part := range []string{"records", filepath.Join("collections", id), filepath.Join("guests", id)} {
-		if err := os.MkdirAll(filepath.Join(root, part), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	record := managedRecord{CollectionID: id, TenantID: saved.TenantID, Profile: saved.Profile, ProfileDigest: saved.ProfileDigest}
-	if err := writePrivateJSON(filepath.Join(root, "records", id+".json"), record, 0600); err != nil {
-		t.Fatal(err)
-	}
-	// Current authorization and fresh-build credentials can change independently.
-	profile.AllowedTenants = []string{"new-tenant", "allowed"}
-	profile.SourceRegistryAuthFiles = map[string]string{"docker.io": filepath.Join(t.TempDir(), "absent.json")}
-	h.config.ManagedRuntimeProfiles["compose-v1"] = profile
-	req := &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: 8192 << 20, ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "allowed"}}
-	rollback, err := h.prepareManagedRuntime(context.Background(), req, directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rollback()
-	if req.Labels[managedCollectionLabel] != id || len(req.Mounts) != 4 || req.Rootfs.GetImageUrl() != profile.Image {
-		t.Fatal("restore did not rebind the authorized runtime")
-	}
-	if _, err := os.Stat(filepath.Join(root, "records", id+".json")); err != nil {
-		t.Fatal("failed restore rollback destroyed retained snapshot collection")
-	}
-	profile.AllowedTenants = []string{"new-tenant"}
-	h.config.ManagedRuntimeProfiles["compose-v1"] = profile
-	denied := &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: 8192 << 20, ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "allowed"}}
-	if _, err := h.prepareManagedRuntime(context.Background(), denied, directory); !errors.Is(err, errord.ErrPermissionDenied) {
-		t.Fatalf("revoked tenant restored: %v", err)
+	if _, err := h.configureManagedRuntime(&runtime.StartRequest{}, directory); err == nil {
+		t.Fatal("legacy checkpoint accepted without its images")
 	}
 }
 
@@ -378,7 +354,7 @@ func TestManagedStorageFloorBeforeFilesystemChanges(t *testing.T) {
 	for _, total := range []uint64{0, 4096, 4097, 8191} {
 		h := managedTestService(t)
 		req := &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: total << 20, ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "allowed"}}
-		_, err := h.prepareManagedRuntime(context.Background(), req, "")
+		_, err := h.configureManagedRuntime(req, "")
 		if err == nil || !strings.Contains(err.Error(), "8192 MiB") {
 			t.Fatalf("total %d: %v", total, err)
 		}
@@ -392,6 +368,10 @@ func TestManagedStorageFloorBeforeFilesystemChanges(t *testing.T) {
 func TestManagedFingerprintStillRejectsRuntimeChanges(t *testing.T) {
 	p := managedTestService(t).config.ManagedRuntimeProfiles["compose-v1"]
 	original := profileFingerprint(p)
+	p.RegistryAuthFile = "/target/auth.json"
+	if profileFingerprint(p) != original {
+		t.Fatal("node credential path changed the guest layout")
+	}
 	for _, change := range []func(*config.ManagedRuntimeProfile){
 		func(p *config.ManagedRuntimeProfile) { p.Image += "changed" },
 		func(p *config.ManagedRuntimeProfile) { p.BootstrapRoot += "changed" },

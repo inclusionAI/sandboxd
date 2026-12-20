@@ -573,21 +573,43 @@ unlisted tenants are rejected before node state is created. Clients select only
 `extra_config.managedRuntimeProfile` and cannot replace reserved mounts, labels
 or file-backed upper configuration.
 
-The optional `source_registry_auth_files` table maps an exact source Registry authority to an absolute credential file path. Sandboxd selects the publication authority from `registry_auth_file` and each explicitly configured source authority from its assigned file. Use separate pull-only credentials scoped by the source Registry to the repositories needed by this profile. New collections read the current files when generating the Buildx client configuration. Rotation applies to new collections. Existing checkpoints keep their collection and its saved configuration.
+The optional `source_registry_auth_files` table maps an exact source Registry authority to an absolute credential file path. Sandboxd selects the publication authority from `registry_auth_file` and each explicitly configured source authority from its assigned file. Use separate pull-only credentials scoped by the source Registry to the repositories needed by this profile. New collections read the current files when generating the Buildx client configuration. Rotation applies to new collections. Restores create a new collection with the current credentials.
 
 For both source and publishing registries, Sandboxd looks up the exact Buildx login key in the credential file. The key is the configured hostname including any port. Docker Hub uses `https://index.docker.io/v1/` for all three supported authorities (`docker.io`, `index.docker.io` and `registry-1.docker.io`). Only an absent exact key triggers lookup of normalized legacy entries. Sandboxd writes the selected credential under the Buildx key and rejects duplicate authorities that map to the same key. Selected `auth` values must use Docker's standard Base64-encoded `username:password` format. An empty or invalid exact entry fails admission before a new collection is created, even when a legacy login is available.
 
 The total writable quota must cover `writable_mb` plus `minimum_root_mb` (4096 MiB when omitted or zero). For the example 4096 MiB upper, the platform advertises an 8192 MiB minimum through ADXlet node resource labels. The SDK reserves this floor and restricts placement before creating an environment; explicit undersized requests or limits fail early. Sandboxd independently rejects a smaller total quota before creating any collection state, leaving a usable root layer rather than accepting a one-MiB remainder. Regenerate node metadata from the same profile when changing geometry.
 
-Set `dind = true` on a dedicated managed runsc profile for native Docker
-pulls. Enable this profile only for tenants trusted to pull any image accessible
+### On-demand Docker image access
+
+For user-selected runsc images, enable image access on the node with
+an explicit list of trusted ADX tenants. The registry is optional and
+selects the private registry eligible for Nydus lookup.
+
+```toml
+[plugin.dind]
+allowed_tenants = ["trusted"]
+registry = "registry.example.com"
+```
+
+Pass `extra_config={"dind": True}` at creation and on restore.
+This preserves the requested rootfs and adds one read-only bind at
+`/opt/akernel-images`. The guest reads its token from `.metadata/token`.
+The generated `/etc/hosts` maps `sandboxd.akernel.internal` to the bridge.
+If you supply your own hosts file, include the mapping yourself. The
+private hosts file survives restore, so keep the same bridge address.
+Docker startup and writable storage belong to the guest. Collection
+state uses `<rootDir>/dind` unless a managed runtime root is configured.
+
+The existing managed tool profiles can still set `dind = true` to use
+their pinned image and writable storage. The two request modes are
+mutually exclusive. Enable either mode only for tenants trusted to pull any image accessible
 to the node's Image Manager. Registry credentials, transport and proxy
 settings come from sandboxd. The collection token identifies the sandbox
 and scopes its mounts. It grants no separate per-repository policy.
 
-Set `pull_timeout = "30m"` in the DinD profile to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
+Set `pull_timeout = "30m"` under `[plugin.dind]` or in the managed DinD profile to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
 
-For private tags, a confirmed missing Nydus sibling allows OCI and can trigger asynchronous conversion. Other probe failures (including registry timeouts) fail the pull by default. Set `oci_fallback_on_nydus_error = true` in the DinD profile to allow a full OCI download on probe failure while the request is still active. Cancellation and pull deadlines stop backend selection even with this option enabled. A retry can probe Nydus again. Once a backend is recorded for binding, retries and recovery keep that choice.
+For private tags, a confirmed missing Nydus sibling allows OCI and can trigger asynchronous conversion. Other probe failures (including registry timeouts) fail the pull by default. Set `oci_fallback_on_nydus_error = true` in the same section to allow a full OCI download on probe failure while the request is still active. Cancellation and pull deadlines stop backend selection even with this option enabled. A retry can probe Nydus again. Once a backend is recorded for binding, retries and recovery keep that choice.
 
 The sandbox egress ACL and node ingress firewall must allow TCP from the
 DinD sandbox to `<sandboxd bridge IPv4>:15272` (for example,
@@ -601,34 +623,22 @@ lookup. Use immutable tags and trusted conversion outputs. The first
 pull can use the original OCI digest while conversion runs. Other
 registries and cold digest-only pulls use OCI.
 
-The Image Manager stores each collection's chain IDs and pinned backends
-in `mount_records.db`. Recovery reacquires only prepared images without
-resolving the tags again. The last owner or checkpoint release removes
-the collection's references and records. Finish pulls before checkpointing.
-DinD requires the same node and bridge address on restore. The build
-profile below retains its separate broker and registration plan.
+### Checkpoint and restore of extra images
 
-Fresh environments acquire different opaque image collections. Sandboxd injects
-read-only collection/configuration mounts into the outer sandbox and configures
-the private file-backed upper. The node broker authenticates a private capability
-against Sandboxd's operator-owned record. It permits immutable references under
-that collection's Registry repository prefix. Docker startup flags, Registry
-credentials and node paths are not part of the Harbor job or SDK handle.
+Finish Docker pulls before checkpointing. Sandboxd takes the collection lock through runtime capture so a new image cannot appear between metadata export and the guest snapshot. It writes `extra_images.json` beside the runsc artifacts, including for an empty collection. The file records the tenant and profile fingerprint plus each registered chain ID and OCI source digest. Mounted images also include their selected backend digest. The outer sandbox rootfs follows the existing rootfs contract. Treat the entire checkpoint as trusted private state.
 
-Before the output durability barrier, checkpoint writes `managed-runtime.json`
-containing only the collection ID, tenant and profile fingerprint. Restore
-requires a matching operator profile and existing collection, otherwise it fails
-closed. This file participates in the existing checkpoint directory durability
-and ADX storage contract. The server does not create an empty replacement
-collection on restore, and the SDK must not restart daemons/Compose services.
+When containerd reuses a layer prefix it can skip Prepare for an entire image. Restore registers that source without taking a mount reference. The first use prepares it on demand. For an eligible private image the saved tag allows the usual Nydus probe, which checks the source digest before selecting a sibling. If the tag moved or was deleted, the original source digest is used. Registry failures still follow the configured fallback policy.
 
-The compatibility fingerprint excludes `allowed_tenants`, which is checked against current policy before restore. Adding or reordering allowed tenants preserves existing authorized snapshots; revoking a tenant still denies recovery. Other captured profile fields remain part of compatibility, including tools, bootstrap and storage geometry. The earlier preview fingerprint format remains incompatible: drain its snapshots before upgrading its profile.
+For an interrupted bind, the checkpoint records the pinned backend only if the export is mounted. Otherwise it keeps the source and any conversion tag for retry. Pending state stays local to the node.
 
-New collections record `lifecycle_version = 1`. A private `leases/<collection>` regular file is hard-linked by each live sandbox attempt, each in-flight capture/start operation, and the checkpoint's `.managed-runtime.lease` marker. Before invoking runtime capture, Sandboxd writes the managed descriptor and creates the actual checkpoint hard link in the requested output directory. This rejects incompatible filesystem or mount views before a non-live capture can stop the source; comparing device IDs alone is insufficient. The operation lease remains held throughout capture. Failed preflight or capture removes the output-owned descriptor and lease through normal checkpoint cleanup, while successful capture retains them with the checkpoint. A restored clone acquires a fresh attempt-specific owner before releasing its temporary start pin. Late cleanup from a failed attempt cannot release a replacement using the same sandbox ID. Deleting the original sandbox does not drop a retained checkpoint's reference; physical checkpoint removal releases its own link. Restore verifies the marker's inode identity and fails closed on a missing or copied marker instead of recreating a lease.
+Each restore checks current tenant access and profile compatibility. After restore admission, ID reservation and target validation, sandboxd creates a fresh collection and binds the saved backends at their original chain paths before resuming runsc. Missing metadata or an unavailable backend fails restore. No tag lookup, conversion or OCI fallback is attempted for saved mounts. Docker and the snapshotter read the new collection credentials from the read-only mount. Do not start Docker again. Checkpoints with version 1 of `extra_images.json` remain readable. Older `managed-runtime.json` checkpoints require the original version and node state because they refer to node-local collections. Recovery and capture reject legacy `plan.json` collections. Drain old managed sandboxes and checkpoints before upgrading.
 
-The node broker and Sandboxd use an exclusive `flock` on the same anchor to serialize privileged image preparation with retirement. After the last reference disappears, the node collector fences new operations, drains existing operations, unmounts only the collection's validated digest exports, releases its management references, and removes private metadata/credentials. It reads mount metadata without traversing ROFS. A partial cleanup failure retains its retirement fence for retry. Service recovery reconciles persisted live owners and local checkpoint links before admitting starts, reacquires retained image references, and refuses to replace a stale export used by a live sandbox. Unknown legacy collections have no provable lease history and remain pinned until an operator drain; upgrading does not automatically discard them.
+For another node, transfer the complete checkpoint, including filestores. Use compatible runsc, the same outer image, file-backed mount geometry and bridge address, and a filesystem supporting the selected restore mode. The destination must be able to pull all saved digests. Keep the registry artifacts available for the lifetime of the checkpoint. No source collection, hard link, local image cache or Image Manager database needs to be copied.
 
-This is a same-node, local-filesystem contract. Collection lease anchors and checkpoint output must support hard links through the same local filesystem and mount view; a second bind-mounted view may return `EXDEV`. Exported/copied/S3 checkpoints and cross-node reconstruction are unsupported for versioned managed collections. Collection retention intentionally keeps the referenced ROFS resources alive, so operators must budget both live environments and retained managed checkpoints. Releasing a local mount never authorizes deleting its immutable Registry artifact. Per-tenant credential issuance/revocation and Registry artifact GC remain separate release work.
+Live sandboxes and in-flight starts hold local owner links. Deleting the last owner allows collection GC even while a checkpoint exists. Other owners keep shared backends alive. Cleanup does not delete registry artifacts. Process restarts reconcile live collections from `mount_records.db` even when new pulls are disabled. Pod replacement resets the local collection directories along with node state.
+
+Managed Compose pulls published digests with Docker through the same bridge. Build profiles restrict these requests to the session repository prefix. Their private broker supports `/describe` for build metadata only. The client-managed SDK image plan is separate.
+
 The private Registry may use standard scoped Bearer tokens with separate build-publisher and node pull-only accounts. Shared profile accounts are not a production tenant boundary.
 
 The node-private Registry metadata endpoint uses the image manager's own keychain and standard Registry Bearer challenge/refresh client. Runtime brokers receive bounded digest-verified metadata bytes, not Registry credentials, and retain their collection prefix authorization check before requesting metadata. Operators should separate the build publisher account from the node's pull-only account. Registry tokens are short-lived access credentials; neither their expiry nor a refreshed token replaces the snapshot's immutable image dependency or collection retention contract.

@@ -1,5 +1,5 @@
 // Package managedlease owns node-local managed-image leases. Hard links from
-// live sandboxes and local checkpoint directories keep one collection alive.
+// live sandboxes and in-flight operations keep one collection alive.
 package managedlease
 
 import (
@@ -15,11 +15,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const CheckpointFile = ".managed-runtime.lease"
-
 var collectionID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-// Store requires a private, operator-owned root on the local checkpoint
+// Store requires a private, operator-owned root on the local
 // filesystem. Collection IDs are never reused, including after retirement.
 type Store struct{ Root string }
 
@@ -39,7 +37,10 @@ func (s Store) Create(id string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(f.Sync(), f.Close(), syncDirectory(filepath.Dir(s.anchor(id))))
+	if err := errors.Join(f.Sync(), f.Close(), syncDirectory(filepath.Dir(s.anchor(id)))); err != nil {
+		return errors.Join(err, os.Remove(s.anchor(id)))
+	}
+	return nil
 }
 
 func syncDirectory(path string) error {
@@ -118,11 +119,13 @@ func (s Store) Pin(ctx context.Context, id, path string) error {
 	if err := os.Link(s.anchor(id), path); err != nil {
 		return fmt.Errorf("pin managed collection (requires the same local filesystem and a fresh owner): %w", err)
 	}
-	return syncDirectory(filepath.Dir(path))
+	if err := syncDirectory(filepath.Dir(path)); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }
 
-// VerifyPin never repairs a copied or missing checkpoint lease. A descriptor
-// alone cannot promise that its collection was retained for restoration.
+// VerifyPin checks that an existing owner is linked to this collection.
 func (s Store) VerifyPin(ctx context.Context, id, path string) error {
 	f, err := s.Lock(ctx, id, false)
 	if err != nil {
@@ -138,7 +141,7 @@ func (s Store) VerifyPin(ctx context.Context, id, path string) error {
 		return err
 	}
 	if !actual.Mode().IsRegular() || !os.SameFile(actual, expected) {
-		return fmt.Errorf("checkpoint managed collection lease is invalid")
+		return fmt.Errorf("managed collection owner lease is invalid")
 	}
 	return nil
 }

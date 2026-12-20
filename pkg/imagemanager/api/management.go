@@ -69,7 +69,17 @@ func (s *ManagementServer) ReleaseOwner(ctx context.Context, owner string) error
 		return err
 	}
 	defer done()
-	return s.mounts.releaseOwner(ctx, owner)
+	if err := s.mounts.releaseOwner(ctx, owner); err != nil {
+		return err
+	}
+	// In-process callers hold the collection lease. Its removal fences
+	// late requests. Private socket clients have no such guarantee.
+	if s.server == nil {
+		s.mounts.mu.Lock()
+		delete(s.mounts.retired, owner)
+		s.mounts.mu.Unlock()
+	}
+	return nil
 }
 
 // NewManagement shares managed owners without opening the private broker API.
