@@ -27,7 +27,7 @@ func TestDinDMountLifetime(t *testing.T) {
 	w := &HttpWorker{mountStore: store}
 	chain := digest.FromString("root").String()
 	source := "example.org/team/app@" + digest.FromString("manifest").String()
-	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, ""))
+	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, "example.org/team/app:v1"))
 	base := digest.FromString("base").String()
 	require.NoError(t, w.RegisterDinD(t.Context(), "owner", base, source, "example.org/team/app:base"))
 	bindErr := errors.New("bind failed")
@@ -43,7 +43,7 @@ func TestDinDMountLifetime(t *testing.T) {
 	defer w.mountStore.Close()
 	pending, err := w.DinDMounts("owner")
 	require.NoError(t, err)
-	require.Equal(t, DinDMount{Source: source, Backend: source, Pending: true}, pending[chain])
+	require.Equal(t, DinDMount{Source: source, Backend: source, Tag: "example.org/team/app:v1", Pending: true}, pending[chain])
 	calls := 0
 	for range 2 {
 		require.NoError(t, w.PrepareDinD(t.Context(), "owner", chain, false, func(ref string) error {
@@ -88,6 +88,7 @@ func TestRestoreDinDUsesSavedDigest(t *testing.T) {
 	require.Equal(t, image, images[chain])
 	image.Backend = "example.org/team/app:latest"
 	require.Error(t, w.RestoreDinD("other", chain, image))
+	require.Error(t, w.RestoreDinD("other", chain, DinDMount{Source: image.Source, Tag: "example.org/other/app:v1"}))
 }
 
 func TestDinDProbeFailure(t *testing.T) {
@@ -95,6 +96,11 @@ func TestDinDProbeFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/deleted") {
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"errors":[{"code":"MANIFEST_UNKNOWN","message":"deleted"}]}`)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, conversion.NydusSuffix) {
 			cancel()
 			w.WriteHeader(http.StatusForbidden)
@@ -113,6 +119,14 @@ func TestDinDProbeFailure(t *testing.T) {
 	repo := registry.Listener.Addr().String() + "/team/app"
 	source := repo + "@" + digest.FromString(manifest).String()
 	chain := digest.FromString("root").String()
+	for _, tag := range []string{":deleted", ":moved"} {
+		saved := DinDMount{Source: repo + "@" + digest.FromString("previous").String(), Tag: repo + tag}
+		require.NoError(t, w.RestoreDinD(tag, chain, saved))
+		require.NoError(t, w.PrepareDinD(t.Context(), tag, chain, false, func(ref string) error {
+			require.Equal(t, saved.Source, ref)
+			return nil
+		}))
+	}
 	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, repo+":v1"))
 	var bound string
 	bind := func(ref string) error { bound = ref; return nil }

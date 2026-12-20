@@ -12,7 +12,9 @@ import (
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,6 +26,22 @@ func TestCheckpointExtraImages(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer module.Stop()
+	t.Run("retry_unmounted_prefix", func(t *testing.T) {
+		h := managedTestService(t)
+		h.imageMod = module
+		id := strings.Repeat("b", 32)
+		chain := digest.FromString("base").String()
+		source := api.DinDMount{Source: "registry.test/team/app@" + digest.FromString("manifest").String(), Tag: "registry.test/team/app:v1"}
+		require.NoError(t, module.RestoreDinD(id, chain, source))
+		failed := errors.New("bind failed")
+		require.ErrorIs(t, module.PrepareDinD(t.Context(), id, chain, false, func(string) error { return failed }), failed)
+		mounts, err := h.collectionImages(id, false)
+		require.NoError(t, err)
+		require.Empty(t, mounts)
+		saved, err := h.collectionImages(id, true)
+		require.NoError(t, err)
+		require.Equal(t, source, saved[chain])
+	})
 	for _, test := range []struct {
 		name          string
 		managed       bool

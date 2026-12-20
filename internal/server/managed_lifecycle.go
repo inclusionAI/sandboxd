@@ -140,9 +140,14 @@ func (h *sandboxService) releaseManagedSandbox(sandboxID, owner string) error {
 	return err
 }
 
-// A crash can leave a pending entry on either side of the bind. Only
-// keep a pending mount if the guest could already see its export.
+// Recovery only reattaches existing mounts. Checkpoints also need the
+// source of an unmounted chain so the guest can retry its first use.
 func (h *sandboxService) collectionImages(id string, checkpoint bool) (map[string]api.DinDMount, error) {
+	if _, err := os.Stat(filepath.Join(h.config.ManagedRuntimeRoot, "collections", id, ".metadata", "plan.json")); err == nil {
+		return nil, fmt.Errorf("legacy image collection %s must be drained before upgrade", id)
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	images, err := h.imageMod.DinDImages(id, checkpoint)
 	if err != nil {
 		return nil, err
@@ -155,7 +160,12 @@ func (h *sandboxService) collectionImages(id string, checkpoint bool) (map[strin
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		if !mounted {
+		switch {
+		case checkpoint && mounted:
+			images[chain] = api.DinDMount{Source: image.Source, Backend: image.Backend}
+		case checkpoint:
+			images[chain] = api.DinDMount{Source: image.Source, Tag: image.Tag}
+		case !mounted:
 			delete(images, chain)
 		}
 	}

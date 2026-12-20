@@ -93,7 +93,6 @@ func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, fallb
 			logrus.WithError(err).Warnf("Nydus probe failed, using %s", source.Name())
 			r.Backend = source.Name()
 		}
-		r.Tag = ""
 		r.Pending = true
 		if err := w.saveDinD(owner, chain, r); err != nil {
 			return err
@@ -105,6 +104,7 @@ func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, fallb
 	if err := bind(r.Backend); err != nil {
 		return err
 	}
+	r.Tag = ""
 	r.Pending = false
 	return w.saveDinD(owner, chain, r)
 }
@@ -134,7 +134,7 @@ func (w *HttpWorker) DinDImages(owner string, includeUnprepared bool) (map[strin
 			if err != nil || chain.Algorithm() != digest.SHA256 {
 				return fmt.Errorf("invalid DinD chain")
 			}
-			if r.Backend != "" {
+			if r.Backend != "" && !r.Pending {
 				r.Tag = ""
 			}
 			images[string(k)] = r
@@ -156,12 +156,18 @@ func (w *HttpWorker) RestoreDinD(owner, chain string, image DinDMount) error {
 		return err
 	}
 	if image.Backend == "" {
+		if image.Tag != "" {
+			if _, err := conversionTag(image.Tag, src); err != nil {
+				return err
+			}
+		}
 		return w.saveDinD(owner, chain, DinDMount{Source: image.Source, Tag: image.Tag})
 	}
 	backend, err := name.NewDigest(image.Backend, name.StrictValidation)
 	if err != nil || backend.Context() != src.Context() {
 		return fmt.Errorf("invalid image backend for %s", chain)
 	}
+	image.Tag = ""
 	image.Pending = true
 	return w.saveDinD(owner, chain, image)
 }

@@ -13,6 +13,14 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/nydus"
 )
 
+func conversionTag(tag string, source name.Digest) (name.Tag, error) {
+	hint, err := name.NewTag(tag, name.StrictValidation)
+	if err != nil || hint.Context() != source.Context() {
+		return name.Tag{}, fmt.Errorf("invalid conversion tag for %s", source.Name())
+	}
+	return hint, nil
+}
+
 // Only private tags are eligible. A missing sibling is an ordinary OCI
 // pull, while a failed probe leaves the backend undecided.
 func (w *HttpWorker) managedPullBackend(ctx context.Context, tag string, source name.Digest) (string, error) {
@@ -23,9 +31,9 @@ func (w *HttpWorker) managedPullBackend(ctx context.Context, tag string, source 
 	proxy := w.ociMgr.RegistryProxyURL()
 	// A reused prefix may be prepared long after pull, even on another
 	// node. A moved or deleted tag cannot identify the original sibling.
-	hint, err := name.NewTag(tag, name.StrictValidation)
-	if err != nil || hint.Context() != source.Context() {
-		return "", fmt.Errorf("invalid conversion tag for %s", source.Name())
+	hint, err := conversionTag(tag, source)
+	if err != nil {
+		return "", err
 	}
 	image, err := fetch(ctx, tag, proxy)
 	if err != nil {
