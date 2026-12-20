@@ -33,6 +33,20 @@ const daxFormat = "erofs-plain-noinline-v1"
 
 var errDAXUnavailable = errors.New("Firecracker read-only pmem unavailable")
 
+// A failed attempt may join the capability error with rollback errors. A
+// second start under the same ID is safe only after complete cleanup.
+func retryableDAXFailure(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if !retryableDAXFailure(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, errDAXUnavailable)
+}
+
 type daxRootContract struct {
 	Device       string `json:"device"`
 	Format       string `json:"format"`

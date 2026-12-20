@@ -711,8 +711,8 @@ func (handler *Handler) Start(
 		return err
 	}
 	defer unlock()
-	err = handler.startOnce(ctx, startConfig, len(handler.daxImages) > 0)
-	if errors.Is(err, errDAXUnavailable) && ctx.Err() == nil {
+	err = handler.startOnce(ctx, startConfig, handler.sealedHelper != "" && len(handler.daxImages) > 0)
+	if retryableDAXFailure(err) && ctx.Err() == nil {
 		logrus.WithError(err).Warn("read-only pmem unavailable; retrying new VM with block root")
 		return handler.startOnce(ctx, startConfig, false)
 	}

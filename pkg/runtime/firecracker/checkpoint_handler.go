@@ -969,6 +969,9 @@ func (handler *Handler) restoreArtifact(
 	}
 	v2 := artifact.Layout == firecrackerCheckpointLayoutV2Directory
 	sealed := handler.sealedHelper != "" && v2 && !artifact.Manifest.VirtioFS
+	if artifact.Manifest != nil && artifact.Manifest.DAXRoot != nil && !sealed {
+		return errors.New("restore of a read-only pmem snapshot requires sealed incremental storage")
+	}
 	var checkpointFiles firecrackerCheckpointFiles
 	var memorySize int64
 	if v2 && !sealed {

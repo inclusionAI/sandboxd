@@ -4,6 +4,8 @@ package firecracker
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,5 +128,18 @@ func TestDAXPinsQualifiedInodeAcrossReplacement(t *testing.T) {
 	if newFD, _, err := openWarmDAXRoot(path, allowed); err == nil {
 		newFD.Close()
 		t.Fatal("unqualified replacement admitted")
+	}
+}
+
+func TestDAXFallbackRequiresCompleteRollback(t *testing.T) {
+	fail := fmt.Errorf("%w: unsupported device", errDAXUnavailable)
+	cleanup := errors.New("failed to stop old VMM")
+	if !retryableDAXFailure(errors.Join(errors.Join(fail, nil), nil)) {
+		t.Fatal("clean rollback must permit block fallback")
+	}
+	for _, err := range []error{nil, cleanup, errors.Join(fail, cleanup)} {
+		if retryableDAXFailure(err) {
+			t.Fatalf("unexpected retry after %v", err)
+		}
 	}
 }
