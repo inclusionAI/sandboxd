@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -253,7 +252,11 @@ func TestManagedRuntimeRejectsInvalidSourceCredentialsBeforeCreatingCollection(t
 			ExtraConfig:             `{"managedRuntimeProfile":"compose-v1"}`,
 			Labels:                  map[string]string{"adx.tenant_id": "allowed"},
 		}
-		cleanup, err := h.prepareManagedRuntime(context.Background(), request, "")
+		record, err := h.configureManagedRuntime(request, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanup, err := h.prepareManagedRuntime(t.Context(), record, "")
 		if cleanup != nil {
 			cleanup()
 			t.Fatal("invalid credentials created a managed runtime")
@@ -280,7 +283,7 @@ func TestManagedRuntimeRejectsInvalidSourceCredentialsBeforeCreatingCollection(t
 
 func TestManagedProfileAuthorizationPrecedesFilesystemChanges(t *testing.T) {
 	h := managedTestService(t)
-	_, err := h.prepareManagedRuntime(context.Background(), &runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "other"}}, "")
+	_, err := h.configureManagedRuntime(&runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "other"}}, "")
 	if !errors.Is(err, errord.ErrPermissionDenied) {
 		t.Fatalf("authorization: %v", err)
 	}
@@ -299,7 +302,7 @@ func TestManagedProfileCannotOverridePlatformMountsOrUpper(t *testing.T) {
 		request.Runtime = "runsc"
 		request.WritableLayerLimitBytes = 8192 << 20
 		request.Labels = map[string]string{"adx.tenant_id": "allowed"}
-		if _, err := h.prepareManagedRuntime(context.Background(), request, ""); err == nil {
+		if _, err := h.configureManagedRuntime(request, ""); err == nil {
 			t.Fatal("platform profile override accepted")
 		}
 	}
@@ -314,11 +317,15 @@ func TestManagedCheckpointRejectsForeignOrChangedProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: 8192 << 20, ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "allowed"}}
-	if _, err := h.prepareManagedRuntime(context.Background(), req, directory); err == nil {
+	record, err := h.configureManagedRuntime(req, directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.prepareManagedRuntime(t.Context(), record, directory); err == nil {
 		t.Fatal("cross-tenant collection restored")
 	}
-	req.ExtraConfig = ""
-	if _, err := h.prepareManagedRuntime(context.Background(), req, directory); err == nil {
+	req = &runtime.StartRequest{}
+	if _, err := h.configureManagedRuntime(req, directory); err == nil {
 		t.Fatal("managed snapshot restored without profile")
 	}
 }
@@ -326,8 +333,8 @@ func TestManagedCheckpointRejectsForeignOrChangedProfile(t *testing.T) {
 func TestPlainSandboxDoesNotAcquireManagedConfiguration(t *testing.T) {
 	h := managedTestService(t)
 	req := &runtime.StartRequest{Runtime: "runsc"}
-	rollback, err := h.prepareManagedRuntime(context.Background(), req, "")
-	if err != nil || rollback != nil || len(req.Mounts) != 0 {
+	record, err := h.configureManagedRuntime(req, "")
+	if err != nil || record != nil || len(req.Mounts) != 0 {
 		t.Fatalf("plain sandbox changed: %v", err)
 	}
 }
@@ -338,7 +345,7 @@ func TestRejectLegacyCheckpoint(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(directory, "managed-runtime.json"), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.prepareManagedRuntime(context.Background(), &runtime.StartRequest{}, directory); err == nil {
+	if _, err := h.configureManagedRuntime(&runtime.StartRequest{}, directory); err == nil {
 		t.Fatal("legacy checkpoint accepted without its images")
 	}
 }
@@ -347,7 +354,7 @@ func TestManagedStorageFloorBeforeFilesystemChanges(t *testing.T) {
 	for _, total := range []uint64{0, 4096, 4097, 8191} {
 		h := managedTestService(t)
 		req := &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: total << 20, ExtraConfig: `{"managedRuntimeProfile":"compose-v1"}`, Labels: map[string]string{"adx.tenant_id": "allowed"}}
-		_, err := h.prepareManagedRuntime(context.Background(), req, "")
+		_, err := h.configureManagedRuntime(req, "")
 		if err == nil || !strings.Contains(err.Error(), "8192 MiB") {
 			t.Fatalf("total %d: %v", total, err)
 		}

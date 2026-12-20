@@ -90,7 +90,7 @@ allowed_tenants = ["trusted"]
 	key, err := managedProfileSelection(req)
 	require.NoError(t, err)
 	require.Equal(t, dindCollection, key)
-	_, err = h.prepareManagedRuntime(t.Context(), req, "")
+	_, err = h.configureManagedRuntime(req, "")
 	require.ErrorContains(t, err, "not authorized")
 	req.ExtraConfig = `{"dind":"false"}`
 	_, err = managedProfileSelection(req)

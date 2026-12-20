@@ -252,7 +252,7 @@ func applyManagedTool(request *runtime.StartRequest, profileName string, profile
 
 // DinD and managed tools share collection ownership. Only managed tools
 // replace the rootfs and configure writable storage.
-func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *runtime.StartRequest, checkpointDir string) (func(), error) {
+func (h *sandboxService) configureManagedRuntime(request *runtime.StartRequest, checkpointDir string) (*managedRecord, error) {
 	profileName, err := managedProfileSelection(request)
 	if err != nil {
 		return nil, err
@@ -262,7 +262,7 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 	}
 	if checkpointDir != "" {
 		if _, err := os.Stat(filepath.Join(checkpointDir, "managed-runtime.json")); !os.IsNotExist(err) {
-			return nil, fmt.Errorf("legacy managed checkpoint is unsupported")
+			return nil, fmt.Errorf("legacy managed checkpoint requires the original sandboxd version and node state")
 		}
 	}
 	if profileName == "" {
@@ -302,40 +302,11 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 	} else if err := applyManagedTool(request, profileName, profile); err != nil {
 		return nil, err
 	}
-	for _, part := range []string{"records", "guests", "collections"} {
-		if err := os.MkdirAll(filepath.Join(root, part), 0700); err != nil {
-			return nil, err
-		}
-	}
-	var saved extraImages
-	if checkpointDir != "" {
-		data, err := os.ReadFile(filepath.Join(checkpointDir, extraImagesFile))
-		if err != nil {
-			return nil, fmt.Errorf("read extra image metadata: %w", err)
-		}
-		if err := json.Unmarshal(data, &saved); err != nil {
-			return nil, err
-		}
-		if saved.Version != 1 || saved.Images == nil || saved.TenantID != tenant || saved.Profile != profileName || saved.ProfileDigest != profileFingerprint(profile) {
-			return nil, fmt.Errorf("invalid extra image metadata or unauthorized profile")
-		}
-	}
-	var finish func()
-	auths, err := managedDockerAuths(profile)
-	if err != nil {
-		return nil, err
-	}
 	var identity [16]byte
-	var secret [32]byte
 	if _, err := rand.Read(identity[:]); err != nil {
 		return nil, err
 	}
-	if _, err := rand.Read(secret[:]); err != nil {
-		return nil, err
-	}
 	id := hex.EncodeToString(identity[:])
-	token := id + "." + hex.EncodeToString(secret[:])
-	hash := sha256.Sum256([]byte(token))
 	prefix := profile.RepositoryPrefix
 	if prefix == "" {
 		prefix = "managed"
@@ -347,20 +318,78 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 	if profile.RegistryInsecure {
 		scheme = "http"
 	}
-	record := managedRecord{LifecycleVersion: managedLifecycleVersion, CollectionID: id, TenantID: tenant, Profile: profileName, ProfileDigest: profileFingerprint(profile), Registry: profile.Registry, RepositoryPrefix: prefix + "/" + id + "/", Scheme: scheme, TokenSHA256: hex.EncodeToString(hash[:])}
+	record := managedRecord{LifecycleVersion: managedLifecycleVersion, CollectionID: id, TenantID: tenant, Profile: profileName, ProfileDigest: profileFingerprint(profile), Registry: profile.Registry, RepositoryPrefix: prefix + "/" + id + "/", Scheme: scheme}
+	collection := filepath.Join(root, "collections", id)
+	bindReadOnly := func(source, target string) {
+		request.Mounts = append(request.Mounts, &runtime.Mount{
+			Type: "bind", Target: target, Options: []string{"ro", "rbind"},
+			Source: &runtime.Mount_HostPath{HostPath: source},
+		})
+	}
+	bindReadOnly(collection, "/opt/akernel-images")
+	if !standalone {
+		guest := record.guestDir(root)
+		bindReadOnly(guest, "/run/akernel-build")
+		bindReadOnly(filepath.Join(guest, "docker-config.json"), "/root/.docker/config.json")
+	}
+	request.Labels[managedProfileLabel] = profileName
+	request.Labels[managedCollectionLabel] = id
+	return &record, nil
+}
+
+// Create the collection and pull images only after Start has admitted the
+// restore, reserved its ID and validated the target directory.
+func (h *sandboxService) prepareManagedRuntime(ctx context.Context, record *managedRecord, checkpointDir string) (func(), error) {
+	if record == nil {
+		return nil, nil
+	}
+	root := h.config.ManagedRuntimeRoot
+	id := record.CollectionID
+	profile := h.config.ManagedRuntimeProfiles[record.Profile]
+	standalone := record.Profile == dindCollection
 	guest := record.guestDir(root)
 	collection := filepath.Join(root, "collections", id)
+	var saved extraImages
+	if checkpointDir != "" {
+		data, err := os.ReadFile(filepath.Join(checkpointDir, extraImagesFile))
+		if err != nil {
+			return nil, fmt.Errorf("read extra image metadata: %w", err)
+		}
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return nil, err
+		}
+		if saved.Version != 1 || saved.Images == nil || saved.TenantID != record.TenantID || saved.Profile != record.Profile || saved.ProfileDigest != record.ProfileDigest {
+			return nil, fmt.Errorf("invalid extra image metadata or unauthorized profile")
+		}
+	}
+	var finish func()
+	auths, err := managedDockerAuths(profile)
+	if err != nil {
+		return nil, err
+	}
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return nil, err
+	}
+	token := id + "." + hex.EncodeToString(secret[:])
+	hash := sha256.Sum256([]byte(token))
+	record.TokenSHA256 = hex.EncodeToString(hash[:])
+	for _, part := range []string{"records", "guests", "collections"} {
+		if err := os.MkdirAll(filepath.Join(root, part), 0700); err != nil {
+			return nil, err
+		}
+	}
 	if err := os.Mkdir(collection, 0755); err != nil {
 		return nil, err
 	}
 	discard := func() {
+		_ = os.Remove(filepath.Join(root, "records", id+".json"))
 		if finish != nil {
 			finish()
 		}
 		_ = unix.Unmount(collection, 0)
 		_ = os.RemoveAll(guest)
 		_ = os.RemoveAll(collection)
-		_ = os.Remove(filepath.Join(root, "records", id+".json"))
 	}
 	if err := unix.Mount(collection, collection, "", unix.MS_BIND, ""); err != nil {
 		discard()
@@ -391,7 +420,7 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 	if !standalone {
 		profileData := map[string]any{"writable_mb": profile.WritableMB}
 		if !profile.DinD {
-			profileData = map[string]any{"registry": profile.Registry, "registry_insecure": profile.RegistryInsecure, "prefix": prefix + "/" + id, "endpoint": profile.BuildkitEndpoint, "builder": "akernel-remote", "provider": profile.ProviderURL, "token_file": "/run/akernel-build/token", "writable_mb": profile.WritableMB}
+			profileData = map[string]any{"registry": profile.Registry, "registry_insecure": profile.RegistryInsecure, "prefix": strings.TrimSuffix(record.RepositoryPrefix, "/"), "endpoint": profile.BuildkitEndpoint, "builder": "akernel-remote", "provider": profile.ProviderURL, "token_file": "/run/akernel-build/token", "writable_mb": profile.WritableMB}
 		}
 		profileData["dind"] = "http://" + endpoint
 		if err := writePrivateJSON(filepath.Join(guest, "profile.json"), profileData, 0400); err != nil {
@@ -417,20 +446,6 @@ func (h *sandboxService) prepareManagedRuntime(ctx context.Context, request *run
 		discard()
 		return nil, errors.Join(err, os.Remove(filepath.Join(root, "leases", id)))
 	}
-	bindReadOnly := func(source, target string) {
-		request.Mounts = append(request.Mounts, &runtime.Mount{
-			Type: "bind", Target: target, Options: []string{"ro", "rbind"},
-			Source: &runtime.Mount_HostPath{HostPath: source},
-		})
-	}
-	bindReadOnly(collection, "/opt/akernel-images")
-	if !standalone {
-		guest := record.guestDir(root)
-		bindReadOnly(guest, "/run/akernel-build")
-		bindReadOnly(filepath.Join(guest, "docker-config.json"), "/root/.docker/config.json")
-	}
-	request.Labels[managedProfileLabel] = profileName
-	request.Labels[managedCollectionLabel] = id
 	rollback := func() {
 		finish()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

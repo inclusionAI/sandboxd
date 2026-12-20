@@ -42,6 +42,9 @@ func TestRestoreAdmissionQueueDoesNotReserveIDOrPrepareFilesystem(t *testing.T) 
 	handler := newCheckpointTestHandler()
 	s := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: handler})
 	s.config.RuntimeConfig.Runsc.RestoreConcurrency = 1
+	s.config.ManagedRuntimeRoot = t.TempDir()
+	s.config.DinD = &config.DinDConfig{AllowedTenants: []string{"allowed"}}
+	configureDinD(&s.config)
 	release, err := s.acquireRestoreAdmission(context.Background(), config.RuntimeNameRunsc, "/held")
 	require.NoError(t, err)
 	defer release()
@@ -49,6 +52,7 @@ func TestRestoreAdmissionQueueDoesNotReserveIDOrPrepareFilesystem(t *testing.T) 
 	defer cancel()
 	request := &runtime.StartRequest{
 		SandboxID: "sbox-restore-queued", Runtime: config.RuntimeNameRunsc,
+		ExtraConfig: `{"dind":true}`, Labels: map[string]string{"adx.tenant_id": "allowed"},
 		Network:        "none",
 		Rootfs:         &runtime.RootfsConfig{Type: runtime.RootfsSrcType_LOCAL, Source: &runtime.RootfsConfig_Path{Path: t.TempDir()}},
 		CheckpointInfo: &runtime.CheckpointInfo{CheckpointDir: t.TempDir()},
@@ -72,6 +76,7 @@ func TestRestoreAdmissionQueueDoesNotReserveIDOrPrepareFilesystem(t *testing.T) 
 		t.Fatal("cancelled restore did not leave the admission queue")
 	}
 	require.Empty(t, handler.restores)
+	require.NoDirExists(t, filepath.Join(s.config.ManagedRuntimeRoot, "collections"))
 }
 
 func TestRestoreAdmissionOmittedOrZeroDoesNotLimit(t *testing.T) {

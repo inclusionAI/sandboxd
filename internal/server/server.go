@@ -990,6 +990,9 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	// Keep lifecycle management available for surviving owners even if
 	// new guest requests are no longer admitted.
 	_, recordsErr := os.Stat(filepath.Join(cfg.ManagedRuntimeRoot, "records"))
+	if recordsErr != nil && !os.IsNotExist(recordsErr) {
+		return nil, recordsErr
+	}
 	imgMod, err := imagemanager.NewModule(imagemanager.Config{
 		RegistrySchemes:   registrySchemes,
 		ManagedPulls:      cfg.HasGuestPulls() || recordsErr == nil,
@@ -1458,20 +1461,10 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		return &runtime.StartResponse{Code: -1, Message: err.Error()},
 			errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
-	managedRollback, err := h.prepareManagedRuntime(ctx, startReq, checkpointDir)
+	managed, err := h.configureManagedRuntime(startReq, checkpointDir)
 	if err != nil {
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
-	managedCommitted := false
-	var managedOwnerRelease func()
-	defer func() {
-		if !managedCommitted && managedOwnerRelease != nil {
-			managedOwnerRelease()
-		}
-		if managedRollback != nil {
-			managedRollback()
-		}
-	}()
 	networkPolicy, err := networkacl.NormalizePolicy(startReq.NetworkPolicy)
 	if err != nil {
 		wrapped := errord.ToGRPC(fmt.Errorf("invalid network policy: %v: %w", err, errord.ErrInvalidArgument))
@@ -1658,19 +1651,31 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}, errord.ToGRPC(err)
 	}
 	startReq.SandboxID = sandboxID
-	owner, managedRelease, claimErr := h.claimManagedSandbox(ctx, sandboxID, startReq.Labels[managedCollectionLabel])
-	managedOwnerRelease = managedRelease
-	err = claimErr
+	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, checkpointDir); err != nil {
+		h.sandboxManager.ReleaseID(sandboxID)
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
+	}
+	managedRollback, err := h.prepareManagedRuntime(ctx, managed, checkpointDir)
+	if err != nil {
+		h.sandboxManager.ReleaseID(sandboxID)
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+	}
+	if managedRollback != nil {
+		defer managedRollback()
+	}
+	owner, managedOwnerRelease, err := h.claimManagedSandbox(ctx, sandboxID, startReq.Labels[managedCollectionLabel])
+	managedCommitted := false
 	if err != nil {
 		h.sandboxManager.ReleaseID(sandboxID)
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
 	if owner != "" {
+		defer func() {
+			if !managedCommitted {
+				managedOwnerRelease()
+			}
+		}()
 		startReq.Labels[managedOwnerLabel] = owner
-	}
-	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, checkpointDir); err != nil {
-		h.sandboxManager.ReleaseID(sandboxID)
-		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
 	startSucceeded := false
 	var preparedFilesystem *preparedFS

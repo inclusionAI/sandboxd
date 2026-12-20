@@ -33,9 +33,17 @@ func resetImageCollections(root string) error {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
 		return fmt.Errorf("invalid image collection root")
 	}
-	if _, err := os.Stat(root); os.IsNotExist(err) {
+	resolved, err := filepath.EvalSymlinks(root)
+	if os.IsNotExist(err) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if resolved == "/" {
+		return fmt.Errorf("invalid image collection root")
+	}
+	root = resolved
 	mounts, err := mountinfo.GetMounts(nil)
 	if err != nil {
 		return err
