@@ -3,6 +3,10 @@ name: Analyze prewarmed EROFS regression
 on:
   workflow_dispatch:
     inputs:
+      candidate:
+        description: 'Exact 40-hex sandboxd source commit from the approved build record'
+        required: true
+        type: string
       summary:
         description: 'Sanitized JSON array from the paired KVM bench exporter'
         required: true
@@ -26,8 +30,9 @@ jobs:
           persist-credentials: false
       - name: Check sample coverage and compare paired runs
         env:
+          CANDIDATE: ${{ inputs.candidate }}
           SUMMARY: ${{ inputs.summary }}
           EXPECTED_SHA: ${{ inputs.sha256 }}
         run: |
           printf '%s' "$SUMMARY" > "$RUNNER_TEMP/summary.json"
-          python3 test/e2e/prewarmed-erofs/analyze.py --summary "$RUNNER_TEMP/summary.json" --sha256 "$EXPECTED_SHA"
+          python3 test/e2e/prewarmed-erofs/analyze.py --summary "$RUNNER_TEMP/summary.json" --sha256 "$EXPECTED_SHA" --candidate "$CANDIDATE"

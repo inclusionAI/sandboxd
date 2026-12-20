@@ -725,3 +725,19 @@ Sandboxd pins the baseline in a per-attempt private shared directory, keeps the 
 Checkpoint operations are serialized per sandbox. If publication fails after the disk cut, a subsequent RPC first finishes the previous pending merge/publication against the private parent, then captures current state to its own destination. A failure with uncertain RAM capture before the cut fences subsequent captures on that VM; restore a committed generation in a fresh sandbox. Host-loss recovery of uncommitted local generations and garbage collection of abandoned node-owned scratch after host loss require orchestration. Managed image collection leases retain their separate same-filesystem requirements.
 
 For a sandboxd RPC smoke test, run `test/e2e/firecracker-sealed.sh` with `SOCKET`, `EROFS_ROOTFS`, and `CHECKPOINT_ROOT` pointing to the isolated daemon, its EROFS fixture and a writable test directory on the publisher mount. It deletes public G0 while B is live, publishes four generations across upper-slot reuse, and restores three of them in reverse order. For failure injection, select `test/e2e/firecracker-sealed-fault.py` as the test daemon's helper, set `SEALED_REAL_HELPER` to the matching runtime helper, and pass the same `SEALED_FAIL_MERGE_MARKER` path to the daemon and the test. The marker injects one post-resume merge ENOSPC.
+
+### Prewarmed, immutable EROFS roots
+
+A node operator can admit selected reusable regular EROFS root images as read-only virtio-pmem. This option requires a matching Firecracker guest agent, a guest kernel with virtio-pmem and EROFS filesystem DAX, and the sealed runtime described above. The writable overlay still uses virtio-blk. RAM restore and publication follow the existing incremental checkpoint path. Directory and managed virtio-fs roots retain their existing storage contract.
+
+```toml
+[plugin.runtime.firecracker]
+# Empty by default. List the lowercase SHA-256 fs-verity measurements of approved images.
+prewarmed_erofs_verity = []
+```
+
+Prepare the uncompressed, no-inline-data EROFS profile outside admission, pad the immutable artifact to a multiple of 2 MiB (maximum 16 GiB), and provision identical bytes with the same SHA-256 fs-verity parameters at each restore destination. The digest identifies the fs-verity descriptor. It differs from a whole-file checksum. The operator approves the format, owns the prewarming budget, and warms the image before advertising the node. The backing file must reside on a filesystem with fs-verity enabled and be owned by the daemon's effective UID. Protect the allowlist as node configuration. See the [preparation and measurement scripts](../test/e2e/prewarmed-erofs/README.md).
+
+At admission sandboxd opens the file read-only, measures its verity identity, checks residency with mincore and passes the verified descriptor to the VMM. The guest mounts EROFS read-only with DAX and verifies the DAX attribute on a regular file. An unqualified or cold image on a fresh create uses the existing block path. Residency is a point-in-time check. Reclaim after admission can cause host reads and affect latency.
+
+A v3 snapshot records the root device, format version, length, fs-verity measurement and read-only requirement. The target must provide a matching qualified resident image and a compatible VMM. A different path or inode can supply the same immutable content. A cold, missing or different target fails restore; provision and warm the correct image before retrying. Existing block snapshots stay on their recorded device even when a matching pmem image becomes available. Keep a v3-capable reader available while retaining v3 snapshots.
