@@ -20,7 +20,7 @@ import (
 	"testing"
 )
 
-func TestBuildNetworkArgsConfiguresDualStackLoopback(t *testing.T) {
+func TestBuildNetworkArgs(t *testing.T) {
 	rawSocket, err := os.CreateTemp(t.TempDir(), "raw-socket")
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func TestBuildNetworkArgsConfiguresDualStackLoopback(t *testing.T) {
 		Interface: &net.Interface{
 			Index:        1,
 			MTU:          1500,
-			Name:         "eth0",
+			Name:         "tap.0a580002",
 			HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02},
 		},
 		IP:          net.ParseIP("10.88.0.2"),
@@ -41,6 +41,9 @@ func TestBuildNetworkArgsConfiguresDualStackLoopback(t *testing.T) {
 	}, rawSocket)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(args.FDBasedLinks) != 1 || args.FDBasedLinks[0].Name != "eth0" || args.Defaultv4Gateway.Name != "eth0" {
+		t.Fatalf("guest links = %+v, default route = %+v", args.FDBasedLinks, args.Defaultv4Gateway)
 	}
 	if len(args.LoopbackLinks) != 1 {
 		t.Fatalf("loopback links = %+v", args.LoopbackLinks)
