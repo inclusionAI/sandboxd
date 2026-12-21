@@ -160,13 +160,15 @@ func TestChunkDBMaintenance(t *testing.T) {
 	mgr := &manager{maintenanceCtx: context.Background(), ctx: context.Background(), root: root, binPath: filepath.Join(root, "tool")}
 	const tool = `#!/bin/sh
 case "$1" in
-  hang) exec sleep 30 ;;
-  noisy) head -c 65536 /dev/zero ;;
+  hang) (sleep 0.4; echo survived > "$3.orphan") & wait ;;
+  noisy) head -c 65536 /dev/zero; echo last ;;
+  broken) head -c 65536 /dev/zero; echo failure; exit 1 ;;
   stats-chunk) printf '{"storage":{"used_size_bytes":%s,"total_size_bytes":100},"chunks":{"trim_pending":%s}}' $(cat "$3") ;;
   gc-chunk)
     case "$(cat "$3")" in
       "80 false") echo "77 true" > "$3"; exit 1 ;;
       "77 true") echo "70 false" > "$3" ;;
+      "85 true") exit 0 ;;
       *) exit 2 ;;
     esac ;;
 esac
@@ -177,23 +179,53 @@ esac
 	if _, err := mgr.runChunkDB("hang", 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected timeout, got %v", err)
 	}
-	if out, err := mgr.runChunkDB("noisy", time.Second); err != nil || len(out) != chunkDBOutputLimit {
+	if out, err := mgr.runChunkDB("noisy", time.Second); err != nil || len(out) != chunkDBOutputLimit || !bytes.HasSuffix(out, []byte("last\n")) {
 		t.Fatalf("output length=%d, err=%v", len(out), err)
 	}
 	path := filepath.Join(root, "chunk_db")
+	if _, err := os.Stat(path + ".orphan"); !os.IsNotExist(err) {
+		t.Fatal("timeout left a running child")
+	}
 	if err := os.WriteFile(path, []byte("80 false"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := mgr.maintainChunkDB(); err == nil {
+	var schedule chunkDBSchedule
+	if err := mgr.maintainChunkDB(&schedule); err == nil {
 		t.Fatal("expected interrupted GC")
 	}
 	for range 2 {
-		if err := mgr.maintainChunkDB(); err != nil {
+		if err := mgr.maintainChunkDB(&schedule); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if stats, err := mgr.checkChunkDBStats(); err != nil || stats.Storage.UsedSizeBytes != 70 {
 		t.Fatalf("after cleanup: %v, %v", stats, err)
+	}
+	if _, err := mgr.runChunkDB("broken", time.Second); err == nil || !strings.Contains(err.Error(), "failure") {
+		t.Fatalf("missing output tail: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("85 true"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 1; pass <= 3; pass++ {
+		err := mgr.maintainChunkDB(&schedule)
+		if (pass == 3) != (err != nil) || (err != nil && (!strings.Contains(err.Error(), "trim_pending=true") || !strings.Contains(err.Error(), "index_incomplete=false"))) {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+	}
+	for _, want := range []int{30, 60, 120, 240, 300, 300} {
+		if got := schedule.retry(chunkDBInterval, errors.New("busy")); got != time.Duration(want)*time.Second {
+			t.Fatalf("retry %s", got)
+		}
+	}
+	if schedule.retry(chunkDBInterval, nil) != chunkDBInterval || schedule.retry(chunkDBInterval, context.DeadlineExceeded) != chunkDBInterval {
+		t.Fatal("retry not reset")
+	}
+	if err := os.WriteFile(path, []byte("bad-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.checkChunkDBStats(); err == nil || !strings.Contains(err.Error(), "bad-json") {
+		t.Fatalf("invalid stats: %v", err)
 	}
 }
 

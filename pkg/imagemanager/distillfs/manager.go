@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -103,9 +104,10 @@ type ChunkDBStats struct {
 		OldestEpochSecs int64 `json:"oldest_epoch_secs"`
 	} `json:"access_time"`
 	Chunks struct {
-		TotalCount      int64 `json:"total_count"`
-		IndexIncomplete bool  `json:"index_incomplete"`
-		TrimPending     bool  `json:"trim_pending"`
+		RepairProgress  string `json:"repair_progress"`
+		TotalCount      int64  `json:"total_count"`
+		IndexIncomplete bool   `json:"index_incomplete"`
+		TrimPending     bool   `json:"trim_pending"`
 	} `json:"chunks"`
 	Readers struct {
 		Current      int64 `json:"current"`
@@ -113,10 +115,11 @@ type ChunkDBStats struct {
 		StaleCleared int64 `json:"stale_cleared"`
 	} `json:"readers"`
 	Storage struct {
-		FreeSizeBytes  int64  `json:"free_size_bytes"`
-		TotalSizeBytes int64  `json:"total_size_bytes"`
-		UsagePercent   string `json:"usage_percent"`
-		UsedSizeBytes  int64  `json:"used_size_bytes"`
+		AllocatedSizeBytes int64  `json:"allocated_size_bytes"`
+		FreeSizeBytes      int64  `json:"free_size_bytes"`
+		TotalSizeBytes     int64  `json:"total_size_bytes"`
+		UsagePercent       string `json:"usage_percent"`
+		UsedSizeBytes      int64  `json:"used_size_bytes"`
 	} `json:"storage"`
 }
 
@@ -919,11 +922,24 @@ const (
 	chunkDBOutputLimit  = 16 << 10
 )
 
-type commandOutput []byte
+type commandOutput struct {
+	tail      []byte
+	truncated bool
+}
 
 func (b *commandOutput) Write(p []byte) (int, error) {
-	*b = append(*b, p[:min(len(p), chunkDBOutputLimit-len(*b))]...)
-	return len(p), nil
+	n := len(p)
+	if excess := len(b.tail) + n - chunkDBOutputLimit; excess > 0 {
+		b.truncated = true
+		if n >= chunkDBOutputLimit {
+			b.tail = b.tail[:0]
+			p = p[n-chunkDBOutputLimit:]
+		} else {
+			b.tail = b.tail[:copy(b.tail, b.tail[excess:])]
+		}
+	}
+	b.tail = append(b.tail, p...)
+	return n, nil
 }
 
 func (mgr *manager) runChunkDB(command string, timeout time.Duration) ([]byte, error) {
@@ -931,6 +947,15 @@ func (mgr *manager) runChunkDB(command string, timeout time.Duration) ([]byte, e
 	defer cancel()
 	args := chunkDBArgs(command, filepath.Join(mgr.root, "chunk_db"), mgr.chunkDBSize)
 	cmd := exec.CommandContext(ctx, mgr.binPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		// A wrapper may leave children holding the database or output pipes.
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.WaitDelay = time.Second
 	var stdout, stderr commandOutput
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -938,9 +963,16 @@ func (mgr *manager) runChunkDB(command string, timeout time.Duration) ([]byte, e
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return nil, fmt.Errorf("%s: %w, stderr: %s, stdout: %s", command, err, stripANSI(string(stderr)), stripANSI(string(stdout)))
+		return nil, fmt.Errorf("%s: %w, stderr: %s, stdout: %s", command, err, stripANSI(string(stderr.tail)), stripANSI(string(stdout.tail)))
 	}
-	return stdout, nil
+	if command == "stats-chunk" && stdout.truncated {
+		return nil, fmt.Errorf("stats-chunk output exceeds %d bytes, tail=%q", chunkDBOutputLimit, outputSnippet(stdout.tail))
+	}
+	return stdout.tail, nil
+}
+
+func outputSnippet(out []byte) string {
+	return stripANSI(string(out[max(0, len(out)-512):]))
 }
 
 func (mgr *manager) checkChunkDBStats() (*ChunkDBStats, error) {
@@ -950,7 +982,7 @@ func (mgr *manager) checkChunkDBStats() (*ChunkDBStats, error) {
 	}
 	var stats ChunkDBStats
 	if err := json.Unmarshal(out, &stats); err != nil {
-		return nil, fmt.Errorf("parse stats-chunk output: %w", err)
+		return nil, fmt.Errorf("parse stats-chunk output: %w, tail=%q", err, outputSnippet(out))
 	}
 	s := stats.Storage
 	if s.TotalSizeBytes <= 0 || s.UsedSizeBytes < 0 || s.UsedSizeBytes > s.TotalSizeBytes {
@@ -986,13 +1018,16 @@ func formatChunkDBStats(stats *ChunkDBStats) string {
 	newestTime := time.Unix(stats.AccessTime.NewestEpochSecs, 0).Format("2006-01-02 15:04:05")
 	oldestTime := time.Unix(stats.AccessTime.OldestEpochSecs, 0).Format("2006-01-02 15:04:05")
 
-	return fmt.Sprintf("chunks=%d, readers=%d/%d(stale_cleared=%d), usage=%s%%, used=%s, free=%s, total=%s, access_time=[%s ~ %s]",
+	return fmt.Sprintf("chunks=%d, index_incomplete=%t, trim_pending=%t, readers=%d/%d(stale_cleared=%d), usage=%s%%, used=%s, allocated=%s, free=%s, total=%s, access_time=[%s ~ %s]",
 		stats.Chunks.TotalCount,
+		stats.Chunks.IndexIncomplete,
+		stats.Chunks.TrimPending,
 		stats.Readers.Current,
 		stats.Readers.Max,
 		stats.Readers.StaleCleared,
 		stats.Storage.UsagePercent,
 		formatBytes(stats.Storage.UsedSizeBytes),
+		formatBytes(stats.Storage.AllocatedSizeBytes),
 		formatBytes(stats.Storage.FreeSizeBytes),
 		formatBytes(stats.Storage.TotalSizeBytes),
 		oldestTime,
@@ -1004,7 +1039,24 @@ func (mgr *manager) gcChunkDB() error {
 	return err
 }
 
-func (mgr *manager) maintainChunkDB() error {
+// One schedule per worker. Only consecutive stalled passes back off.
+type chunkDBSchedule struct {
+	stalled int
+	delay   time.Duration
+}
+
+func (s *chunkDBSchedule) retry(interval time.Duration, err error) time.Duration {
+	if err == nil {
+		s.delay = 0
+		return interval
+	}
+	s.delay = min(5*time.Minute, max(interval, 2*s.delay))
+	return s.delay
+}
+
+func (mgr *manager) maintainChunkDB(schedule *chunkDBSchedule) error {
+	stalled := schedule.stalled
+	schedule.stalled = 0
 	before, err := mgr.checkChunkDBStats()
 	if err != nil {
 		return err
@@ -1024,6 +1076,15 @@ func (mgr *manager) maintainChunkDB() error {
 		return err
 	}
 	if after.Chunks.IndexIncomplete || after.Chunks.TrimPending {
+		// Healthy repair can advance the cursor without freeing any pages.
+		if after.Storage.UsedSizeBytes >= s.UsedSizeBytes && after.Chunks.TotalCount >= before.Chunks.TotalCount &&
+			after.Chunks.RepairProgress == before.Chunks.RepairProgress &&
+			after.Chunks.TrimPending == before.Chunks.TrimPending && after.Chunks.IndexIncomplete == before.Chunks.IndexIncomplete {
+			schedule.stalled = stalled + 1
+			if schedule.stalled >= 3 {
+				return fmt.Errorf("ChunkDB maintenance pending without progress for %d passes: %s", schedule.stalled, formatChunkDBStats(after))
+			}
+		}
 		logrus.Infof("ChunkDB maintenance pending, will resume next pass: %s", formatChunkDBStats(after))
 		return nil
 	}
@@ -1035,6 +1096,7 @@ func (mgr *manager) maintainChunkDB() error {
 }
 
 func (mgr *manager) chunkDBCleanupWorker(interval time.Duration) {
+	var schedule chunkDBSchedule
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
@@ -1042,10 +1104,12 @@ func (mgr *manager) chunkDBCleanupWorker(interval time.Duration) {
 		case <-mgr.maintenanceCtx.Done():
 			return
 		case <-timer.C:
-			if err := mgr.maintainChunkDB(); err != nil && mgr.maintenanceCtx.Err() == nil {
-				logrus.Warnf("ChunkDB maintenance failed, retrying in %s: %v", interval, err)
+			err := mgr.maintainChunkDB(&schedule)
+			delay := schedule.retry(interval, err)
+			if err != nil && mgr.maintenanceCtx.Err() == nil {
+				logrus.Warnf("ChunkDB maintenance failed, retrying in %s: %v", delay, err)
 			}
-			timer.Reset(interval)
+			timer.Reset(delay)
 		}
 	}
 }
