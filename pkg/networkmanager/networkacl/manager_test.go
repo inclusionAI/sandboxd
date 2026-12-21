@@ -29,17 +29,20 @@ import (
 )
 
 func TestBPFKeyLayoutsRemainStable(t *testing.T) {
-	var policy policyV2Value
+	var policy policyV3Value
 	assert.Equal(t, 24, binary.Size(ruleKey{}))
 	assert.Equal(t, 24, binary.Size(connectionKey{}))
-	assert.Equal(t, 16, binary.Size(connectionValue{}))
+	assert.Equal(t, 32, binary.Size(connectionValue{}))
 	assert.Equal(t, 24, binary.Size(fragmentKey{}))
-	assert.Equal(t, 24, binary.Size(policyV2Rule{}))
-	assert.Equal(t, 6168, binary.Size(policyV2Value{}))
+	assert.Equal(t, 16, binary.Size(fragmentValue{}))
+	assert.Equal(t, 24, binary.Size(policyV3Rule{}))
+	assert.Equal(t, 6184, binary.Size(policyV3Value{}))
 	assert.Equal(t, 24, binary.Size(domainPolicyRule{}))
 	assert.Equal(t, 6152, binary.Size(domainPolicyValue{}))
 	assert.Equal(t, uintptr(19), unsafe.Offsetof(policy.UpdateBarrier))
-	assert.Equal(t, uintptr(24), unsafe.Offsetof(policy.Rules))
+	assert.Equal(t, uintptr(28), unsafe.Offsetof(policy.Reserved))
+	assert.Equal(t, uintptr(32), unsafe.Offsetof(policy.TCPIncarnation))
+	assert.Equal(t, uintptr(40), unsafe.Offsetof(policy.Rules))
 }
 
 func TestCompileBPFPolicyAndDomainGrants(t *testing.T) {
@@ -119,6 +122,39 @@ func TestCompilePreviousDomainPoliciesRetainsExpiredKeysForCleanup(t *testing.T)
 	next, err := compileDomainPoliciesAt(entry, wallNow, 500, false)
 	require.NoError(t, err)
 	assert.NotContains(t, next, key)
+}
+
+func TestDomainRenewalDeadline(t *testing.T) {
+	key := domainPolicyKey{IfIndex: 1, Generation: 2, PeerIP: 3}
+	v := domainPolicyValue{RuleCount: 2}
+	v.Rules[0] = domainPolicyRule{ExpiresAt: 50, Action: actionAllow, Proxy: 1}
+	v.Rules[1] = domainPolicyRule{ExpiresAt: 60, Action: actionDeny, Priority: 10}
+	old := map[domainPolicyKey]domainPolicyValue{key: v}
+	check := func(next domainPolicyValue) uint64 {
+		return renewalDeadline(old, map[domainPolicyKey]domainPolicyValue{key: next})
+	}
+	assert.Equal(t, uint64(50), check(v))
+	v.Rules[0].ExpiresAt = 90
+	assert.Equal(t, uint64(50), check(v))
+	assert.Zero(t, renewalDeadline(old, nil))
+	moved := key
+	moved.PeerIP++
+	assert.Zero(t, renewalDeadline(old, map[domainPolicyKey]domainPolicyValue{moved: v}))
+	for name, change := range map[string]func(*domainPolicyValue){
+		"shorter TTL":        func(x *domainPolicyValue) { x.Rules[1].ExpiresAt-- },
+		"removed rule":       func(x *domainPolicyValue) { x.RuleCount-- },
+		"changed path":       func(x *domainPolicyValue) { x.Rules[0].Proxy = 0 },
+		"revocation":         func(x *domainPolicyValue) { x.Rules[0].Action = actionDeny },
+		"shared IP priority": func(x *domainPolicyValue) { x.Rules[1].Priority++ },
+	} {
+		n := v
+		change(&n)
+		assert.Zero(t, check(n), name)
+	}
+	expired := v
+	expired.Rules[0].ExpiresAt = 0
+	old[key] = expired
+	assert.Zero(t, check(v), "same address after an expiry gap")
 }
 
 func TestReconcilePersistsCleanupIntentBeforeKernelMutation(t *testing.T) {

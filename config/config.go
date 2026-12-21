@@ -456,6 +456,11 @@ type NetworkConfig struct {
 	// proxy. It is disabled by default so existing nodes keep their current
 	// networking and resolver behavior.
 	EnableNetworkACL bool `toml:"enable_network_acl" json:"enableNetworkACL"`
+	// SelectiveEgressPort opts in to IPv4 TCP TPROXY on the sandbox bridge.
+	// Zero disables node steering. The listener must be owned by trusted Egress.
+	SelectiveEgressPort uint16 `toml:"selective_egress_port" json:"selectiveEgressPort"`
+	// Exact node-local TCP services reachable over ACL-authorized DIRECT paths.
+	TrustedLocalEndpoints []string `toml:"trusted_local_endpoints" json:"trustedLocalEndpoints"`
 
 	// DNSProxyConcurrencyLimit bounds DNS requests and TCP connections handled
 	// concurrently across all sandboxes. Zero selects the safe default.

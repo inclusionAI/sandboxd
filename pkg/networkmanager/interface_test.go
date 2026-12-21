@@ -276,6 +276,25 @@ func (*cleanupNetworkManager) CleanupDNATRule(string, uint16, string, uint16) er
 	return nil
 }
 
+func TestAbortStartupPreservesLeases(t *testing.T) {
+	db := store.NewMockStore()
+	m := &InterfaceManager{
+		db: db, interfaces: util.New(""), usingInterfaces: cmap.New[struct{}](),
+		stopCh: make(chan struct{}), runDoneCh: make(chan struct{}), storeDoneCh: make(chan struct{}),
+	}
+	m.usingInterfaces.Set("leased", struct{}{})
+	require.NoError(t, m.store())
+	m.keepStoring()
+	go m.run()
+	require.NoError(t, m.AbortStartup())
+	raw, err := db.LoadRaw(config.BridgeIpBucket)
+	require.NoError(t, err)
+	var leases storedInterfaceIDs
+	require.NoError(t, json.Unmarshal(raw, &leases))
+	require.Equal(t, []string{"leased"}, leases.Items)
+	require.True(t, m.closed)
+}
+
 func TestInterfaceShutdownCleansSNATAndOwnedBridge(t *testing.T) {
 	const backend = "shutdown-cleanup-test"
 	nat := &cleanupNetworkManager{}

@@ -49,6 +49,7 @@ type TrafficPolicy struct {
 }
 
 type TrafficRule struct {
+	Proxy        bool    `json:"proxy,omitempty"`
 	Action       uint8   `json:"action"`
 	Directions   []uint8 `json:"directions"`
 	Protocol     uint8   `json:"protocol"`
@@ -93,6 +94,9 @@ func NormalizePolicy(input *runtime.NetworkPolicy) (Policy, error) {
 			return Policy{}, err
 		}
 		out.Traffic = traffic
+	}
+	if out.RequiresProxy() && out.Traffic.Mode != policyModeStateful {
+		return Policy{}, fmt.Errorf("selective delivery requires stateful traffic")
 	}
 	if input.Dns != nil {
 		dns, err := normalizeDNS(input.Dns)
@@ -246,6 +250,21 @@ func normalizeTrafficRule(input *runtime.TrafficRule, schemaVersion uint32, inde
 				rule.PeerPortFirst = uint16(input.Peer.Port)
 				rule.PeerPortLast = uint16(input.Peer.Port)
 			}
+		}
+	}
+	if input.Delivery != nil {
+		if schemaVersion != networkPolicySchemaV2 || rule.Action != actionAllow || protocol != 6 || len(directions) != 1 || directions[0] != directionEgress {
+			return TrafficRule{}, fmt.Errorf("traffic rule %d: delivery requires schema v2 outbound TCP ALLOW", index)
+		}
+		switch input.GetDelivery() {
+		case runtime.TrafficDelivery_DIRECT:
+		case runtime.TrafficDelivery_PROXY:
+			if rule.PeerAny || rule.PeerPortFirst == 0 || rule.SandboxPortFirst != 0 {
+				return TrafficRule{}, fmt.Errorf("traffic rule %d: PROXY requires a peer and peer port range, without a sandbox port", index)
+			}
+			rule.Proxy = true
+		default:
+			return TrafficRule{}, fmt.Errorf("traffic rule %d: unknown delivery", index)
 		}
 	}
 	if hasPortRange(rule) && protocol != 6 && protocol != 17 {
@@ -416,6 +435,18 @@ func domainMatches(name, pattern string, wildcard bool) bool {
 		return len(normalized) > len(pattern) && strings.HasSuffix(normalized, "."+pattern)
 	}
 	return normalized == pattern
+}
+
+// RequiresProxy is derived from the current rules, not a sandbox creation mode.
+func (p Policy) RequiresProxy() bool {
+	if p.Traffic != nil {
+		for _, rule := range p.Traffic.Rules {
+			if rule.Proxy {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p Policy) Empty() bool {

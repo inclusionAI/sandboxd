@@ -106,6 +106,10 @@ message TrafficRule {
   // Priority orders schema v2 rules. Higher values win and DENY wins a tie.
   // Zero selects the default user priority of 100.
   uint32 priority = 7;
+  // Optional on schema v2 outbound TCP ALLOW rules. Omission means DIRECT.
+  // Before requesting PROXY, require selective_egress_v1 on the target runtime
+  // via ListAvailableRuntimes. Older daemons may ignore this field.
+  optional TrafficDelivery delivery = 8;
 }
 
 // TrafficPolicy controls IPv4 packets crossing a sandbox's host endpoint.
@@ -137,7 +141,7 @@ message NetworkPolicy {
   DNSPolicy dns         = 2;
   // SchemaVersion is omitted for the legacy exact-address schema. Version 2
   // enables CIDRs, domain peers, port ranges, priorities, and independent
-  // ingress and egress defaults.
+  // ingress and egress defaults, and optional per-rule delivery.
   uint32 schema_version = 3;
 }
 
@@ -523,6 +527,8 @@ message RuntimeInfo {
   string checkpoint_handoff_path = 3;
   // RestoreEnvPath exposes the target OCI process environment after restore.
   string restore_env_path = 4;
+  // True when runsc can admit PROXY delivery on this node.
+  bool selective_egress_v1 = 6;
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.
@@ -539,4 +545,9 @@ message ListAvailableRuntimesResponse {
 message ProcessUser {
   uint32 uid = 1;
   uint32 gid = 2;
+}
+
+enum TrafficDelivery {
+  DIRECT = 0; // No proxy requirement; another matching rule can still require it.
+  PROXY = 1;
 }

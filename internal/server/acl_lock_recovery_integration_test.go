@@ -15,6 +15,8 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/store"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type aclRecordGate struct {
@@ -191,4 +193,31 @@ func TestIntegrationACLRecoveryDuringPolicyAndRemoval(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestIntegrationACLRecoveryRejectsProxyOnKata(t *testing.T) {
+	f := newACLStartFixture(t, config.NatBackendBpfnat)
+	const id = "sbox-kata-proxy"
+	startPublishedACLSandbox(t, f, id)
+	_, err := f.service.sandboxManager.RuntimeInventory(config.RuntimeNameRunsc, time.Second)
+	require.NoError(t, err)
+	// A valid V2 extension must not enroll a running Kata sandbox in runsc delivery.
+	deny := runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_DENY
+	proxy := &runtime.NetworkPolicy{SchemaVersion: 2, Traffic: &runtime.TrafficPolicy{
+		IngressDefaultAction: deny, EgressDefaultAction: deny,
+		Rules: []*runtime.TrafficRule{{
+			Action:    runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_ALLOW,
+			Direction: runtime.NetworkDirection_NETWORK_DIRECTION_EGRESS,
+			Protocol:  runtime.NetworkProtocol_NETWORK_PROTOCOL_TCP,
+			Peer:      &runtime.NetworkEndpoint{Cidr: "192.0.2.1", PortRange: &runtime.PortRange{First: 443, Last: 443}},
+			Delivery:  runtime.TrafficDelivery_PROXY.Enum(),
+		}},
+	}}
+	_, err = f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id, NetworkPolicy: proxy})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, err.Error(), "requires runsc")
+	// The original unconditional replacement API remains available.
+	response, err := f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id})
+	require.NoError(t, err)
+	require.Equal(t, &runtime.SetNetworkPolicyResponse{}, response)
 }

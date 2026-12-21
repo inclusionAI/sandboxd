@@ -54,6 +54,8 @@ type networkaclSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type networkaclProgramSpecs struct {
+	ManagedIn          *ebpf.ProgramSpec `ebpf:"managed_in"`
+	ManagedOut         *ebpf.ProgramSpec `ebpf:"managed_out"`
 	SandboxdAclEgress  *ebpf.ProgramSpec `ebpf:"sandboxd_acl_egress"`
 	SandboxdAclIngress *ebpf.ProgramSpec `ebpf:"sandboxd_acl_ingress"`
 }
@@ -62,13 +64,17 @@ type networkaclProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type networkaclMapSpecs struct {
-	CONFIG_MAP   *ebpf.MapSpec `ebpf:"CONFIG_MAP"`
-	CONN_V2MAP   *ebpf.MapSpec `ebpf:"CONN_V2_MAP"`
-	DOMAIN_V2MAP *ebpf.MapSpec `ebpf:"DOMAIN_V2_MAP"`
-	FRAGMENT_MAP *ebpf.MapSpec `ebpf:"FRAGMENT_MAP"`
-	POLICY_MAP   *ebpf.MapSpec `ebpf:"POLICY_MAP"`
-	POLICY_V2MAP *ebpf.MapSpec `ebpf:"POLICY_V2_MAP"`
-	RULE_MAP     *ebpf.MapSpec `ebpf:"RULE_MAP"`
+	CONFIG_MAP     *ebpf.MapSpec `ebpf:"CONFIG_MAP"`
+	CONN_V3MAP     *ebpf.MapSpec `ebpf:"CONN_V3_MAP"`
+	DELIVERY_DROPS *ebpf.MapSpec `ebpf:"DELIVERY_DROPS"`
+	DOMAIN_V3MAP   *ebpf.MapSpec `ebpf:"DOMAIN_V3_MAP"`
+	FRAGMENT_V3MAP *ebpf.MapSpec `ebpf:"FRAGMENT_V3_MAP"`
+	POLICY_MAP     *ebpf.MapSpec `ebpf:"POLICY_MAP"`
+	POLICY_V3MAP   *ebpf.MapSpec `ebpf:"POLICY_V3_MAP"`
+	RULE_MAP       *ebpf.MapSpec `ebpf:"RULE_MAP"`
+	TCP_CARRY      *ebpf.MapSpec `ebpf:"TCP_CARRY"`
+	TCP_CHANGES    *ebpf.MapSpec `ebpf:"TCP_CHANGES"`
+	TCP_DOMAINS    *ebpf.MapSpec `ebpf:"TCP_DOMAINS"`
 }
 
 // networkaclObjects contains all objects after they have been loaded into the kernel.
@@ -90,24 +96,32 @@ func (o *networkaclObjects) Close() error {
 //
 // It can be passed to loadNetworkaclObjects or ebpf.CollectionSpec.LoadAndAssign.
 type networkaclMaps struct {
-	CONFIG_MAP   *ebpf.Map `ebpf:"CONFIG_MAP"`
-	CONN_V2MAP   *ebpf.Map `ebpf:"CONN_V2_MAP"`
-	DOMAIN_V2MAP *ebpf.Map `ebpf:"DOMAIN_V2_MAP"`
-	FRAGMENT_MAP *ebpf.Map `ebpf:"FRAGMENT_MAP"`
-	POLICY_MAP   *ebpf.Map `ebpf:"POLICY_MAP"`
-	POLICY_V2MAP *ebpf.Map `ebpf:"POLICY_V2_MAP"`
-	RULE_MAP     *ebpf.Map `ebpf:"RULE_MAP"`
+	CONFIG_MAP     *ebpf.Map `ebpf:"CONFIG_MAP"`
+	CONN_V3MAP     *ebpf.Map `ebpf:"CONN_V3_MAP"`
+	DELIVERY_DROPS *ebpf.Map `ebpf:"DELIVERY_DROPS"`
+	DOMAIN_V3MAP   *ebpf.Map `ebpf:"DOMAIN_V3_MAP"`
+	FRAGMENT_V3MAP *ebpf.Map `ebpf:"FRAGMENT_V3_MAP"`
+	POLICY_MAP     *ebpf.Map `ebpf:"POLICY_MAP"`
+	POLICY_V3MAP   *ebpf.Map `ebpf:"POLICY_V3_MAP"`
+	RULE_MAP       *ebpf.Map `ebpf:"RULE_MAP"`
+	TCP_CARRY      *ebpf.Map `ebpf:"TCP_CARRY"`
+	TCP_CHANGES    *ebpf.Map `ebpf:"TCP_CHANGES"`
+	TCP_DOMAINS    *ebpf.Map `ebpf:"TCP_DOMAINS"`
 }
 
 func (m *networkaclMaps) Close() error {
 	return _NetworkaclClose(
 		m.CONFIG_MAP,
-		m.CONN_V2MAP,
-		m.DOMAIN_V2MAP,
-		m.FRAGMENT_MAP,
+		m.CONN_V3MAP,
+		m.DELIVERY_DROPS,
+		m.DOMAIN_V3MAP,
+		m.FRAGMENT_V3MAP,
 		m.POLICY_MAP,
-		m.POLICY_V2MAP,
+		m.POLICY_V3MAP,
 		m.RULE_MAP,
+		m.TCP_CARRY,
+		m.TCP_CHANGES,
+		m.TCP_DOMAINS,
 	)
 }
 
@@ -115,12 +129,16 @@ func (m *networkaclMaps) Close() error {
 //
 // It can be passed to loadNetworkaclObjects or ebpf.CollectionSpec.LoadAndAssign.
 type networkaclPrograms struct {
+	ManagedIn          *ebpf.Program `ebpf:"managed_in"`
+	ManagedOut         *ebpf.Program `ebpf:"managed_out"`
 	SandboxdAclEgress  *ebpf.Program `ebpf:"sandboxd_acl_egress"`
 	SandboxdAclIngress *ebpf.Program `ebpf:"sandboxd_acl_ingress"`
 }
 
 func (p *networkaclPrograms) Close() error {
 	return _NetworkaclClose(
+		p.ManagedIn,
+		p.ManagedOut,
 		p.SandboxdAclEgress,
 		p.SandboxdAclIngress,
 	)
