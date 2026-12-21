@@ -24,7 +24,9 @@ import (
 
 const (
 	containerLoName = "lo"
-	qDiscFIFO       = 1
+	// Guest network rules survive restore even when the host TAP changes.
+	containerNICName = "eth0"
+	qDiscFIFO        = 1
 )
 
 // NetworkConfig contains the host-side TAP and the in-sandbox network
@@ -190,7 +192,7 @@ func BuildNetworkArgs(network NetworkConfig, tap *os.File) (*createLinksAndRoute
 		},
 		FDBasedLinks: []fdBasedLink{
 			{
-				Name:        network.Interface.Name,
+				Name:        containerNICName,
 				MTU:         network.Interface.MTU,
 				LinkAddress: network.LinkAddress,
 				Addresses: []ipWithPrefix{
@@ -205,7 +207,7 @@ func BuildNetworkArgs(network NetworkConfig, tap *os.File) (*createLinksAndRoute
 		},
 		Defaultv4Gateway: defaultRoute{
 			Route: defaultRouteValue,
-			Name:  network.Interface.Name,
+			Name:  containerNICName,
 		},
 	}, nil
 }
