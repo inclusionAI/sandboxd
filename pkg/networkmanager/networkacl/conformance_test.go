@@ -594,6 +594,11 @@ func (f *aclConformanceFixture) assertUDPUnreachable(t *testing.T, destination n
 
 func (f *aclConformanceFixture) assertActiveTCPInvalidated(t *testing.T, update func()) {
 	t.Helper()
+	f.assertActiveTCP(t, update, false)
+}
+
+func (f *aclConformanceFixture) assertActiveTCP(t *testing.T, update func(), survives bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	address := net.JoinHostPort(f.topology.remoteIP.String(), "18080")
@@ -610,7 +615,11 @@ func (f *aclConformanceFixture) assertActiveTCPInvalidated(t *testing.T, update 
 	update()
 	_, err = io.WriteString(stdin, "continue\n")
 	require.NoError(t, err)
-	require.NoError(t, waitForACLHelperMarker(lines, aclHelperBlocked, 3*time.Second), stderr.String())
+	marker := aclHelperBlocked
+	if survives {
+		marker = aclHelperReceived
+	}
+	require.NoError(t, waitForACLHelperMarker(lines, marker, 3*time.Second), stderr.String())
 	require.NoError(t, command.Wait(), stderr.String())
 }
 
@@ -948,6 +957,10 @@ func TestACLConformanceHelper(t *testing.T) {
 		runACLUDPReverseSession(t, address, size)
 	case "tcp-session":
 		runACLTCPInvalidationSession(t, address, size)
+	case "tcp-latency":
+		runTCPLatency(t, address)
+	case "dns-query":
+		runACLQuery(t, address)
 	default:
 		t.Fatalf("unknown ACL helper mode %q", mode)
 	}
@@ -1086,7 +1099,7 @@ func runACLTCPInvalidationSession(t *testing.T, address string, size int) {
 		fmt.Fprintln(os.Stdout, aclHelperBlocked)
 		return
 	}
-	t.Fatal("connection admitted by the previous policy remained usable")
+	fmt.Fprintln(os.Stdout, aclHelperReceived)
 }
 
 func aclTCPRoundTrip(connection net.Conn, size int) error {

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,6 +43,9 @@ const (
 )
 
 type Config struct {
+	SelectiveEgressPort                uint16
+	TrustedLocalEndpoints              []string
+	BridgeName                         string
 	Backend                            string
 	BridgeIP                           net.IP
 	ResolverPath                       string
@@ -59,6 +63,9 @@ type Binding struct {
 }
 
 type persistedEntry struct {
+	// Per registration, guarded by the endpoint operation. Never persisted.
+	tcpNames *tcpNames
+
 	Incarnation  string                 `json:"incarnation,omitempty"`
 	Revision     uint64                 `json:"revision,omitempty"`
 	IP           string                 `json:"ip"`
@@ -85,22 +92,28 @@ type persistedState struct {
 }
 
 type bpfObjects struct {
+	ManagedOut     *ebpf.Program `ebpf:"managed_out"`
+	ManagedIn      *ebpf.Program `ebpf:"managed_in"`
+	DeliveryDrops  *ebpf.Map     `ebpf:"DELIVERY_DROPS"`
 	EgressProgram  *ebpf.Program `ebpf:"sandboxd_acl_egress"`
 	IngressProgram *ebpf.Program `ebpf:"sandboxd_acl_ingress"`
 	LegacyPolicies *ebpf.Map     `ebpf:"POLICY_MAP"`
 	LegacyRules    *ebpf.Map     `ebpf:"RULE_MAP"`
-	Policies       *ebpf.Map     `ebpf:"POLICY_V2_MAP"`
-	DomainPolicies *ebpf.Map     `ebpf:"DOMAIN_V2_MAP"`
-	Connections    *ebpf.Map     `ebpf:"CONN_V2_MAP"`
-	Fragments      *ebpf.Map     `ebpf:"FRAGMENT_MAP"`
+	Policies       *ebpf.Map     `ebpf:"POLICY_V3_MAP"`
+	DomainPolicies *ebpf.Map     `ebpf:"DOMAIN_V3_MAP"`
+	Connections    *ebpf.Map     `ebpf:"CONN_V3_MAP"`
+	TCPChanges     *ebpf.Map     `ebpf:"TCP_CHANGES"`
+	TCPDomains     *ebpf.Map     `ebpf:"TCP_DOMAINS"`
+	TCPCarry       *ebpf.Map     `ebpf:"TCP_CARRY"`
+	Fragments      *ebpf.Map     `ebpf:"FRAGMENT_V3_MAP"`
 	Config         *ebpf.Map     `ebpf:"CONFIG_MAP"`
 }
 
 func (o *bpfObjects) close() error {
-	return errors.Join(closeProgram(o.EgressProgram), closeProgram(o.IngressProgram),
+	return errors.Join(closeProgram(o.ManagedOut), closeProgram(o.ManagedIn), closeMap(o.DeliveryDrops), closeProgram(o.EgressProgram), closeProgram(o.IngressProgram),
 		closeMap(o.LegacyPolicies), closeMap(o.LegacyRules), closeMap(o.Policies),
 		closeMap(o.DomainPolicies), closeMap(o.Connections), closeMap(o.Fragments),
-		closeMap(o.Config))
+		closeMap(o.TCPChanges), closeMap(o.TCPDomains), closeMap(o.TCPCarry), closeMap(o.Config))
 }
 
 func closeProgram(program *ebpf.Program) error {
@@ -128,7 +141,7 @@ type policyValue struct {
 
 const maxCompiledRules = 256
 
-type policyV2Rule struct {
+type policyV3Rule struct {
 	PeerIP           uint32
 	Priority         uint32
 	PeerPortFirst    uint16
@@ -140,10 +153,11 @@ type policyV2Rule struct {
 	Directions       uint8
 	Protocol         uint8
 	MatchFlags       uint8
-	Reserved         [3]uint8
+	Proxy            uint8
+	Reserved         [2]uint8
 }
 
-type policyV2Value struct {
+type policyV3Value struct {
 	Generation           uint64
 	SandboxIP            uint32
 	RuleCount            uint16
@@ -153,8 +167,11 @@ type policyV2Value struct {
 	DNSEnabled           uint8
 	Mode                 uint8
 	UpdateBarrier        uint8
+	DNSEpoch             uint32
+	BridgeIfIndex        uint32
 	Reserved             [4]uint8
-	Rules                [maxCompiledRules]policyV2Rule
+	TCPIncarnation       uint64
+	Rules                [maxCompiledRules]policyV3Rule
 }
 
 type domainPolicyKey struct {
@@ -172,7 +189,8 @@ type domainPolicyRule struct {
 	SandboxPortLast  uint16
 	Action           uint8
 	Protocol         uint8
-	Reserved         [2]uint8
+	Proxy            uint8
+	Reserved         uint8
 }
 
 type domainPolicyValue struct {
@@ -206,6 +224,15 @@ type connectionKey struct {
 type connectionValue struct {
 	ExpiresAt              uint64
 	AuthorizationExpiresAt uint64
+	Path                   uint32
+	DNSEpoch               uint32
+	PolicyGeneration       uint64
+}
+
+type fragmentValue struct {
+	ExpiresAt uint64
+	Path      uint32
+	DNSEpoch  uint32
 }
 
 type fragmentKey struct {
@@ -224,6 +251,7 @@ const (
 )
 
 type Manager struct {
+	steering    *steering
 	closeMu     sync.Mutex
 	mu          sync.RWMutex
 	operations  map[string]*entryOperation
@@ -243,6 +271,7 @@ type Manager struct {
 	dns           *dnsProxy
 	iptables      *iptablesBackend
 	disableAttach bool
+	deleteFilter  func(netlink.Filter) error
 	grantStop     chan struct{}
 	grantStopOnce sync.Once
 	grantWG       sync.WaitGroup
@@ -260,6 +289,7 @@ func New(config Config) (*Manager, error) {
 		sourceIndex:   make(map[string]string),
 		ownedQdiscs:   make(map[int]struct{}),
 		disableAttach: config.DisableAttach,
+		deleteFilter:  netlink.FilterDel,
 		grantStop:     make(chan struct{}),
 	}
 	if err := manager.loadState(); err != nil {
@@ -268,6 +298,22 @@ func New(config Config) (*Manager, error) {
 	backend := config.Backend
 	if backend == "" {
 		backend = aclBackendBPFNAT
+	}
+	if config.SelectiveEgressPort != 0 && (backend != aclBackendBPFNAT || config.DisableAttach || config.DisableProxy) {
+		return nil, fmt.Errorf("selective egress requires bpfnat, TC and DNS proxy")
+	}
+	var endpoints []netip.AddrPort
+	if config.SelectiveEgressPort != 0 {
+		var err error
+		endpoints, err = localEndpoints(config.TrustedLocalEndpoints, config.SelectiveEgressPort)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if config.SelectiveEgressPort == 0 {
+		if err := manager.disableSteering(config.BridgeName); err != nil {
+			return nil, err
+		}
 	}
 	switch backend {
 	case aclBackendIPTables:
@@ -321,6 +367,17 @@ func New(config Config) (*Manager, error) {
 			globalLimit,
 			perSandboxLimit,
 		)
+	}
+	if config.SelectiveEgressPort != 0 {
+		manager.steering = &steering{db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		if err := manager.steering.install(); err != nil {
+			if manager.dns != nil {
+				_ = manager.dns.close()
+			}
+			return nil, fmt.Errorf("initialize selective delivery: %w", err)
+		}
+		manager.steering.healthy.Store(manager.steering.probe())
+		manager.grantWG.Go(func() { manager.steering.monitor(manager.grantStop) })
 	}
 	manager.grantWG.Add(1)
 	go manager.sweepDomainGrants()
@@ -433,6 +490,10 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		entry.IfIndex = link.Attrs().Index
 		entry.Orphaned = false
 		entry.Incarnation = uuid.NewString()
+		entry.tcpNames = nil
+		if entry.Policy.RequiresProxy() {
+			entry.tcpNames = &tcpNames{}
+		}
 		entry.Revision++
 		if !entry.Policy.Empty() {
 			if m.iptables == nil {
@@ -476,7 +537,7 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 
 	for sandboxID, entry := range resolved {
 		m.entries[sandboxID] = entry
-		if err := m.applyLocked(entryRestoreOld[sandboxID], entry); err != nil {
+		if err := m.applyLocked(entryRestoreOld[sandboxID], entry, reconcileEndpoint); err != nil {
 			return errors.Join(
 				fmt.Errorf("restore network ACL for %s: %w", sandboxID, err),
 				m.persistLocked(),
@@ -493,6 +554,9 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 func (m *Manager) Register(binding Binding, policy Policy) error {
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
+	if policy.RequiresProxy() && !m.SelectiveReady() {
+		return fmt.Errorf("selective egress is unavailable: %w", errord.ErrFailedPrecondition)
+	}
 	if binding.SandboxID == "" || binding.IP.To4() == nil || binding.HostVeth == "" {
 		return fmt.Errorf("network ACL binding requires sandbox ID, IPv4 address, and host endpoint")
 	}
@@ -538,6 +602,9 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 			continue
 		}
 		entry := persistedEntry{Incarnation: uuid.NewString(), Revision: 1, IP: binding.IP.String(), HostVeth: binding.HostVeth, IfIndex: link.Attrs().Index, Policy: policy, KernelPolicyAbsent: policy.Empty()}
+		if policy.RequiresProxy() {
+			entry.tcpNames = &tcpNames{}
+		}
 		if !policy.Empty() {
 			entry.Generation = 1
 		}
@@ -560,7 +627,7 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 			err = fmt.Errorf("network ACL endpoint changed during registration")
 		}
 		if err == nil {
-			err = m.applyLocked(persistedEntry{}, entry)
+			err = m.applyLocked(persistedEntry{}, entry, reconcileEndpoint)
 		}
 		if err != nil {
 			return errors.Join(err, m.removeEntry(binding.SandboxID, entry))
@@ -580,10 +647,25 @@ func (m *Manager) SetPolicy(sandboxID string, policy Policy) error {
 		return err
 	}
 	defer m.releaseOperation(sandboxID, op)
+	same, err := m.unchangedProxyPolicy(old, policy)
+	if err != nil || same {
+		return err
+	}
 	next := old
 	next.Policy = policy
+	if !policy.RequiresProxy() {
+		next.tcpNames = nil
+	} else if next.tcpNames == nil {
+		next.tcpNames = &tcpNames{}
+	}
 	next.KernelPolicyAbsent = false
 	next.DomainGrants = nil
+	if old.Policy.RequiresProxy() || policy.RequiresProxy() {
+		next.DomainGrants, err = projectGrants(old.DomainGrants, policy)
+		if err != nil {
+			return err
+		}
+	}
 	next.Generation++
 	if next.Generation == 0 {
 		next.Generation = 1
@@ -592,7 +674,7 @@ func (m *Manager) SetPolicy(sandboxID string, policy Policy) error {
 	if err := m.persistEntry(sandboxID, &next); err != nil {
 		return fmt.Errorf("persist network ACL update for %s: %w", sandboxID, err)
 	}
-	if err := m.applyLocked(old, next); err != nil {
+	if err := m.applyLocked(old, next, replacePolicy); err != nil {
 		old.KernelPolicyAbsent = false
 		old.Revision = next.Revision + 1
 		rollbackErr := m.rollbackApplyLocked(old, next)
@@ -608,7 +690,7 @@ func (m *Manager) rollbackApplyLocked(old, attempted persistedEntry) error {
 	if m.iptables != nil {
 		return m.iptables.rollback(old, attempted)
 	}
-	return m.applyLocked(attempted, old)
+	return m.applyLocked(attempted, old, replacePolicy)
 }
 
 func wrapOptionalError(message string, err error) error {
@@ -707,17 +789,26 @@ func (m *Manager) cleanupKernel(entry persistedEntry) error {
 	if m.iptables != nil {
 		return m.iptables.cleanup(entry)
 	}
+	m.clearTCPUpdate(entry)
 
 	return errors.Join(
 		m.removePolicyMapLocked(entry.IfIndex),
 		m.detachLocked(entry),
 		m.deleteRulesLocked(entry.IfIndex, 0),
-		m.deleteDynamicStateLocked(entry.IfIndex, 0),
+		m.deleteDynamicStateLocked(entry.IfIndex, 0, 0),
 	)
 }
 
-func (m *Manager) applyLocked(old, next persistedEntry) error {
+type applyMode uint8
+
+const (
+	reconcileEndpoint applyMode = iota // registration or daemon recovery
+	replacePolicy                      // live update or its rollback
+)
+
+func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 	if m.iptables != nil {
+		next.tcpNames.observe(next.DomainGrants)
 		return m.iptables.apply(old, next)
 	}
 	if next.Policy.Empty() {
@@ -727,13 +818,15 @@ func (m *Manager) applyLocked(old, next persistedEntry) error {
 		if err := m.removePolicyMapLocked(old.IfIndex); err != nil {
 			return err
 		}
+		m.clearTCPUpdate(old)
 		if err := m.detachLocked(old); err != nil {
-			logrus.Warnf("detach cleared network ACL from %s: %v", old.HostVeth, err)
+			// SetPolicy restores the previous map and both filters on error.
+			return fmt.Errorf("detach cleared network ACL from %s: %w", old.HostVeth, err)
 		}
 		if err := m.deleteRulesLocked(old.IfIndex, 0); err != nil {
 			logrus.Warnf("delete cleared network ACL rules from %s: %v", old.HostVeth, err)
 		}
-		if err := m.deleteDynamicStateLocked(old.IfIndex, 0); err != nil {
+		if err := m.deleteDynamicStateLocked(old.IfIndex, 0, 0); err != nil {
 			logrus.Warnf("delete cleared network ACL state from %s: %v", old.HostVeth, err)
 		}
 		return nil
@@ -742,8 +835,18 @@ func (m *Manager) applyLocked(old, next persistedEntry) error {
 	if err != nil {
 		return err
 	}
+	if value.DNSEpoch != 0 {
+		value.BridgeIfIndex = m.steering.ifIndex
+		// Scope TCP state to this registration, not a reusable IP/ifindex.
+		// Policy generations are validated in the connection value on every hit.
+		id, err := uuid.Parse(next.Incarnation)
+		if err != nil {
+			return fmt.Errorf("invalid selective incarnation: %w", err)
+		}
+		value.TCPIncarnation = binary.BigEndian.Uint64(id[8:])
+	}
 	key := uint32(next.IfIndex)
-	var active policyV2Value
+	var active policyV3Value
 	lookupErr := m.objects.Policies.Lookup(&key, &active)
 	policyAlreadyActive := lookupErr == nil
 	previousIfIndex := old.IfIndex
@@ -755,17 +858,21 @@ func (m *Manager) applyLocked(old, next persistedEntry) error {
 		// the replacement becomes active.
 		previousIfIndex = next.IfIndex
 		previousGeneration = active.Generation
+		// Keep the registration key for retired proxy flows, independently
+		// of DNS learning. Never inherit another endpoint's incarnation.
+		if mode == replacePolicy && value.DNSEpoch == 0 {
+			value.TCPIncarnation = active.TCPIncarnation
+		}
 	}
 	if lookupErr != nil && !errors.Is(lookupErr, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("inspect active network ACL policy: %w", lookupErr)
 	}
 
-	// A daemon upgrading an active v1 sandbox has old TC programs attached but
-	// no POLICY_V2_MAP entry. Stage the complete v2 policy before replacing
-	// either program so every packet is evaluated by an initialized map. New
-	// sandboxes use the same order before their runtime is started. Once a v2
-	// entry exists, keep the normal attach-then-map-update order so replacement
-	// remains atomic against the policy already enforced by both directions.
+	// TC follows the endpoint, not the policy generation. Recovery must refresh
+	// both programs even with a pinned policy. A legacy endpoint with no policy
+	// has no filters; all other live replacements keep the same program pair.
+	attach := mode == reconcileEndpoint || old.Policy.Empty()
+	// Stage an initial policy before either filter can start consuming it.
 	if !policyAlreadyActive {
 		if err := m.objects.Policies.Update(&key, &value, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("stage network ACL generation %d: %w", next.Generation, err)
@@ -774,23 +881,22 @@ func (m *Manager) applyLocked(old, next persistedEntry) error {
 		empty.DomainGrants = nil
 		if err := m.applyDomainGrantsLocked(empty, next); err != nil {
 			cleanupDomainErr := m.applyDomainGrantsLocked(next, empty)
-			cleanupErr := m.removeV2PolicyMapLocked(next.IfIndex)
+			cleanupErr := m.removeV3PolicyMapLocked(next.IfIndex)
 			return errors.Join(
 				fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err),
 				wrapOptionalError("remove staged derived domain grants", cleanupDomainErr),
 				wrapOptionalError("remove staged network ACL policy", cleanupErr),
 			)
 		}
-		if err := m.attachLocked(next); err != nil {
-			// Keep the staged map and grants: FilterReplace may have installed
-			// one direction before the other failed, and that direction must
-			// continue to fail closed until lifecycle cleanup retries.
-			return err
-		}
-	} else {
+	}
+	if attach {
+		// Keep staged maps on partial attachment until lifecycle cleanup.
 		if err := m.attachLocked(next); err != nil {
 			return err
 		}
+	}
+	var delta *tcpUpdate
+	if policyAlreadyActive {
 		// Domain policies use generation-scoped keys, so populate the complete
 		// next generation while both directions still consult the old policy.
 		// This is essential for default-allow policies with domain DENY rules:
@@ -804,7 +910,18 @@ func (m *Manager) applyLocked(old, next persistedEntry) error {
 				wrapOptionalError("remove staged derived domain grants", cleanupErr),
 			)
 		}
+		if mode == replacePolicy && active.DNSEpoch != 0 && value.DNSEpoch != 0 &&
+			active.TCPIncarnation == value.TCPIncarnation && active.Generation == old.Generation {
+			var err error
+			delta, err = m.stageTCPUpdate(old, next)
+			if err != nil {
+				return errors.Join(fmt.Errorf("stage selective TCP changes: %w", err), m.applyDomainGrantsLocked(next, empty))
+			}
+		}
 		if err := m.objects.Policies.Update(&key, &value, ebpf.UpdateAny); err != nil {
+			if delta != nil {
+				m.clearTCPUpdate(next)
+			}
 			cleanupErr := m.applyDomainGrantsLocked(next, empty)
 			return errors.Join(
 				fmt.Errorf("activate network ACL generation %d: %w", next.Generation, err),
@@ -813,20 +930,30 @@ func (m *Manager) applyLocked(old, next persistedEntry) error {
 		}
 	}
 	if previousGeneration != 0 && previousGeneration != next.Generation {
+		m.clearTCPUpdate(old)
 		if err := m.deleteRulesLocked(previousIfIndex, previousGeneration); err != nil {
 			logrus.Warnf("delete old network ACL generation %d for %s: %v", previousGeneration, next.IP, err)
 		}
-		if err := m.deleteDynamicStateLocked(previousIfIndex, previousGeneration); err != nil {
+		// The pinned policy owns the TCP keys, even when the persisted
+		// registration has already been replaced during recovery.
+		var retiredTCP uint64
+		if active.TCPIncarnation != value.TCPIncarnation {
+			retiredTCP = active.TCPIncarnation
+		}
+		if err := m.collectDynamicState(previousIfIndex, previousGeneration, retiredTCP, value.TCPIncarnation, delta); err != nil {
 			logrus.Warnf("delete old network ACL state generation %d for %s: %v", previousGeneration, next.IP, err)
 		}
 	}
 	return nil
 }
 
-func compileBPFPolicy(entry persistedEntry) (policyV2Value, error) {
-	value := policyV2Value{
+func compileBPFPolicy(entry persistedEntry) (policyV3Value, error) {
+	value := policyV3Value{
 		Generation: entry.Generation,
 		SandboxIP:  ipv4Value(net.ParseIP(entry.IP)),
+	}
+	if entry.Policy.RequiresProxy() {
+		value.DNSEpoch = 1
 	}
 	if entry.Policy.Traffic != nil {
 		value.TrafficEnabled = 1
@@ -838,15 +965,15 @@ func compileBPFPolicy(entry persistedEntry) (policyV2Value, error) {
 				continue
 			}
 			if value.RuleCount == maxCompiledRules {
-				return policyV2Value{}, fmt.Errorf("compiled traffic policy exceeds %d rules", maxCompiledRules)
+				return policyV3Value{}, fmt.Errorf("compiled traffic policy exceeds %d rules", maxCompiledRules)
 			}
 			peerFirst, peerLast := rule.PeerPorts()
 			sandboxFirst, sandboxLast := rule.SandboxPorts()
 			peerPrefix := rule.PeerPrefix
-			if !rule.PeerAny && entry.Policy.SchemaVersion != networkPolicySchemaV2 && peerPrefix == 0 {
+			if !rule.PeerAny && entry.Policy.SchemaVersion < networkPolicySchemaV2 && peerPrefix == 0 {
 				peerPrefix = 32
 			}
-			compiled := policyV2Rule{
+			compiled := policyV3Rule{
 				PeerIP:           ipv4Value(net.IP(rule.PeerIP[:])),
 				Priority:         rule.Priority,
 				PeerPortFirst:    peerFirst,
@@ -856,6 +983,9 @@ func compileBPFPolicy(entry persistedEntry) (policyV2Value, error) {
 				PeerPrefix:       peerPrefix,
 				Action:           rule.Action,
 				Protocol:         rule.Protocol,
+			}
+			if rule.Proxy {
+				compiled.Proxy = 1
 			}
 			for _, direction := range rule.Directions {
 				compiled.Directions |= direction
@@ -913,90 +1043,85 @@ func (m *Manager) writeRulesLocked(entry persistedEntry) error {
 	return nil
 }
 
+// Advance before deleting the cursor. Otherwise GET_NEXT_KEY restarts at the
+// first key and can exhaust the iterator on a busy node. Keep only one key.
+func deleteMatching[K, V any](table *ebpf.Map, match func(*K, *V) bool) error {
+	it := table.Iterate()
+	var key, pending K
+	var value V
+	var errs []error
+	var remove bool
+	for {
+		more := it.Next(&key, &value)
+		if remove {
+			if err := table.Delete(&pending); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		if !more {
+			if err := it.Err(); err != nil {
+				errs = append(errs, err)
+			}
+			return errors.Join(errs...)
+		}
+		remove = match(&key, &value)
+		if remove {
+			pending = key
+		}
+	}
+}
+
 func (m *Manager) deleteRulesLocked(ifindex int, generation uint64) error {
 	if ifindex == 0 {
 		return nil
 	}
-	iterator := m.objects.LegacyRules.Iterate()
-	var key ruleKey
-	var value uint8
-	var errs []error
-	for iterator.Next(&key, &value) {
-		if key.IfIndex != uint32(ifindex) || (generation != 0 && key.Generation != generation) {
-			continue
-		}
-		candidate := key
-		if err := m.objects.LegacyRules.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := iterator.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return deleteMatching(m.objects.LegacyRules, func(k *ruleKey, _ *uint8) bool {
+		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
+	})
 }
 
-func (m *Manager) deleteDynamicStateLocked(ifindex int, generation uint64) error {
+func (m *Manager) deleteDynamicStateLocked(ifindex int, generation, retiredTCP uint64) error {
+	return m.collectDynamicState(ifindex, generation, retiredTCP, 0, nil)
+}
+
+func (m *Manager) collectDynamicState(ifindex int, generation, retiredTCP, activeTCP uint64, delta *tcpUpdate) error {
 	if ifindex == 0 {
 		return nil
 	}
-	var errs []error
-	connections := m.objects.Connections.Iterate()
-	var connection connectionKey
-	var connectionState connectionValue
-	for connections.Next(&connection, &connectionState) {
-		if connection.IfIndex != uint32(ifindex) || (generation != 0 && connection.Generation != generation) {
-			continue
+	var carryErr error
+	connections := deleteMatching(m.objects.Connections, func(k *connectionKey, v *connectionValue) bool {
+		if k.IfIndex != uint32(ifindex) {
+			return false
 		}
-		candidate := connection
-		if err := m.objects.Connections.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
+		owner := generation
+		if v.Path != 0 {
+			if delta != nil && k.Generation == activeTCP && k.Protocol == unix.IPPROTO_TCP {
+				if err := m.carryTCP(delta, *k, *v, generation); err != nil && carryErr == nil {
+					carryErr = fmt.Errorf("track idle TCP continuity: %w", err)
+				}
+				return false
+			}
+			owner = retiredTCP
 		}
-	}
-	if err := connections.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	fragments := m.objects.Fragments.Iterate()
-	var fragment fragmentKey
-	var fragmentExpires uint64
-	for fragments.Next(&fragment, &fragmentExpires) {
-		if fragment.IfIndex != uint32(ifindex) || (generation != 0 && fragment.Generation != generation) {
-			continue
-		}
-		candidate := fragment
-		if err := m.objects.Fragments.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := fragments.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	domains := m.objects.DomainPolicies.Iterate()
-	var domain domainPolicyKey
-	var domainValue domainPolicyValue
-	for domains.Next(&domain, &domainValue) {
-		if domain.IfIndex != uint32(ifindex) || (generation != 0 && domain.Generation != generation) {
-			continue
-		}
-		candidate := domain
-		if err := m.objects.DomainPolicies.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := domains.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+		return generation == 0 || (owner != 0 && k.Generation == owner)
+	})
+	fragments := deleteMatching(m.objects.Fragments, func(k *fragmentKey, _ *fragmentValue) bool {
+		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
+	})
+	domains := deleteMatching(m.objects.DomainPolicies, func(k *domainPolicyKey, _ *domainPolicyValue) bool {
+		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
+	})
+	return errors.Join(carryErr, connections, fragments, domains)
 }
 
 func (m *Manager) removePolicyMapLocked(ifindex int) error {
 	return errors.Join(
-		m.removeV2PolicyMapLocked(ifindex),
+		m.removeV3PolicyMapLocked(ifindex),
 		m.removeLegacyPolicyMapLocked(ifindex),
 	)
 }
 
-func (m *Manager) removeV2PolicyMapLocked(ifindex int) error {
+func (m *Manager) removeV3PolicyMapLocked(ifindex int) error {
 	if ifindex == 0 {
 		return nil
 	}
@@ -1035,13 +1160,19 @@ func (m *Manager) attachLocked(entry persistedEntry) error {
 			entry.IfIndex,
 		)
 	}
+	out, in := m.objects.EgressProgram, m.objects.IngressProgram
+	// The program pair is fixed for this endpoint. The policy map enables
+	// proxy delivery only while at least one rule requires it.
+	if m.steering != nil {
+		out, in = m.objects.ManagedOut, m.objects.ManagedIn
+	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle,
-		"sd_acl_out", m.objects.EgressProgram); err != nil {
+		"sd_acl_out", out); err != nil {
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
 	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_EGRESS, egressHandle,
-		"sd_acl_in", m.objects.IngressProgram); err != nil {
+		"sd_acl_in", in); err != nil {
 		_ = m.detachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle, "sd_acl_out")
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
@@ -1109,7 +1240,7 @@ func (m *Manager) detachOneLocked(link netlink.Link, parent uint32, handle uint1
 		if !ok || filter.Handle != wantedHandle || filter.Name != name || filter.Priority != filterPriority {
 			continue
 		}
-		if err := netlink.FilterDel(filter); err != nil && !errors.Is(err, unix.ENOENT) {
+		if err := m.deleteFilter(filter); err != nil && !errors.Is(err, unix.ENOENT) {
 			return err
 		}
 	}
@@ -1394,7 +1525,62 @@ func deduplicateDomainGrants(grants []persistedDomainGrant) []persistedDomainGra
 	return out
 }
 
+// A renewal must preserve every effective rule, including other names sharing
+// an IP. Zero marks a gap (the previous grant expired) or a material change.
+func renewalDeadline(previous, next map[domainPolicyKey]domainPolicyValue) uint64 {
+	if len(previous) == 0 || len(previous) != len(next) {
+		return 0
+	}
+	deadline := ^uint64(0)
+	for key, old := range previous {
+		value, ok := next[key]
+		if !ok || value.RuleCount != old.RuleCount {
+			return 0
+		}
+		for i := range old.RuleCount {
+			a, b := old.Rules[i], value.Rules[i]
+			if a.ExpiresAt == 0 || b.ExpiresAt < a.ExpiresAt {
+				return 0
+			}
+			deadline = min(deadline, a.ExpiresAt)
+			a.ExpiresAt = b.ExpiresAt
+			if a != b {
+				return 0
+			}
+		}
+	}
+	return deadline
+}
+
+// Only extend live entries on an active, healthy endpoint. If an update fails
+// or races expiry, use the full barrier/cleanup path to reconcile all keys.
+func (m *Manager) renewDomainGrants(entry persistedEntry, previous, next map[domainPolicyKey]domainPolicyValue) bool {
+	deadline := renewalDeadline(previous, next)
+	if deadline == 0 {
+		return false
+	}
+	var active policyV3Value
+	if err := m.objects.Policies.Lookup(uint32(entry.IfIndex), &active); err != nil ||
+		active.Generation != entry.Generation || active.UpdateBarrier != 0 {
+		return false
+	}
+	now, err := monotonicNanoseconds()
+	if err != nil || now >= deadline {
+		return false
+	}
+	for key, value := range next {
+		if value != previous[key] {
+			if err := m.objects.DomainPolicies.Update(&key, &value, ebpf.UpdateExist); err != nil {
+				return false
+			}
+		}
+	}
+	now, err = monotonicNanoseconds()
+	return err == nil && now < deadline
+}
+
 func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) (returnErr error) {
+	next.tcpNames.observe(next.DomainGrants)
 	if m.iptables != nil {
 		return m.iptables.applyDomainGrants(previous, next)
 	}
@@ -1410,6 +1596,9 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) (return
 	nextValues, err := compileDomainPoliciesAt(next, wallNow, monotonicNow, false)
 	if err != nil {
 		return err
+	}
+	if m.renewDomainGrants(next, previousValues, nextValues) {
+		return nil
 	}
 	originalPolicy, err := m.beginDomainGrantUpdateLocked(next)
 	if err != nil {
@@ -1498,12 +1687,12 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) (return
 // staged under unused map keys and therefore needs no barrier. The barrier
 // prevents packets from racing domain-map replacement and stale state removal,
 // especially for default-allow policies with domain DENY rules.
-func (m *Manager) beginDomainGrantUpdateLocked(entry persistedEntry) (*policyV2Value, error) {
+func (m *Manager) beginDomainGrantUpdateLocked(entry persistedEntry) (*policyV3Value, error) {
 	if entry.IfIndex == 0 || entry.Generation == 0 {
 		return nil, nil
 	}
 	key := uint32(entry.IfIndex)
-	var active policyV2Value
+	var active policyV3Value
 	if err := m.objects.Policies.Lookup(&key, &active); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return nil, nil
@@ -1530,8 +1719,14 @@ func (m *Manager) beginDomainGrantUpdateLocked(entry persistedEntry) (*policyV2V
 	return &active, nil
 }
 
-func (m *Manager) endDomainGrantUpdateLocked(ifindex int, original policyV2Value) error {
+func (m *Manager) endDomainGrantUpdateLocked(ifindex int, original policyV3Value) error {
 	key := uint32(ifindex)
+	if original.DNSEpoch != 0 {
+		original.DNSEpoch++
+		if original.DNSEpoch == 0 {
+			original.DNSEpoch = 1
+		}
+	}
 	if err := m.objects.Policies.Update(&key, &original, ebpf.UpdateExist); err != nil {
 		return fmt.Errorf("restore active policy after derived-domain update: %w", err)
 	}
@@ -1607,6 +1802,9 @@ func compileDomainPoliciesAt(
 				Action:           rule.Action,
 				Protocol:         rule.Protocol,
 			}
+			if rule.Proxy {
+				value.Rules[value.RuleCount].Proxy = 1
+			}
 			value.RuleCount++
 		}
 		values[domainPolicyKey{Generation: entry.Generation, IfIndex: uint32(entry.IfIndex), PeerIP: peer}] = value
@@ -1632,46 +1830,26 @@ func (m *Manager) deleteConnectionsForPeersLocked(ifindex int, generation uint64
 	if len(peers) == 0 || ifindex == 0 {
 		return nil
 	}
-	iterator := m.objects.Connections.Iterate()
-	var key connectionKey
-	var connectionState connectionValue
-	var errs []error
-	for iterator.Next(&key, &connectionState) {
-		if key.IfIndex != uint32(ifindex) || key.Generation != generation {
-			continue
+	connections := deleteMatching(m.objects.Connections, func(k *connectionKey, v *connectionValue) bool {
+		// Selective TCP keeps its path until a policy change or a new SYN.
+		if k.IfIndex != uint32(ifindex) || k.Generation != generation || v.Path != 0 {
+			return false
 		}
-		if _, changed := peers[key.PeerIP]; !changed {
-			continue
+		_, changed := peers[k.PeerIP]
+		return changed
+	})
+	fragments := deleteMatching(m.objects.Fragments, func(k *fragmentKey, v *fragmentValue) bool {
+		if k.IfIndex != uint32(ifindex) || k.Generation != generation {
+			return false
 		}
-		candidate := key
-		if err := m.objects.Connections.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
+		if k.Protocol == unix.IPPROTO_TCP && v.DNSEpoch != 0 {
+			return false // Same lifetime as the selective TCP path, bounded by fragment timeout.
 		}
-	}
-	if err := iterator.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	fragments := m.objects.Fragments.Iterate()
-	var fragment fragmentKey
-	var fragmentState uint64
-	for fragments.Next(&fragment, &fragmentState) {
-		if fragment.IfIndex != uint32(ifindex) || fragment.Generation != generation {
-			continue
-		}
-		_, sourceChanged := peers[fragment.SourceIP]
-		_, destinationChanged := peers[fragment.DestinationIP]
-		if !sourceChanged && !destinationChanged {
-			continue
-		}
-		candidate := fragment
-		if err := m.objects.Fragments.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := fragments.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+		_, sourceChanged := peers[k.SourceIP]
+		_, destinationChanged := peers[k.DestinationIP]
+		return sourceChanged || destinationChanged
+	})
+	return errors.Join(connections, fragments)
 }
 
 func (m *Manager) Close() error {
@@ -1709,9 +1887,14 @@ func (m *Manager) Close() error {
 	// a running sandbox must remain fail-closed until the next daemon restores
 	// and reconciles its policy.
 	if len(m.entries) == 0 {
+		if m.steering != nil {
+			errs = append(errs, m.steering.close())
+		}
 		for _, name := range []string{
-			"POLICY_MAP", "RULE_MAP", "POLICY_V2_MAP", "DOMAIN_V2_MAP",
-			"CONNECTION_MAP", "CONN_V2_MAP", "FRAGMENT_MAP", "CONFIG_MAP",
+			"POLICY_MAP", "RULE_MAP", "CONNECTION_MAP",
+			"POLICY_V2_MAP", "DOMAIN_V2_MAP", "CONN_V2_MAP",
+			"POLICY_V3_MAP", "DOMAIN_V3_MAP", "CONN_V3_MAP",
+			"FRAGMENT_MAP", "FRAGMENT_V3_MAP", "CONFIG_MAP",
 		} {
 			if err := os.Remove(filepath.Join(pinRoot, name)); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, err)

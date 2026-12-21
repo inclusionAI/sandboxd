@@ -616,6 +616,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 			runtimes = append(runtimes, info)
 			continue
 		}
+		info.SelectiveEgressV1 = runtimeClass == config.RuntimeNameRunsc && !h.runscACLRecoveryPending.Load() && h.aclMgr.SelectiveReady()
 		if _, ok := handler.(svc.CheckpointHandler); ok {
 			info.SupportsCheckpointRestore = true
 		}
@@ -918,6 +919,17 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		return nil, fmt.Errorf("network configuration: %w", err)
 	}
 	cfg.NatBackend = natBackend
+	if cfg.SelectiveEgressPort != 0 {
+		if !cfg.EnableNetworkACL {
+			return nil, errors.New("selective_egress_port requires enable_network_acl")
+		}
+		if cfg.NatBackend != config.NatBackendBpfnat || cfg.SelectiveEgressPort == 53 {
+			return nil, errors.New("selective egress requires bpfnat and a non-DNS port")
+		}
+	}
+	if cfg.EnableNetworkACL && cfg.InterfaceCacheSize <= 0 {
+		return nil, errors.New("network ACL requires interface management")
+	}
 	if configurable, ok := networkmanager.NetworkManagers[natBackend].(networkmanager.ConfigurableNetworkManager); ok {
 		if err := configurable.Configure(networkmanager.BackendConfig{
 			Device:          cfg.BpfnatDevice,
@@ -1035,6 +1047,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 			_ = stateStore.Close()
 		}
 	}()
+	if !cfg.EnableNetworkACL {
+		if err := networkacl.CleanupDisabled(stateStore, networkmanager.BridgeName); err != nil {
+			return nil, fmt.Errorf("clean up disabled selective delivery: %w", err)
+		}
+	}
 	s := &sandboxService{
 		config:                            cfg,
 		store:                             stateStore,
@@ -1155,7 +1172,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		metrics.RecordResourceGauge("interface", float64(interfaceMgr.CacheSizeLimit()))
 		defer func() {
 			if retErr != nil {
-				_ = interfaceMgr.ShutDown()
+				retErr = errors.Join(retErr, interfaceMgr.AbortStartup())
 			}
 		}()
 	}
@@ -1164,10 +1181,10 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		logrus.Info("local DNAT forwarding enabled for callers sharing sandboxd's network namespace")
 	}
 	if cfg.EnableNetworkACL {
-		if interfaceMgr == nil {
-			return nil, errors.New("network ACL requires interface management")
-		}
 		s.aclMgr, err = networkacl.New(networkacl.Config{
+			TrustedLocalEndpoints:              s.trustedLocalEndpoints(),
+			SelectiveEgressPort:                cfg.SelectiveEgressPort,
+			BridgeName:                         networkmanager.BridgeName,
 			Backend:                            cfg.NatBackend,
 			BridgeIP:                           interfaceMgr.BridgeIp,
 			ResolverPath:                       cfg.ResolvConfPath,
@@ -1292,6 +1309,9 @@ func (h *sandboxService) SetNetworkPolicy(
 	current, err := h.sandboxManager.Get(request.SandboxID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
+	}
+	if policy.RequiresProxy() && (current.Metadata == nil || current.Metadata.RuntimeHandler != config.RuntimeNameRunsc) {
+		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "PROXY delivery requires runsc")
 	}
 	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
 		return nil, errord.ToGRPC(fmt.Errorf(
@@ -1469,6 +1489,10 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	if err != nil {
 		wrapped := errord.ToGRPC(fmt.Errorf("invalid network policy: %v: %w", err, errord.ErrInvalidArgument))
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, wrapped
+	}
+	if networkPolicy.RequiresProxy() && (startReq.Runtime != config.RuntimeNameRunsc || !h.aclMgr.SelectiveReady()) {
+		err := errors.New("selective_egress_v1 requires runsc and a ready node proxy")
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
 	}
 	if startReq.Runtime == config.RuntimeNameRunc && !networkPolicy.Empty() {
 		err := errors.New("network ACL is not supported by runtime runc")

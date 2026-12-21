@@ -31,6 +31,13 @@ func (h *sandboxService) dindAddress() string {
 	return net.JoinHostPort(h.interfaceMgr.BridgeIp.String(), "15272")
 }
 
+func (h *sandboxService) trustedLocalEndpoints() []string {
+	if h.config.SelectiveEgressPort != 0 && h.config.HasGuestPulls() {
+		return append(slices.Clone(h.config.TrustedLocalEndpoints), h.dindAddress())
+	}
+	return h.config.TrustedLocalEndpoints
+}
+
 func (h *sandboxService) startGuestPull() error {
 	if !h.config.HasGuestPulls() {
 		return nil

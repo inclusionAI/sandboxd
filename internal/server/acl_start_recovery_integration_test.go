@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -28,6 +29,41 @@ import (
 type aclStartCall struct {
 	config svc.StartConfig
 	finish chan error
+}
+
+func TestIntegrationACLRecoveryAfterInterfaceStartupAbort(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "leases.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	open := func() *networkmanager.InterfaceManager {
+		m, err := networkmanager.NewInterfaceManager(db, "10.251.0.1/16", 1, 1, config.NatBackendIptables)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, m.ShutDown()) })
+		return m
+	}
+	index := func(name string) int {
+		iface, err := net.InterfaceByName(name)
+		require.NoError(t, err)
+		return iface.Index
+	}
+	first := open()
+	lease, err := first.Allocate()
+	require.NoError(t, err)
+	resource, err := networkmanager.NewNetResource(lease)
+	require.NoError(t, err)
+	tap, bridge := index(resource.Interface.Name), index(networkmanager.BridgeName)
+	require.NoError(t, first.AbortStartup())
+	// Recover the active lease, then fail after interface initialization.
+	failed := open()
+	require.NoError(t, failed.AbortStartup())
+	retry := open()
+	require.Equal(t, tap, index(resource.Interface.Name))
+	require.Equal(t, bridge, index(networkmanager.BridgeName))
+	_, err = retry.Allocate()
+	require.Error(t, err, "the only TAP must still be leased")
+	require.NoError(t, retry.Recycle(lease))
+	_, err = retry.Allocate()
+	require.NoError(t, err)
 }
 
 type aclStartHandler struct {

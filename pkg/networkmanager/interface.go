@@ -91,11 +91,12 @@ type InterfaceManager struct {
 	// If it's true, manager should not exit.
 	storeMark atomic.Bool
 
-	stopCh        chan struct{}
-	runDoneCh     chan struct{}
-	storeDoneCh   chan struct{}
-	shutdownOnce  sync.Once
-	shutdownError error
+	stopCh          chan struct{}
+	runDoneCh       chan struct{}
+	storeDoneCh     chan struct{}
+	shutdownOnce    sync.Once
+	shutdownError   error
+	recoveredBridge bool
 }
 
 const defaultInterfaceSysctlRoot = "/proc/sys/net/ipv4/conf"
@@ -214,6 +215,16 @@ type storedInterfaceIDs struct {
 func (m *InterfaceManager) CacheSizeLimit() int { return m.cacheSize }
 
 func (m *InterfaceManager) ShutDown() error {
+	return m.stop(false)
+}
+
+// AbortStartup stops workers without tearing down a recovered network.
+// The next load reconciles the pool, including idle TAPs created during warmup.
+func (m *InterfaceManager) AbortStartup() error {
+	return m.stop(true)
+}
+
+func (m *InterfaceManager) stop(abort bool) error {
 	m.shutdownOnce.Do(func() {
 		// Wait for allocations and recycles that already entered the manager to
 		// finish before stopping the worker and taking the cleanup snapshot.
@@ -229,6 +240,9 @@ func (m *InterfaceManager) ShutDown() error {
 		}
 		if m.storeDoneCh != nil {
 			<-m.storeDoneCh
+		}
+		if abort && (m.recoveredBridge || m.usingInterfaces.Count() != 0) {
+			return
 		}
 		cleanupErr := m.cleanup()
 		m.usingInterfaces.Clear()
@@ -953,6 +967,9 @@ func NewInterfaceManager(
 	}
 
 	if err := initBridge(ipRange, natBackend); err != nil {
+		if bridgeFound || usingInterfaces.Count() != 0 {
+			return nil, err
+		}
 		if cleanErr := cleanBridge(ipRange, natBackend); cleanErr != nil {
 			logrus.Warnf("clean bridge after init failed: %v", cleanErr)
 		}
@@ -985,6 +1002,7 @@ func NewInterfaceManager(
 		interfaces:      util.New(""),
 		usingInterfaces: usingInterfaces,
 		bridgeLink:      bridgeLink,
+		recoveredBridge: bridgeFound,
 		natBackend:      natBackend,
 		sandboxRoot:     sandboxRoot,
 		mask:            mask,
@@ -998,7 +1016,7 @@ func NewInterfaceManager(
 		// Never tear down endpoints owned by running sandboxes merely because
 		// recovery or a schema migration failed. The operator must drain or fix
 		// those sandboxes before startup can continue.
-		if manager.usingInterfaces.Count() != 0 {
+		if bridgeFound || manager.usingInterfaces.Count() != 0 {
 			return nil, err
 		}
 		cleanupErr := errors.Join(manager.cleanup(), manager.cleanupNetworkInfrastructure())

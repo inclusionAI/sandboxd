@@ -93,7 +93,7 @@ SetNetworkPolicyRequest {
 }
 ```
 
-Sending no `network_policy` in `SetNetworkPolicyRequest` clears the current
+For schema v1/v2, sending no `network_policy` in `SetNetworkPolicyRequest` clears the current
 policy. It also removes the sandbox's ACL filters, returning it to the
 unrestricted fast path while preserving its registration for future updates.
 
@@ -127,13 +127,94 @@ iptables deployment must provide any required raw-L2 isolation separately.
 IPv4 header options and fragments are supported. With bpfnat, the first
 fragment records the ACL and NAT decision and later fragments reuse it; an
 out-of-order fragment with no recorded first fragment is dropped. A fragment
-authorization derived from DNS never outlives that DNS grant, including while
-sandboxd is restarting. Native netfilter supplies the equivalent fragment and
+authorization derived from DNS in ordinary ACL mode never outlives that DNS
+grant. Selective TCP follows the flow lifetime described below. Native netfilter supplies the equivalent fragment and
 connection tracking in iptables mode. Its policy hooks match the sandbox's
 assigned IPv4 address on both routed and bridged paths. Companion hooks bound
 to the physical bridge port drop packets whose source or destination address
 does not match that endpoint, so address spoofing cannot bypass the
 per-sandbox policy. v1 supports exact IP addresses, not CIDRs or port ranges.
+
+## Selective delivery (schema v2, opt-in)
+
+For runsc with IPv4, set `nat_backend = "bpfnat"`, `enable_network_acl = true` and `selective_egress_port = 15080` in the network plugin. Zero disables delivery. The node requires nftables (including bridge and IPv4 TPROXY), iproute2 with `ss --inet-sockopt`, and a trusted, separately deployed TCP listener on `0.0.0.0:15080` with `IP_TRANSPARENT` in the bridge namespace. Protect that listener from ordinary host and remote access. Reserve mark bits 24–26, routing table 31901, priorities 10901–10902 and both `sd_delivery` tables. Drain before changing the port, replacing the bridge or rolling back to an older daemon.
+
+At manager startup sandboxd installs two static nftables tables and policy routes once per node network namespace. There are no per-sandbox nftables sets. The normal ACL path still persists state and attaches/detaches the endpoint TC filters. Selective delivery adds only BPF map data to that path: TC marks packets, and the node rules match the sandbox bridge and reserved mark bits. Unmarked legacy traffic is left alone.
+
+Startup records ownership in the node store before changing routes. Keep this store across restarts. A retry reconciles interrupted installs. After draining, restart with port zero to remove owned routes and tables, even if one table is already missing. A node that never enabled delivery needs no additional tools. Startup failure preserves recovered leases, TAPs and the bridge for retry; the daemon's DNS proxy is unavailable while it is down.
+
+Removing the last PROXY rule does not transfer cached permissions into the ordinary ACL. While a proxy flow is tracked, its old packets cannot switch to DIRECT without a new SYN. Clearing a policy reports TC detach errors and attempts to restore the previous policy and filters; retry the clear after correcting the error.
+
+The node checks the transparent listener, bridge, rules and routing at startup and on a five-second timer. Admission only reads the cached result, so availability changes can take a probe interval plus probe time to appear. Even with a stale positive sample, a marked proxy flow must not fall back to direct delivery. Keep the host TC attachments and reserved marks under sandboxd control: a managed classifier drops traffic without an active policy, but if a host administrator removes the classifier itself, the static rules cannot distinguish unmarked traffic from legacy traffic.
+
+Use the existing schema v2. Without PROXY, the existing defaults, stateless mode, DNS-only policies and ordinary replacement semantics are unchanged. No per-sandbox enrollment is needed.
+
+Before sending PROXY in either `StartRequest.network_policy` or `SetNetworkPolicy`, call `ListAvailableRuntimes({})` on the target daemon and require `selective_egress_v1 = true` on its `runsc` entry. Refresh discovery on reconnect or node change. An older daemon may silently ignore the new field and interpret the rule as an ordinary ALLOW. If the capability is absent or false, do not send the policy or strip delivery. The new daemon rejects unsupported PROXY requests with `FAILED_PRECONDITION`. Removing the last PROXY remains possible if the listener is unavailable. Use a distinct sandbox ID for each run.
+
+Example network policy (protobuf text format):
+
+```textproto
+schema_version: 2
+traffic {
+  ingress_default_action: NETWORK_POLICY_ACTION_DENY
+  egress_default_action: NETWORK_POLICY_ACTION_DENY
+  rules {
+    action: NETWORK_POLICY_ACTION_ALLOW
+    direction: NETWORK_DIRECTION_EGRESS
+    protocol: NETWORK_PROTOCOL_TCP
+    peer { domain: "api.example.test" port_range { first: 443 last: 443 } }
+    delivery: PROXY
+  }
+  rules {
+    action: NETWORK_POLICY_ACTION_ALLOW
+    direction: NETWORK_DIRECTION_EGRESS
+    protocol: NETWORK_PROTOCOL_TCP
+    peer { domain: "cdn.example.test" port_range { first: 443 last: 443 } }
+    delivery: DIRECT
+  }
+}
+```
+
+PROXY requires stateful mode and accepts either egress default. Under default ALLOW, a caller may add a priority 1 ALLOW + PROXY for a fixed endpoint: every explicit DENY has at least this priority and wins a tie. Do not omit priority (zero normalizes to 100) or synthesize such an allowance under default DENY. Domain delivery only covers valid DNS observations; a new connection without an observation follows remaining rules or the default, possibly DIRECT. Use complete, stable IP coverage for mandatory proxying under default ALLOW. Selective mode still restricts bridge and local services as described below. Only outbound TCP ALLOW rules can specify delivery. PROXY requires a domain or CIDR and a peer port interval, without a local port constraint. The normal ACL priority and DENY tie-break apply first. Among matching rules for an allowed endpoint, any active PROXY requirement wins, even if a higher-priority DIRECT rule also matches. DIRECT (default) does not force a bypass. DNS authorization and TTLs stay local. Egress must separately validate the request and original destination, including ordinary domains sharing a proxied IP. Sandboxd performs no HTTP/TLS processing, credential injection or cross-connection binding.
+
+TC classifies outbound packets and replies separately. Proxy packets enter the bridge master's receive path directly so bridge netfilter cannot consume the transparent socket assignment early. PREROUTING selects the socket without rewriting the destination; only successful assignments receive the local route. A lower-priority prohibit rule blocks fallback to the main table. Selective mode blocks lateral bridge forwarding and arbitrary local services. Managed DNS remains local. Other IP protocols are not proxied.
+
+For node control services, configure `trusted_local_endpoints = ["10.88.0.1:19003"]` under `[plugin.network]`. Use exact node IPv4 addresses and TCP ports, not wildcards, DNS port 53 or the transparent listener. Drain before changing the list. When managed GuestPull is enabled, sandboxd automatically includes its bridge IPv4 address on TCP 15272 for both registry and snapshot requests. The list applies to the whole node, not a tenant: services must authenticate callers. It only admits ACL-authorized DIRECT packets from the bridge to those local sockets. A conflicting PROXY selection is dropped, not silently forwarded or converted to DIRECT. No extra ACL authorization or per-sandbox nftables operation is performed.
+
+A live policy replacement preserves the current selective TCP registration. On recovery, the existing cleanup pass retires the previous pinned TCP incarnation for that interface together with the old policy generation.
+
+For a live selective-to-selective TC update, sandboxd stages the changed selectors and their observed domain addresses, then publishes the new generation without blocking traffic for a connection-table walk. A SYN always uses the published policy. On the first subsequent packet of an established flow, TC keeps an unaffected decision or checks the new rules. A denial or a change of path requires a new connection. Natural DNS expiry alone does not revoke an established connection.
+
+The existing cleanup pass after publication records continuity for idle connections without writing back live TCP entries. If an idle flow spans several updates and continuity cannot be established (for example, after eviction), it must reconnect. Regranting access does not revive a revoked flow. The cleanup pass still contributes to the API latency as the node fills up; its duration is not an endpoint-wide traffic pause. This does not change the DNS refresh barrier or ordinary ACL handling.
+
+IPv4 TCP fragments use the existing fragment tracker in both directions. The first fragment must include the fixed TCP header and pass normal authorization. TC stores its delivery path (DIRECT, PROXY or reply), DNS epoch and deadline under the existing key: policy generation, endpoint ifindex, source and destination IPv4 addresses, IP ID, protocol and direction. Later fragments have no ports. They repeat the same marking and redirect decision without refreshing state. Linux reassembles proxy traffic before TPROXY socket selection; the proxy receives a TCP stream. Managed DNS remains local.
+
+The entry lasts at most 30 seconds. Missing first fragments, eviction, timeout and policy generation changes drop subsequent fragments. DNS updates do not split selective TCP datagrams across paths. TC does not queue out-of-order fragments or switch an in-flight datagram to DIRECT. Ordinary ACLs retain their existing fragment checks. The separate bpfnat NAT fragment map does not change.
+
+### Updating a policy
+
+`SetNetworkPolicy` takes the sandbox ID and a complete replacement policy. Success returns the original empty response. The caller must serialize updates for the same sandbox, including retries and changes of controller ownership. After a timeout, reconcile the latest desired policy rather than replaying an obsolete request. The local per-sandbox lock serializes execution, not business intent.
+
+To change an existing allowed endpoint from DIRECT to PROXY, submit the complete v2 policy with `delivery: PROXY` on that rule. To reverse it, omit delivery on the rule. When either policy contains PROXY, sandboxd re-evaluates the same sandbox's unexpired DNS observations under the new rules, without extending TTLs. Previously unobserved domains require a new DNS query. Ordinary replacements without PROXY on either side continue to clear learned grants.
+
+Example: revoke all external access. Keep a v2 traffic policy with both defaults DENY and no rules. Clearing the whole policy removes ACL enforcement; it is not a deny-all operation.
+
+```textproto
+sandbox_id: "sandbox-001"
+network_policy {
+  schema_version: 2
+  traffic {
+    ingress_default_action: NETWORK_POLICY_ACTION_DENY
+    egress_default_action: NETWORK_POLICY_ACTION_DENY
+  }
+}
+```
+
+The generation is internal to sandboxd. It scopes kernel state and can advance on recovery. Reapplying an identical active PROXY policy leaves it unchanged; ordinary replacements still advance it. Neither the request, the response nor `List` exposes a generation. Do not reuse a sandbox ID while stale writes can still arrive. Egress must acknowledge its own policy and revoke queued operations and sessions independently.
+
+For selective TCP, a new SYN uses the current ACL and unexpired DNS grants. DNS learning, rotation and expiry leave the path of an established connection intact, including a DIRECT connection that predates the DNS answer. During a live selective policy update, sandboxd preserves the previous decision if the rules affecting that tuple have not changed. A relevant change checks permission and path before traffic resumes. Revocation or a path change requires a new SYN. This packet filter cannot cancel work already accepted upstream.
+
+To distinguish unrelated domains on the same port, sandboxd remembers up to 4096 distinct name and address pairs for the live registration. This in-memory history only identifies potentially affected flows. It never authorizes a connection or renews a grant. Shared addresses can make multiple names relevant. If the bound is exceeded, any changed domain rule matching the direction and ports is treated as potentially relevant.
 
 ## DNS policy
 
@@ -167,7 +248,7 @@ IPv4 answers reached through its complete CNAME chain. Sandboxd installs
 generation-scoped address grants with the answer TTL, clamped to 1..3600
 seconds. Resolving that original name again with an A or ANY query atomically
 replaces its previous IPv4 grants; parallel AAAA and other non-IPv4 queries do
-not revoke them. Expiration or replacement also deletes connection state that
+not revoke them. Except for live selective TCP, expiration or replacement deletes connection state that
 depended on the changed grant. A query not covered by a domain traffic rule may
 still resolve when the DNS policy allows it, but its answer creates no packet
 authorization. A domain traffic rule activates the managed DNS path even when
@@ -198,9 +279,7 @@ The production bbolt store keeps one database handle and persists ACL entries as
 When runsc inventory is temporarily unavailable during service startup, its retained ACL owners are quarantined instead of aborting all-backend initialization. Their persisted policy, generation, endpoint state and interface leases remain owned, without activation or orphan cleanup. Healthy backends complete their normal strict ACL restore. Policy updates for a quarantined runsc owner return Unavailable until it has been verified. Runsc remains unadvertised and closed to new start/restore admission until the shared bounded inventory lane completes inventory, orphan cleanup and ACL recovery; a successful list alone is insufficient. Retry touches only the affected backend, so existing policies on healthy runtimes are not regenerated. A successful inventory that still reports live, absent or ambiguous state continues to require valid endpoint metadata and managed ACL state.
 
 Policy state is persisted in sandboxd's store. Rules for a new generation are
-staged before the dataplane switches to it. Policy replacement invalidates
-existing connection state immediately, so packets from a flow admitted by an
-old generation cannot retain access under the new policy. The iptables backend
+staged before the dataplane switches to it. Policy replacement invalidates the previous authorization immediately. Selective TCP keeps the original path but must pass the new generation's ACL before forwarding another packet. The iptables backend
 uses fail-closed, generation-scoped dispatcher chains and one sandboxd-owned
 connmark namespace (`0xa5c1xxxx`) for authorized stateful flows. One conntrack
 entry can cross two managed sandbox endpoints, so source and destination
@@ -211,19 +290,20 @@ replacement removes the affected sandbox's conntrack entries before the next
 generation becomes reachable.
 Both per-sandbox dispatchers remain on a drop barrier while a changed DNS grant
 and its dependent conntrack state are replaced.
-bpfnat keys connection and fragment state by policy generation and enables a
-per-policy drop barrier while derived domain maps and their dependent
-connection and fragment state are replaced. A failed update therefore remains
-closed instead of exposing an incomplete domain deny set.
+
+With bpfnat, renewing a still-valid DNS answer without changing any effective rule or shortening any deadline updates only the affected domain entries. It does not pause the endpoint or scan connection and fragment maps. This includes all rules sharing the same address. Renewal does not extend cached connection or fragment deadlines.
+
+Address changes, shorter TTL deadlines, expiry gaps and rule changes still use the per-policy drop barrier while derived domain entries and their dependent state are replaced. An existing barrier must be reconciled through this full path. If both update and rollback fail, the endpoint stays closed rather than exposing an incomplete domain deny set.
+
+With bpfnat, TC filters belong to the host endpoint, not to a policy generation. Registration with a policy attaches both directions. On a delivery-enabled node the same pair handles ordinary ACLs and PROXY, selected by map contents. Adding the first PROXY rule to an existing ACL or removing the last one changes only BPF maps in the dataplane, as do other nonempty replacements and their rollbacks. Persistence, rollback and internal generation handling still apply. The node rules and TC programs are not reinstalled. Switching between ordinary and selective TCP state can require clients to reconnect. A deny-all traffic policy keeps the filters. As before, clearing the entire ACL detaches them; installing the first ACL on a previously unrestricted endpoint attaches them.
 
 With bpfnat, eBPF maps are pinned under
 `/sys/fs/bpf/sandboxd/networkacl`, and TC keeps program references across an
 unexpected sandboxd exit. On restart, sandboxd reopens the maps, reconciles
 each active sandbox with its current host endpoint, and replaces the filters.
-ACL v2 uses a versioned connection-state map because its values include a DNS
-authorization deadline. Upgrading from v1 therefore reevaluates active flows
-instead of trying to open an incompatible pinned connection map; persisted v1
-policies themselves remain supported.
+Map ABI versions are independent of the public policy schema. The four V3 pins (`POLICY_V3_MAP`, `DOMAIN_V3_MAP`, `CONN_V3_MAP`, `FRAGMENT_V3_MAP`) replace the old set. The fragment key stays 24 bytes; the value grows from 8 to 16 bytes, so the new classifier cannot reuse the old `FRAGMENT_MAP` pin. The V3 policy layout (`policy_v3_value` / `policyV3Value`) reserves four bytes at offset 28, followed by the TCP incarnation at 32 and rules at 40. Policy and connection values grew; domain rules use one previously reserved byte for proxy delivery. Even though domain values are the same size, a separate pin keeps old and new classifiers from sharing rules with different semantics.
+
+On upgrade the old TC programs retain their V2 maps while sandboxd rebuilds policy and unexpired DNS grants from persisted v1/v2 state in a fresh generation. It then replaces the endpoint filters. Old connection and fragment entries are not copied into V3. A datagram spanning the handoff may need retransmission. Budget for both sets of pins until the ACL manager closes with no remaining entries and unpins them. Active TCP sessions may need to reconnect during daemon replacement. Selective TCP keys use the registration incarnation; values hold the policy generation, DNS epoch, path, idle and authorization deadlines.
 The iptables backend rebuilds its per-sandbox chains from the same persisted
 policy before making them active. Both paths avoid a fail-open recovery
 window.
@@ -243,6 +323,8 @@ if destruction also fails, the lease remains quarantined and cannot be
 allocated to another sandbox.
 
 ## Verification
+
+`TestSelectiveFragments` routes a 1,100-byte TCP echo over a 600-byte MTU hop before TC. It checks complete payloads, the original destination at the transparent listener, and both DIRECT and PROXY entries in the fragment map. `TestSelectiveCache` checks the classifier on first and later fragments, including replies and expiration. `TestIntegrationUpgradeV2PinsToV3` checks coexistence, isolation and cleanup of old and new pins.
 
 Unit tests run with the normal test suite. The privileged ACL target runs the
 same backend-neutral conformance scenarios through iptables and bpfnat in

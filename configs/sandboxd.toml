@@ -30,6 +30,9 @@ enable_local_dnat = false
 # resolv.conf files and listens on sandbox0 TCP/UDP port 53. Drain the node
 # before changing this from false to true.
 enable_network_acl = false
+# Optional runsc IPv4 TCP delivery. Requires bpfnat, network ACL and a
+# trusted IP_TRANSPARENT listener in the bridge namespace. Zero disables.
+selective_egress_port = 0
 # Bound in-flight UDP requests and TCP connections before allocating handler
 # goroutines or upstream sockets. A zero value uses these defaults.
 dns_proxy_concurrency_limit = 256
