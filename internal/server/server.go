@@ -923,8 +923,8 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		if !cfg.EnableNetworkACL {
 			return nil, errors.New("selective_egress_port requires enable_network_acl")
 		}
-		if cfg.NatBackend != config.NatBackendBpfnat || cfg.SelectiveEgressPort == 53 {
-			return nil, errors.New("selective egress requires bpfnat and a non-DNS port")
+		if cfg.SelectiveEgressPort == 53 {
+			return nil, errors.New("selective egress requires a non-DNS port")
 		}
 	}
 	if cfg.EnableNetworkACL && cfg.InterfaceCacheSize <= 0 {

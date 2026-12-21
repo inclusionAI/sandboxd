@@ -5,6 +5,7 @@ package networkacl
 
 import (
 	"fmt"
+	"net"
 	"reflect"
 	"time"
 
@@ -15,7 +16,7 @@ func (m *Manager) SelectiveReady() bool {
 	return m != nil && m.steering != nil && m.steering.healthy.Load()
 }
 
-// Only skip a repeated PROXY update when its policy is still active in TC.
+// Only skip a repeated PROXY update when its policy is still active.
 // Ordinary ACL replacements always follow the original update path.
 func (m *Manager) unchangedProxyPolicy(old persistedEntry, next Policy) (bool, error) {
 	if !next.RequiresProxy() {
@@ -26,6 +27,19 @@ func (m *Manager) unchangedProxyPolicy(old persistedEntry, next Policy) (bool, e
 	}
 	if !reflect.DeepEqual(old.Policy, next) {
 		return false, nil
+	}
+	if m.iptables != nil {
+		se, si, ge, gi := iptablesChainNames(net.ParseIP(old.IP), old.Generation)
+		for chain, target := range map[string]string{se: ge, si: gi} {
+			ok, err := m.iptables.stableIsCanonical(chain, target)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, errord.ErrUnavailable
+			}
+		}
+		return true, nil
 	}
 	key := uint32(old.IfIndex)
 	var active policyV3Value

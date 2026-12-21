@@ -97,8 +97,8 @@ func TestDeliverySchema(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, empty.RequiresProxy())
 	require.False(t, empty.Empty())
-	_, err = New(Config{Backend: aclBackendIPTables, BridgeIP: net.IPv4(10, 0, 0, 1), SelectiveEgressPort: 18080})
-	require.ErrorContains(t, err, "requires bpfnat")
+	_, err = New(Config{Backend: aclBackendIPTables, DisableProxy: true, BridgeIP: net.IPv4(10, 0, 0, 1), SelectiveEgressPort: 18080})
+	require.ErrorContains(t, err, "DNS proxy")
 }
 
 func TestSelectiveTCPPolicyDelta(t *testing.T) {

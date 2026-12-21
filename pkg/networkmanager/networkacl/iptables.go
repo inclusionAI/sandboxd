@@ -77,6 +77,7 @@ var newACLIP6TablesClient = func() (iptablesClient, error) {
 }
 
 type iptablesBackend struct {
+	steering             *steering
 	batch                *filterBatch
 	client               iptablesClient
 	ipv6Client           iptablesClient
@@ -518,6 +519,9 @@ func (b *iptablesBackend) apply(old, next persistedEntry) error {
 		// All paths owned by this endpoint now hit a drop dispatcher. Remove
 		// state created before the hooks were complete, then atomically expose
 		// each direction's prepared generation.
+		if err := b.syncDelivery(ip, next); err != nil {
+			return err
+		}
 		if err := b.deleteConntrack(ip); err != nil {
 			return err
 		}
@@ -545,7 +549,10 @@ func (b *iptablesBackend) apply(old, next persistedEntry) error {
 	if err := b.replaceStable(stableIngress, dropBarrierChain); err != nil {
 		return err
 	}
-	if err := b.deleteConntrack(ip); err != nil {
+	if err := b.syncDelivery(ip, next); err != nil {
+		return err
+	}
+	if err := b.replaceConnections(ip, old, next); err != nil {
 		return err
 	}
 	if err := b.activateStable(stableEgress, nextEgress); err != nil {
@@ -615,6 +622,9 @@ func (b *iptablesBackend) rollback(old, attempted persistedEntry) error {
 	}
 	if err := b.installGeneration(oldIngress, old.Policy, directionIngress, old.Generation, ip); err != nil {
 		return fmt.Errorf("restore ingress network ACL generation: %w", err)
+	}
+	if err := b.syncDelivery(ip, old); err != nil {
+		return err
 	}
 	if err := b.deleteConntrack(ip); err != nil {
 		return fmt.Errorf("delete connection state during network ACL rollback: %w", err)
@@ -708,6 +718,17 @@ func (b *iptablesBackend) compileRulesForSandbox(
 	originalRole, replyRole := aclConnectionRoles(direction)
 	originalMark := aclConnectionMarkSpec(originalRole)
 	replyMark := aclConnectionMarkSpec(replyRole)
+	selective := policy.RequiresProxy()
+	if b.steering != nil && !selective {
+		retired := aclConnectionMarkSpec(aclConnectionSourceBit | proxyBit)
+		rules = append(rules, []string{"-p", "tcp", "!", "--syn", "-m", "connmark", "--mark", retired, "-j", "DROP"})
+	}
+	if selective && direction == directionEgress {
+		// Missing selector or an unclaimed proxy packet must never use a
+		// broad DIRECT allowance, even if the destination is local.
+		rules = append(rules, []string{"-m", "mark", "--mark", "0/0x07000000", "-j", "DROP"},
+			[]string{"-m", "mark", "--mark", proxyMark, "-j", "DROP"})
+	}
 	if policy.NeedsDNSProxy() {
 		for _, protocol := range []string{"tcp", "udp"} {
 			if direction == directionEgress {
@@ -741,6 +762,9 @@ func (b *iptablesBackend) compileRulesForSandbox(
 			},
 		)
 	}
+	if selective {
+		rules = append(rules, []string{"-p", "tcp", "!", "--syn", "-j", "DROP"})
+	}
 	type indexedRule struct {
 		index int
 		rule  TrafficRule
@@ -760,48 +784,10 @@ func (b *iptablesBackend) compileRulesForSandbox(
 		if !containsDirection(rule.Directions, direction) {
 			continue
 		}
-		compiled := make([]string, 0, 14)
-		protocol := protocolName(rule.Protocol)
-		if protocol != "" {
-			compiled = append(compiled, "-p", protocol)
+		if rule.PeerDomain != "" && (sandboxIP == nil || direction != directionEgress) {
+			continue
 		}
-		if rule.PeerDomain != "" {
-			if sandboxIP == nil || direction != directionEgress {
-				continue
-			}
-			compiled = append(compiled, "-m", "set", "--match-set",
-				domainSetName(sandboxIP, generation, indexed.index, false), "dst")
-		} else if !rule.PeerAny {
-			peerFlag := "-d"
-			if direction == directionIngress {
-				peerFlag = "-s"
-			}
-			prefix := rule.PeerPrefix
-			if prefix == 0 && policy.SchemaVersion != networkPolicySchemaV2 {
-				prefix = 32
-			}
-			peerNetwork := net.IP(rule.PeerIP[:]).String()
-			if prefix != 32 {
-				peerNetwork = (&net.IPNet{IP: net.IP(rule.PeerIP[:]), Mask: net.CIDRMask(int(prefix), 32)}).String()
-			}
-			compiled = append(compiled, peerFlag, peerNetwork)
-		}
-		peerFirst, peerLast := rule.PeerPorts()
-		if peerFirst != 0 {
-			portFlag := "--dport"
-			if direction == directionIngress {
-				portFlag = "--sport"
-			}
-			compiled = append(compiled, portFlag, iptablesPortRange(peerFirst, peerLast))
-		}
-		sandboxFirst, sandboxLast := rule.SandboxPorts()
-		if sandboxFirst != 0 {
-			portFlag := "--sport"
-			if direction == directionIngress {
-				portFlag = "--dport"
-			}
-			compiled = append(compiled, portFlag, iptablesPortRange(sandboxFirst, sandboxLast))
-		}
+		compiled := iptablesMatch(policy, indexed.index, direction, generation, sandboxIP)
 		if rule.Action == actionDeny {
 			compiled = append(compiled, "-j", "DROP")
 		} else if stateful {
@@ -934,7 +920,7 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) error
 	if err := b.swapPreparedDomainGrantSets(ip, next.Generation, prepared); err != nil {
 		return err
 	}
-	if err := b.deleteConntrackPeers(ip, changed); err != nil {
+	if err := b.deleteConntrackPeers(ip, changed, next.Policy.RequiresProxy()); err != nil {
 		// Keep both dispatchers on the drop barrier. The caller retries by
 		// applying the previous grant set; traffic must not use stale
 		// conntrack state in between those attempts.
@@ -1108,7 +1094,7 @@ func changedIPSetPeers(previous, next persistedEntry) map[string]struct{} {
 	return changed
 }
 
-func (b *iptablesBackend) deleteConntrackPeers(sandboxIP net.IP, peers map[string]struct{}) error {
+func (b *iptablesBackend) deleteConntrackPeers(sandboxIP net.IP, peers map[string]struct{}, keepTCP bool) error {
 	normalizedPeers := make(map[string]struct{}, len(peers))
 	for peerText := range peers {
 		peer := net.ParseIP(peerText).To4()
@@ -1122,18 +1108,19 @@ func (b *iptablesBackend) deleteConntrackPeers(sandboxIP net.IP, peers map[strin
 	_, err := netlink.ConntrackDeleteFilter(
 		netlink.ConntrackTable,
 		netlink.InetFamily(unix.AF_INET),
-		domainPeerConntrackFilter{sandboxIP: sandboxIP.To4(), peers: normalizedPeers},
+		domainPeerConntrackFilter{keepTCP: keepTCP, sandboxIP: sandboxIP.To4(), peers: normalizedPeers},
 	)
 	return err
 }
 
 type domainPeerConntrackFilter struct {
+	keepTCP   bool
 	sandboxIP net.IP
 	peers     map[string]struct{}
 }
 
 func (f domainPeerConntrackFilter) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
-	if flow == nil {
+	if flow == nil || (f.keepTCP && flow.Forward.Protocol == unix.IPPROTO_TCP) {
 		return false
 	}
 	return domainPeerTupleMatches(
@@ -1442,6 +1429,9 @@ func (b *iptablesBackend) cleanup(entry persistedEntry) error {
 	if egressErr != nil || ingressErr != nil {
 		return errors.Join(egressErr, ingressErr)
 	}
+	if err := b.syncDelivery(ip, persistedEntry{HostVeth: entry.HostVeth}); err != nil {
+		return err
+	}
 	if err := b.deleteConntrack(ip); err != nil {
 		return err
 	}
@@ -1551,4 +1541,48 @@ func (f endpointConntrackFilter) MatchConntrackFlow(flow *netlink.ConntrackFlow)
 func endpointTupleMatches(endpoint, forwardSource, forwardDestination, reverseSource, reverseDestination net.IP) bool {
 	return forwardSource.Equal(endpoint) || forwardDestination.Equal(endpoint) ||
 		reverseSource.Equal(endpoint) || reverseDestination.Equal(endpoint)
+}
+
+func iptablesMatch(policy Policy, index int, direction uint8, generation uint64, sandboxIP net.IP) []string {
+	rule := policy.Traffic.Rules[index]
+	compiled := make([]string, 0, 14)
+	protocol := protocolName(rule.Protocol)
+	if protocol != "" {
+		compiled = append(compiled, "-p", protocol)
+	}
+	if rule.PeerDomain != "" {
+		compiled = append(compiled, "-m", "set", "--match-set",
+			domainSetName(sandboxIP, generation, index, false), "dst")
+	} else if !rule.PeerAny {
+		peerFlag := "-d"
+		if direction == directionIngress {
+			peerFlag = "-s"
+		}
+		prefix := rule.PeerPrefix
+		if prefix == 0 && policy.SchemaVersion != networkPolicySchemaV2 {
+			prefix = 32
+		}
+		peerNetwork := net.IP(rule.PeerIP[:]).String()
+		if prefix != 32 {
+			peerNetwork = (&net.IPNet{IP: net.IP(rule.PeerIP[:]), Mask: net.CIDRMask(int(prefix), 32)}).String()
+		}
+		compiled = append(compiled, peerFlag, peerNetwork)
+	}
+	peerFirst, peerLast := rule.PeerPorts()
+	if peerFirst != 0 {
+		portFlag := "--dport"
+		if direction == directionIngress {
+			portFlag = "--sport"
+		}
+		compiled = append(compiled, portFlag, iptablesPortRange(peerFirst, peerLast))
+	}
+	sandboxFirst, sandboxLast := rule.SandboxPorts()
+	if sandboxFirst != 0 {
+		portFlag := "--sport"
+		if direction == directionIngress {
+			portFlag = "--dport"
+		}
+		compiled = append(compiled, portFlag, iptablesPortRange(sandboxFirst, sandboxLast))
+	}
+	return compiled
 }

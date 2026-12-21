@@ -59,10 +59,18 @@ func transparentEchoAt(t *testing.T, address string) (net.Listener, <-chan strin
 }
 
 func TestSelectiveSteeringRecovery(t *testing.T) {
+	testSteeringRecovery(t, false)
+}
+
+func TestIPTablesSelectiveSteeringRecovery(t *testing.T) {
+	testSteeringRecovery(t, true)
+}
+
+func testSteeringRecovery(t *testing.T, broute bool) {
 	topo := newACLConformanceTopology(t)
 	db := store.NewMockStore()
 	loop, _ := transparentEchoAt(t, "127.0.0.1:0")
-	s := &steering{db: db, bridge: topo.sandboxBridge, gateway: topo.gatewayIP.String(), port: uint16(loop.Addr().(*net.TCPAddr).Port)}
+	s := &steering{broute: broute, db: db, bridge: topo.sandboxBridge, gateway: topo.gatewayIP.String(), port: uint16(loop.Addr().(*net.TCPAddr).Port)}
 	require.NoError(t, s.install())
 	t.Cleanup(func() { _ = s.close() })
 	require.False(t, s.probe(), "loopback-only listener")
@@ -72,7 +80,7 @@ func TestSelectiveSteeringRecovery(t *testing.T) {
 
 	// Simulate loss of the daemon between route setup and the nft commit.
 	require.NoError(t, nft("delete table ip sd_delivery\ndelete table bridge sd_delivery\n"))
-	foreign := &steering{db: store.NewMockStore(), bridge: s.bridge, gateway: s.gateway, port: s.port}
+	foreign := &steering{broute: broute, db: store.NewMockStore(), bridge: s.bridge, gateway: s.gateway, port: s.port}
 	require.ErrorContains(t, foreign.install(), "already in use")
 	require.NoError(t, s.install())
 	require.True(t, s.probe())
@@ -98,6 +106,14 @@ func TestSelectiveSteeringRecovery(t *testing.T) {
 }
 
 func TestSelectiveLocalAndRestore(t *testing.T) {
+	testSelectiveLocalAndRestore(t, aclBackendBPFNAT)
+}
+
+func TestIPTablesSelectiveLocalAndRestore(t *testing.T) {
+	testSelectiveLocalAndRestore(t, aclBackendIPTables)
+}
+
+func testSelectiveLocalAndRestore(t *testing.T, backend string) {
 	topo := newACLConformanceTopology(t)
 	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18081")
 	startACLHelperServer(t, topo.peerSandboxNamespace, "tcp-server", ":19003")
@@ -105,7 +121,7 @@ func TestSelectiveLocalAndRestore(t *testing.T) {
 		startACLHelperServer(t, "", "tcp-server", topo.gatewayIP.String()+":"+port)
 	}
 	listener, hits := transparentEcho(t)
-	cfg := Config{BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, Store: store.NewMockStore(), SelectiveEgressPort: uint16(listener.Addr().(*net.TCPAddr).Port)}
+	cfg := Config{Backend: backend, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, Store: store.NewMockStore(), SelectiveEgressPort: uint16(listener.Addr().(*net.TCPAddr).Port)}
 	for _, invalid := range []string{"0.0.0.0:80", "[::1]:80", topo.remoteIP.String() + ":80", topo.gatewayIP.String() + ":0", listener.Addr().String()} {
 		_, err := localEndpoints([]string{invalid}, cfg.SelectiveEgressPort)
 		require.Error(t, err)
@@ -161,6 +177,15 @@ func TestSelectiveLocalAndRestore(t *testing.T) {
 	})
 	t.Run("restore retires TCP incarnation", func(t *testing.T) {
 		require.NoError(t, m.Register(binding, policy(actionAllow, target)))
+		if backend == aclBackendIPTables {
+			f.assertTCP(t, topo.remoteIP, 18080, true)
+			require.Len(t, hits, 1)
+			<-hits
+			f.restart(t)
+			f.assertTCP(t, topo.remoteIP, 18080, true)
+			require.Len(t, hits, 1)
+			return
+		}
 		link, err := net.InterfaceByName(binding.HostVeth)
 		require.NoError(t, err)
 		index := uint32(link.Index)
@@ -195,13 +220,21 @@ func TestSelectiveLocalAndRestore(t *testing.T) {
 }
 
 func TestSelectiveDelivery(t *testing.T) {
+	testSelectiveDelivery(t, aclBackendBPFNAT)
+}
+
+func TestIPTablesSelectiveDelivery(t *testing.T) {
+	testSelectiveDelivery(t, aclBackendIPTables)
+}
+
+func testSelectiveDelivery(t *testing.T, backend string) {
 	topo := newACLConformanceTopology(t)
 	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18080")
 	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18081")
 	listener, hits := transparentEcho(t)
 	resolver := t.TempDir() + "/resolv.conf"
 	require.NoError(t, os.WriteFile(resolver, []byte("nameserver 127.0.0.1\n"), 0600))
-	cfg := Config{BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, ResolverPath: resolver, Store: store.NewMockStore(), SelectiveEgressPort: uint16(listener.Addr().(*net.TCPAddr).Port)}
+	cfg := Config{Backend: backend, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, ResolverPath: resolver, Store: store.NewMockStore(), SelectiveEgressPort: uint16(listener.Addr().(*net.TCPAddr).Port)}
 	m, err := New(cfg)
 	require.NoError(t, err)
 	binding := Binding{SandboxID: "delivery", IP: topo.sandboxIP, HostVeth: topo.sandboxHostVeth}
@@ -221,16 +254,52 @@ func TestSelectiveDelivery(t *testing.T) {
 	direct.PeerPrefix = 32
 	proxy := TrafficRule{Action: actionAllow, Directions: []uint8{directionEgress}, Protocol: 6, PeerDomain: "api.test", PeerPortFirst: 18080, PeerPortLast: 18080, Proxy: true, Priority: 100}
 	p := Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionDeny, IngressDefaultAction: actionDeny, Rules: []TrafficRule{direct, proxy}}}
-	t.Run("loaded map", func(t *testing.T) {
-		checkLoadedUpdate(t, f, direct, hits)
-	})
-	t.Run("no node tools on sandbox lifecycle", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
-		require.NoError(t, m.Register(binding, p))
-		updated := Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionDeny, IngressDefaultAction: actionDeny}}
-		require.NoError(t, m.SetPolicy(binding.SandboxID, updated))
-		require.NoError(t, m.Remove(binding.SandboxID))
-	})
+	if backend == aclBackendBPFNAT {
+		t.Run("loaded map", func(t *testing.T) {
+			checkLoadedUpdate(t, f, direct, hits)
+		})
+		t.Run("no node tools on sandbox lifecycle", func(t *testing.T) {
+			t.Setenv("PATH", t.TempDir())
+			require.NoError(t, m.Register(binding, p))
+			updated := Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionDeny, IngressDefaultAction: actionDeny}}
+			require.NoError(t, m.SetPolicy(binding.SandboxID, updated))
+			require.NoError(t, m.Remove(binding.SandboxID))
+		})
+	}
+	if backend == aclBackendIPTables {
+		t.Run("rollback and IP reuse", func(t *testing.T) {
+			require.Nil(t, m.objects.Policies)
+			require.NoError(t, m.Register(binding, p))
+			grant := persistedDomainGrant{RuleIndex: 1, Question: "api.test", IP: topo.remoteIP.String(), ExpiresAt: time.Now().Add(time.Minute).UnixNano()}
+			f.setDomainGrants(t, []persistedDomainGrant{grant})
+			// Fail after removing the selector and both nft bindings.
+			m.iptables.deleteConntrackForIP = func(net.IP) error {
+				m.iptables.deleteConntrackForIP = nil
+				return unix.EIO
+			}
+			require.ErrorIs(t, m.SetPolicy(binding.SandboxID, Policy{}), unix.EIO)
+			f.assertTCP(t, topo.remoteIP, 18080, true)
+			require.Len(t, hits, 1)
+			<-hits
+			require.NoError(t, m.Remove(binding.SandboxID))
+			for _, family := range []string{"bridge", "ip"} {
+				set, err := runNetworkTool("", "nft", "list", "set", family, "sd_delivery", "endpoints")
+				require.NoError(t, err)
+				require.NotContains(t, set, binding.HostVeth)
+			}
+			pre, err := m.iptables.client.List(mangleTable, "PREROUTING")
+			require.NoError(t, err)
+			for _, line := range pre {
+				require.NotContains(t, line, binding.HostVeth)
+			}
+			reused := binding
+			reused.SandboxID = "reused"
+			require.NoError(t, m.Register(reused, p))
+			f.assertTCP(t, topo.remoteIP, 18080, true)
+			require.Empty(t, hits)
+			require.NoError(t, m.Remove(reused.SandboxID))
+		})
+	}
 	t.Run("default allow preserves direct and deny while steering one endpoint", func(t *testing.T) {
 		target := direct
 		target.Priority, target.Proxy = 1, true
@@ -254,6 +323,41 @@ func TestSelectiveDelivery(t *testing.T) {
 			require.Empty(t, hits)
 		}
 		require.NoError(t, m.Remove(binding.SandboxID))
+	})
+
+	t.Run("selective TCP lifetime", func(t *testing.T) {
+		require.NoError(t, m.Register(binding, p))
+		defer m.Remove(binding.SandboxID)
+		grant := persistedDomainGrant{RuleIndex: 1, Question: "api.test", IP: topo.remoteIP.String(), ExpiresAt: time.Now().Add(time.Minute).UnixNano()}
+		f.assertActiveTCP(t, func() { f.setDomainGrants(t, []persistedDomainGrant{grant}) }, true)
+		require.Empty(t, hits)
+		f.assertActiveTCP(t, func() {
+			require.Len(t, hits, 1)
+			<-hits
+			rotated := grant
+			rotated.IP = topo.remoteAliasIP.String()
+			f.setDomainGrants(t, []persistedDomainGrant{rotated})
+			f.setDomainGrants(t, nil)
+		}, true)
+		f.assertTCP(t, topo.remoteIP, 18080, true)
+		require.Empty(t, hits)
+		f.setDomainGrants(t, []persistedDomainGrant{grant})
+		f.assertActiveTCP(t, func() {
+			require.Len(t, hits, 1)
+			<-hits
+			revised := *p.Traffic
+			revised.Rules = []TrafficRule{proxy, direct}
+			f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &revised})
+		}, true)
+		f.assertActiveTCPInvalidated(t, func() {
+			require.Len(t, hits, 1)
+			<-hits
+			denied := direct
+			denied.Action = actionDeny
+			revised := *p.Traffic
+			revised.Rules = []TrafficRule{proxy, direct, denied}
+			f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &revised})
+		})
 	})
 	t.Run("unrelated ACL change across DNS expiry", func(t *testing.T) {
 		for _, viaProxy := range []bool{true, false} {
@@ -393,27 +497,29 @@ func TestSelectiveDelivery(t *testing.T) {
 			require.NoError(t, m.Remove(binding.SandboxID))
 		}
 	})
-	t.Run("partial detach restores ordinary ACL and permits retry", func(t *testing.T) {
-		ordinary := *p.Traffic
-		allow := direct
-		allow.PeerPortFirst, allow.PeerPortLast = 18081, 18081
-		ordinary.Rules = []TrafficRule{allow}
-		require.NoError(t, m.Register(binding, Policy{SchemaVersion: 2, Traffic: &ordinary}))
-		m.deleteFilter = func(filter netlink.Filter) error {
-			if filter.Attrs().Parent == netlink.HANDLE_MIN_EGRESS {
-				return unix.EBUSY
+	if backend == aclBackendBPFNAT {
+		t.Run("partial detach restores ordinary ACL and permits retry", func(t *testing.T) {
+			ordinary := *p.Traffic
+			allow := direct
+			allow.PeerPortFirst, allow.PeerPortLast = 18081, 18081
+			ordinary.Rules = []TrafficRule{allow}
+			require.NoError(t, m.Register(binding, Policy{SchemaVersion: 2, Traffic: &ordinary}))
+			m.deleteFilter = func(filter netlink.Filter) error {
+				if filter.Attrs().Parent == netlink.HANDLE_MIN_EGRESS {
+					return unix.EBUSY
+				}
+				return netlink.FilterDel(filter)
 			}
-			return netlink.FilterDel(filter)
-		}
-		err := m.SetPolicy(binding.SandboxID, Policy{})
-		m.deleteFilter = netlink.FilterDel
-		require.ErrorIs(t, err, unix.EBUSY)
-		f.assertTCP(t, topo.remoteIP, 18080, false)
-		f.assertTCP(t, topo.remoteIP, 18081, true)
-		require.NoError(t, m.SetPolicy(binding.SandboxID, Policy{}))
-		f.assertTCP(t, topo.remoteIP, 18080, true)
-		require.NoError(t, m.Remove(binding.SandboxID))
-	})
+			err := m.SetPolicy(binding.SandboxID, Policy{})
+			m.deleteFilter = netlink.FilterDel
+			require.ErrorIs(t, err, unix.EBUSY)
+			f.assertTCP(t, topo.remoteIP, 18080, false)
+			f.assertTCP(t, topo.remoteIP, 18081, true)
+			require.NoError(t, m.SetPolicy(binding.SandboxID, Policy{}))
+			f.assertTCP(t, topo.remoteIP, 18080, true)
+			require.NoError(t, m.Remove(binding.SandboxID))
+		})
+	}
 	noProxy := proxy
 	noProxy.Proxy = false
 	directOnly := p
@@ -421,8 +527,10 @@ func TestSelectiveDelivery(t *testing.T) {
 	require.NoError(t, m.Register(binding, directOnly))
 	// TC retains both programs. Close the FDs before the first PROXY rule:
 	// any attempt to replace either filter during an update must now fail.
-	for _, prog := range []*ebpf.Program{m.objects.ManagedOut, m.objects.ManagedIn, m.objects.EgressProgram, m.objects.IngressProgram} {
-		require.NoError(t, prog.Close())
+	if backend == aclBackendBPFNAT {
+		for _, prog := range []*ebpf.Program{m.objects.ManagedOut, m.objects.ManagedIn, m.objects.EgressProgram, m.objects.IngressProgram} {
+			require.NoError(t, prog.Close())
+		}
 	}
 	f.assertTCP(t, topo.remoteIP, 18080, true)
 	require.Empty(t, hits)
@@ -456,6 +564,15 @@ func TestSelectiveDelivery(t *testing.T) {
 	require.NoError(t, err)
 	checkGeneration := func(want uint64) {
 		t.Helper()
+		if backend == aclBackendIPTables {
+			se, si, ge, gi := iptablesChainNames(binding.IP, want)
+			for chain, target := range map[string]string{se: ge, si: gi} {
+				ok, err := m.iptables.stableIsCanonical(chain, target)
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			return
+		}
 		var active policyV3Value
 		require.NoError(t, m.objects.Policies.Lookup(uint32(endpoint.Index), &active))
 		require.Equal(t, want, active.Generation)
@@ -525,11 +642,19 @@ func fragmentClient(t *testing.T, topo *aclConformanceTopology) (string, net.IP)
 // A byte-for-byte echo and a matching fragment entry prove both reassembly
 // and the selected path (a normal MSS-limited TCP exchange is insufficient).
 func TestSelectiveFragments(t *testing.T) {
+	testSelectiveFragments(t, aclBackendBPFNAT)
+}
+
+func TestIPTablesSelectiveFragments(t *testing.T) {
+	testSelectiveFragments(t, aclBackendIPTables)
+}
+
+func testSelectiveFragments(t *testing.T, backend string) {
 	topo := newACLConformanceTopology(t)
 	client, ip := fragmentClient(t, topo)
 	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18081")
 	listener, hits := transparentEcho(t)
-	m, err := New(Config{BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, Store: store.NewMockStore(), SelectiveEgressPort: uint16(listener.Addr().(*net.TCPAddr).Port)})
+	m, err := New(Config{Backend: backend, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, Store: store.NewMockStore(), SelectiveEgressPort: uint16(listener.Addr().(*net.TCPAddr).Port)})
 	require.NoError(t, err)
 	defer m.Close()
 	binding := Binding{SandboxID: "fragments", IP: ip, HostVeth: topo.sandboxHostVeth}
@@ -546,6 +671,9 @@ func TestSelectiveFragments(t *testing.T) {
 	f.assertProbe(t, client, "tcp-probe", topo.remoteIP, 18080, 1100, true)
 	require.Len(t, hits, 1)
 	require.Equal(t, topo.remoteIP.String()+":18080", <-hits)
+	if backend == aclBackendIPTables {
+		return
+	}
 	paths := map[uint32]bool{}
 	var k fragmentKey
 	var v fragmentValue

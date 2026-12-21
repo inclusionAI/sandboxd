@@ -299,8 +299,8 @@ func New(config Config) (*Manager, error) {
 	if backend == "" {
 		backend = aclBackendBPFNAT
 	}
-	if config.SelectiveEgressPort != 0 && (backend != aclBackendBPFNAT || config.DisableAttach || config.DisableProxy) {
-		return nil, fmt.Errorf("selective egress requires bpfnat, TC and DNS proxy")
+	if config.SelectiveEgressPort != 0 && ((backend == aclBackendBPFNAT && config.DisableAttach) || config.DisableProxy) {
+		return nil, fmt.Errorf("selective egress requires an active ACL backend and DNS proxy")
 	}
 	var endpoints []netip.AddrPort
 	if config.SelectiveEgressPort != 0 {
@@ -341,6 +341,9 @@ func New(config Config) (*Manager, error) {
 			}
 		}
 	}()
+	if manager.iptables != nil && config.SelectiveEgressPort != 0 && manager.iptables.batch == nil {
+		return nil, fmt.Errorf("selective egress requires matching iptables save/restore tools")
+	}
 	if !config.DisableProxy {
 		globalLimit := config.DNSProxyConcurrencyLimit
 		if globalLimit == 0 {
@@ -369,7 +372,10 @@ func New(config Config) (*Manager, error) {
 		)
 	}
 	if config.SelectiveEgressPort != 0 {
-		manager.steering = &steering{db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		manager.steering = &steering{broute: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		if manager.iptables != nil {
+			manager.iptables.steering = manager.steering
+		}
 		if err := manager.steering.install(); err != nil {
 			if manager.dns != nil {
 				_ = manager.dns.close()
