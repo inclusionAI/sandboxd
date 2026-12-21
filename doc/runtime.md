@@ -110,7 +110,7 @@ When upgrading custom base specs or callers that previously relied on duplicate 
 
 ## Resolver sources
 
-Sandbox DNS has two modes: managed and direct. With network ACLs enabled, supported runtimes use managed DNS even when an individual sandbox has no policy. Runc uses direct DNS. When network ACLs are disabled, all runtimes use direct DNS.
+Sandbox DNS has two modes: managed and direct. With network ACLs enabled, runc uses direct DNS for an empty policy and managed DNS for a nonempty policy. Other supported runtimes use managed DNS even without a policy. See [runc resolver transitions](network-acl.md#per-sandbox-network-acl). When network ACLs are disabled, all runtimes use direct DNS.
 
 - Managed DNS: `plugin.runtime.resolv_conf_path` supplies the proxy's upstream nameservers and the search/domain/options retained in generated sandbox resolver files. Each sandbox queries the managed proxy on the bridge address.
 - Direct DNS: `plugin.runtime.direct_resolv_conf_path` optionally selects the resolver file injected into the sandbox. An empty value inherits `plugin.runtime.resolv_conf_path`, which defaults to `/etc/resolv.conf`. The direct override never changes managed DNS upstreams or generated resolver content.

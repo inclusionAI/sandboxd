@@ -839,7 +839,7 @@ run_network_acl_checks() {
     local runtime_name="$1"
     local log_slug="$2"
 
-    log "testing ${runtime_name} TAP network ACL updates"
+    log "testing ${runtime_name} network ACL updates"
     set_network_policy "${SANDBOX_ID}" deny-all
     if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -t 1 -qO- \
         "http://${GATEWAY_IP}:${HTTP_PORT}/health.txt" \
@@ -2181,6 +2181,10 @@ run_runc_checks() {
     assert_eq "${got}" "sandboxd-network-ok" "runc sandbox network"
     got="$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /etc/resolv.conf)"
     assert_eq "${got}" "$(cat "${CONFIG_DIR}/direct-resolv.conf")" "direct resolver on an ACL-enabled node"
+    assert_direct_resolver_query
+    run_network_acl_checks runc runc
+    got="$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /etc/resolv.conf)"
+    assert_eq "${got}" "$(cat "${CONFIG_DIR}/direct-resolv.conf")" "direct resolver after ACL clear"
     assert_direct_resolver_query
     sbox_cmd exec "${SANDBOX_ID}" /bin/test -c /dev/kvm
     local tty_status=0

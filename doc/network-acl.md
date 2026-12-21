@@ -16,7 +16,11 @@ dns_proxy_per_sandbox_concurrency_limit = 16
 
 Enabling it initializes the selected packet backend and a DNS proxy on `sandbox0:53`. For runtimes that support network ACLs, sandboxd manages each sandbox's `/etc/resolv.conf` so policies can be added later without restarting the sandbox. A sandbox with no policy has no ACL hooks and its traffic remains unrestricted. `SetNetworkPolicy` can install a policy at any time after that sandbox reaches the running state.
 
-Runc does not support network ACLs and is not registered with the DNS proxy, so it uses direct DNS even on an ACL-enabled node. When ACLs are disabled, all runtimes use direct DNS. These sandboxes use `plugin.runtime.direct_resolv_conf_path` when set, otherwise `plugin.runtime.resolv_conf_path`, unless an existing runtime or explicit mount owns the resolver destination. The direct override does not change the managed DNS proxy's upstream or generated resolver files. See [Resolver sources](runtime.md#resolver-sources) for precedence, namespace reachability, and update limitations.
+Runc retains its private network namespace and ephemeral veth. Both packet backends bind the host end, never the peer in the guest. With ACLs enabled the daemon registers the endpoint before launch even for an empty policy. Drain existing runc sandboxes before upgrading an ACL-enabled node, since earlier daemons did not register these owners.
+
+Without a policy runc still uses direct DNS. Sandboxd binds a private read-only copy of the direct resolver, switches its contents to managed DNS for a nonempty policy, and restores direct DNS on clear. A failed replacement rolls back the file. Startup reconciles the file with persisted ACL state. Applications that cache resolver settings may need to reload them. If a caller owns the resolver mount, direct DNS is retained and a subsequent nonempty policy is rejected.
+
+When ACLs are disabled, all runtimes use direct DNS. These sandboxes use `plugin.runtime.direct_resolv_conf_path` when set, otherwise `plugin.runtime.resolv_conf_path`, unless an existing runtime or explicit mount owns the resolver destination. The direct override does not change the managed DNS proxy's upstream or generated resolver files. See [Resolver sources](runtime.md#resolver-sources) for precedence, namespace reachability, and update limitations.
 
 Do not enable the feature while the node has existing sandboxes. Their stored
 ACL bindings do not exist yet, so sandboxd deliberately fails startup instead

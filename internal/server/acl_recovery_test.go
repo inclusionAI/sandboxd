@@ -290,3 +290,29 @@ func TestQuarantinedRunscPolicyUpdatesWaitForACLRecovery(t *testing.T) {
 	_, err = s.SetNetworkPolicy(context.Background(), &runtime.SetNetworkPolicyRequest{SandboxID: id})
 	require.Equal(t, codes.NotFound, status.Code(err), "after recovery the normal ACL manager path must resume")
 }
+
+func TestACLRecoveryUsesRuncHostVeth(t *testing.T) {
+	s := newTestService(t, map[string]svc.Handler{"runc": svc.NewFakeRuntimeHandler()})
+	defer s.sandboxManager.Stop()
+	const id = "runc-acl"
+	root := filepath.Join(s.config.RootDir, "containers", id)
+	require.NoError(t, os.MkdirAll(root, 0755))
+	endpoint := networkmanager.NetResource{
+		Interface: &net.Interface{Name: "pv.0a580114", Index: 20}, Ip: net.ParseIP("10.88.1.20"),
+		Lifecycle: networkmanager.InterfaceLifecycleEphemeral, EndpointType: networkmanager.EndpointTypeVeth,
+	}
+	data, err := json.Marshal(map[string]any{"linux": map[string]any{"cgroupsPath": ""}, "annotations": map[string]string{config.ResourceAnnotationKeyPrefix + config.ResourceNameInterface: endpoint.ToString()}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(root, config.SandboxSpecFile), data, 0600))
+	require.NoError(t, s.sandboxManager.StoreMetadata(id, &runtime.SandboxMetadata{ID: id, RuntimeHandler: config.RuntimeNameRunc}))
+	active, err := s.activeACLBindings()
+	require.NoError(t, err)
+	require.Equal(t, "hv.0a580114", active[id].HostVeth)
+	endpoint.Interface.Name = "pv.0a580115"
+	_, err = networkBinding(id, &endpoint)
+	require.ErrorContains(t, err, "inconsistent veth")
+	active, retained, err := s.collectACLBindings(nil, false, true)
+	require.NoError(t, err)
+	require.Empty(t, active)
+	require.True(t, retained[id])
+}

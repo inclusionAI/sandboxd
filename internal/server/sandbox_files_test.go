@@ -432,7 +432,7 @@ func TestValidateManagedResolverMounts(t *testing.T) {
 	}
 }
 
-func TestPrepareSandboxFilesWithoutNetworkACLOnACLNode(t *testing.T) {
+func TestRuncDirectResolverOnACLNode(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		baseMounts   []string
@@ -479,8 +479,7 @@ func TestPrepareSandboxFilesWithoutNetworkACLOnACLNode(t *testing.T) {
 					Source: &runtime.Mount_HostPath{HostPath: "/custom/resolver"},
 				}}
 			}
-			// Runc skips ACL registration even when the node has an ACL manager.
-			// It must not need a managed-DNS bridge or override an owned resolver.
+			// An empty policy must not require a bridge or override an owned resolver.
 			prepared, err := service.prepareSandboxFiles(
 				"sbox-runc",
 				svc.SandboxDefaults{Hostname: svc.DefaultSandboxHostname, MountDestinations: test.baseMounts},
@@ -489,15 +488,12 @@ func TestPrepareSandboxFilesWithoutNetworkACLOnACLNode(t *testing.T) {
 				mounts,
 				nil,
 				"",
-				sandboxHostsPolicy{},
+				sandboxHostsPolicy{runtime: config.RuntimeNameRunc},
 			)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer prepared.Rollback()
-			if _, err := os.Stat(filepath.Join(prepared.root, "resolv.conf")); !os.IsNotExist(err) {
-				t.Fatalf("unexpected managed resolver: %v", err)
-			}
 			if test.explicitPath != "" && prepared.Mounts()[0] != mounts[0] {
 				t.Fatalf("explicit mount changed: %+v", prepared.Mounts())
 			}
@@ -511,15 +507,52 @@ func TestPrepareSandboxFilesWithoutNetworkACLOnACLNode(t *testing.T) {
 				if len(injected) != 0 {
 					t.Fatalf("owned resolver was overridden: %+v", injected)
 				}
+				if _, err := service.syncRuncResolver("sbox-runc", true); err == nil {
+					t.Fatal("accepted a managed policy over a caller-owned resolver")
+				}
 				return
 			}
-			if len(injected) != 1 || injected[0].GetHostPath() != resolver ||
+			if len(injected) != 1 || injected[0].GetHostPath() != filepath.Join(prepared.root, "resolv.conf") ||
 				!reflect.DeepEqual(injected[0].GetOptions(), []string{"bind", "ro"}) {
 				t.Fatalf("direct resolver mount = %+v", injected)
 			}
 			got, err := os.ReadFile(injected[0].GetHostPath())
 			if err != nil || string(got) != content {
 				t.Fatalf("direct resolver = %q, %v", got, err)
+			}
+			if test.noBridge {
+				return
+			}
+			service.config.ResolvConfPath = resolver
+			before, err := os.Stat(injected[0].GetHostPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, managed := range []bool{true, false} {
+				undo, err := service.syncRuncResolver("sbox-runc", managed)
+				if err != nil || undo == nil {
+					t.Fatalf("switch managed=%v: %v", managed, err)
+				}
+				after, err := os.Stat(injected[0].GetHostPath())
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatal("resolver bind inode changed")
+				}
+				want := content
+				if managed {
+					want = strings.Replace(content, "192.0.2.53", "10.88.0.1", 1)
+				}
+				if data, err := os.ReadFile(injected[0].GetHostPath()); err != nil || string(data) != want {
+					t.Fatalf("managed=%v: %q, %v", managed, data, err)
+				}
+			}
+			undo, err := service.syncRuncResolver("sbox-runc", true)
+			if err != nil || undo == nil || undo() != nil {
+				t.Fatal("failed to roll back resolver")
+			}
+			for _, file := range []string{resolver, injected[0].GetHostPath()} {
+				if data, err := os.ReadFile(file); err != nil || string(data) != content {
+					t.Fatalf("expected original resolver at %s: %q, %v", file, data, err)
+				}
 			}
 		})
 	}
