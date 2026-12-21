@@ -96,7 +96,7 @@ func TestChunkDBCapacityIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr := &manager{ctx: context.Background(), root: cfg.Root, binPath: bin, chunkDBSize: size, daemons: map[string]*Daemon{}, recovered: map[string]bool{}}
+	mgr := &manager{maintenanceCtx: context.Background(), ctx: context.Background(), root: cfg.Root, binPath: bin, chunkDBSize: size, daemons: map[string]*Daemon{}, recovered: map[string]bool{}}
 	if err := mgr.prepare(cfg.OSSCfgPath, cfg.NydusCfgPath, cfg.OSSAuthsPath, cfg.RegistryAuthsPath); err != nil {
 		t.Fatal(err)
 	}
@@ -157,13 +157,18 @@ func TestChunkDBCapacityIntegration(t *testing.T) {
 
 func TestChunkDBMaintenance(t *testing.T) {
 	root := t.TempDir()
-	mgr := &manager{ctx: context.Background(), root: root, binPath: filepath.Join(root, "tool")}
+	mgr := &manager{maintenanceCtx: context.Background(), ctx: context.Background(), root: root, binPath: filepath.Join(root, "tool")}
 	const tool = `#!/bin/sh
 case "$1" in
   hang) exec sleep 30 ;;
   noisy) head -c 65536 /dev/zero ;;
-  stats-chunk) printf '{"storage":{"used_size_bytes":%s,"total_size_bytes":100}}' "$(cat "$3")" ;;
-  gc-chunk) echo 70 > "$3" ;;
+  stats-chunk) printf '{"storage":{"used_size_bytes":%s,"total_size_bytes":100},"chunks":{"trim_pending":%s}}' $(cat "$3") ;;
+  gc-chunk)
+    case "$(cat "$3")" in
+      "80 false") echo "77 true" > "$3"; exit 1 ;;
+      "77 true") echo "70 false" > "$3" ;;
+      *) exit 2 ;;
+    esac ;;
 esac
 `
 	if err := os.WriteFile(mgr.binPath, []byte(tool), 0700); err != nil {
@@ -176,13 +181,44 @@ esac
 		t.Fatalf("output length=%d, err=%v", len(out), err)
 	}
 	path := filepath.Join(root, "chunk_db")
-	if err := os.WriteFile(path, []byte("80"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("80 false"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := mgr.maintainChunkDB(); err != nil {
-		t.Fatal(err)
+	if err := mgr.maintainChunkDB(); err == nil {
+		t.Fatal("expected interrupted GC")
+	}
+	for range 2 {
+		if err := mgr.maintainChunkDB(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if stats, err := mgr.checkChunkDBStats(); err != nil || stats.Storage.UsedSizeBytes != 70 {
 		t.Fatalf("after cleanup: %v, %v", stats, err)
+	}
+}
+
+func TestStopChunkDBMaintenance(t *testing.T) {
+	root := t.TempDir()
+	mgr := &manager{ctx: context.Background(), root: root, binPath: filepath.Join(root, "tool")}
+	if err := os.WriteFile(mgr.binPath, []byte("#!/bin/sh\necho started >> \"$3\"\nexec sleep 30\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	mgr.startMaintenance(5 * time.Millisecond)
+	t.Cleanup(mgr.StopMaintenance)
+	log := filepath.Join(root, "chunk_db")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if stat, err := os.Stat(log); err == nil && stat.Size() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mgr.StopMaintenance()
+	time.Sleep(25 * time.Millisecond)
+	if data, err := os.ReadFile(log); err != nil || string(data) != "started\n" || time.Now().After(deadline) || mgr.ctx.Err() != nil {
+		t.Fatalf("unexpected shutdown: %q, %v", data, err)
 	}
 }

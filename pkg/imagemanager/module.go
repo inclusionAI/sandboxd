@@ -131,6 +131,13 @@ func NewModule(cfg Config) (*Module, error) {
 		return nil, fmt.Errorf("imagemanager: distillfs manager: %w", err)
 	}
 
+	initialized := false
+	defer func() {
+		if !initialized {
+			mgr.StopMaintenance()
+		}
+	}()
+
 	ociMgr, err := oci.NewManagerWithZeroRefTTL(cfg.Root, cfg.NydusTemplate, zeroRefTTL, sharedRegistryClient)
 	if err != nil {
 		return nil, fmt.Errorf("imagemanager: oci manager: %w", err)
@@ -171,6 +178,7 @@ func NewModule(cfg Config) (*Module, error) {
 	} else if cfg.ManagedPulls {
 		m.management = api.NewManagement(shared)
 	}
+	initialized = true
 	m.healthy.Store(true)
 	return m, nil
 }
@@ -224,6 +232,9 @@ func (m *Module) ReconcileRecoveredDaemons() error {
 func (m *Module) Stop() {
 	m.closedOnce.Do(func() {
 		m.healthy.Store(false)
+		if m.mgr != nil {
+			m.mgr.StopMaintenance()
+		}
 		if m.management != nil {
 			m.management.Close()
 		}

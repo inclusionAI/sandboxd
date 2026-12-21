@@ -63,12 +63,16 @@ type Manager interface {
 	ListDaemons() []DaemonInfo
 	SetDaemonReferenced(daemonID string, referenced bool)
 	ReconcileRecoveredDaemons() error
+	StopMaintenance()
 }
 
 type manager struct {
-	chunkDBSize string
-	mu          sync.RWMutex
-	ctx         context.Context
+	chunkDBSize       string
+	mu                sync.RWMutex
+	ctx               context.Context
+	maintenanceCtx    context.Context
+	cancelMaintenance context.CancelFunc
+	workers           sync.WaitGroup
 
 	binPath          string
 	root             string
@@ -101,6 +105,7 @@ type ChunkDBStats struct {
 	Chunks struct {
 		TotalCount      int64 `json:"total_count"`
 		IndexIncomplete bool  `json:"index_incomplete"`
+		TrimPending     bool  `json:"trim_pending"`
 	} `json:"chunks"`
 	Readers struct {
 		Current      int64 `json:"current"`
@@ -169,9 +174,20 @@ func NewManager(config *ManagerConfig) (Manager, error) {
 		return nil, fmt.Errorf("failed to load existed daemons: %w", err)
 	}
 	mgr.addExistingDaemonsToCgroup()
-	go mgr.gcWorker()
-	go mgr.chunkDBCleanupWorker()
+	mgr.startMaintenance(chunkDBInterval)
 	return mgr, nil
+}
+
+// Daemons can survive a module restart. Cancel only the background workers.
+func (mgr *manager) startMaintenance(interval time.Duration) {
+	mgr.maintenanceCtx, mgr.cancelMaintenance = context.WithCancel(mgr.ctx)
+	mgr.workers.Go(mgr.gcWorker)
+	mgr.workers.Go(func() { mgr.chunkDBCleanupWorker(interval) })
+}
+
+func (mgr *manager) StopMaintenance() {
+	mgr.cancelMaintenance()
+	mgr.workers.Wait()
 }
 
 func (mgr *manager) daemonList() []*Daemon {
@@ -757,7 +773,12 @@ func (mgr *manager) gcWorker() {
 	gcTicker := time.NewTicker(2 * time.Minute)
 	defer gcTicker.Stop()
 
-	for range gcTicker.C {
+	for {
+		select {
+		case <-mgr.maintenanceCtx.Done():
+			return
+		case <-gcTicker.C:
+		}
 		mgr.mu.RLock()
 		total := len(mgr.daemons)
 		recovering := mgr.recovered != nil
@@ -906,7 +927,7 @@ func (b *commandOutput) Write(p []byte) (int, error) {
 }
 
 func (mgr *manager) runChunkDB(command string, timeout time.Duration) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(mgr.ctx, timeout)
+	ctx, cancel := context.WithTimeout(mgr.maintenanceCtx, timeout)
 	defer cancel()
 	args := chunkDBArgs(command, filepath.Join(mgr.root, "chunk_db"), mgr.chunkDBSize)
 	cmd := exec.CommandContext(ctx, mgr.binPath, args...)
@@ -990,7 +1011,7 @@ func (mgr *manager) maintainChunkDB() error {
 	}
 	// Match distill-fs's 80% threshold without parsing rounded percentages.
 	s := before.Storage
-	if !before.Chunks.IndexIncomplete && s.UsedSizeBytes < s.TotalSizeBytes-s.TotalSizeBytes/5 {
+	if !before.Chunks.TrimPending && !before.Chunks.IndexIncomplete && s.UsedSizeBytes < s.TotalSizeBytes-s.TotalSizeBytes/5 {
 		logrus.Debugf("ChunkDB stats: %s", formatChunkDBStats(before))
 		return nil
 	}
@@ -1002,25 +1023,29 @@ func (mgr *manager) maintainChunkDB() error {
 	if err != nil {
 		return err
 	}
-	if after.Chunks.IndexIncomplete || (!before.Chunks.IndexIncomplete && after.Storage.UsedSizeBytes >= s.UsedSizeBytes) {
+	if after.Chunks.IndexIncomplete || after.Chunks.TrimPending {
+		logrus.Infof("ChunkDB maintenance pending, will resume next pass: %s", formatChunkDBStats(after))
+		return nil
+	}
+	if !before.Chunks.IndexIncomplete && !before.Chunks.TrimPending && after.Storage.UsedSizeBytes >= s.UsedSizeBytes {
 		return fmt.Errorf("ChunkDB GC made no net progress in %s: %s", time.Since(start), formatChunkDBStats(after))
 	}
 	logrus.Infof("ChunkDB GC completed in %s, before=%d bytes, after: %s", time.Since(start), s.UsedSizeBytes, formatChunkDBStats(after))
 	return nil
 }
 
-func (mgr *manager) chunkDBCleanupWorker() {
-	timer := time.NewTimer(chunkDBInterval)
+func (mgr *manager) chunkDBCleanupWorker(interval time.Duration) {
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
 		select {
-		case <-mgr.ctx.Done():
+		case <-mgr.maintenanceCtx.Done():
 			return
 		case <-timer.C:
-			if err := mgr.maintainChunkDB(); err != nil && mgr.ctx.Err() == nil {
-				logrus.Warnf("ChunkDB maintenance failed, retrying in %s: %v", chunkDBInterval, err)
+			if err := mgr.maintainChunkDB(); err != nil && mgr.maintenanceCtx.Err() == nil {
+				logrus.Warnf("ChunkDB maintenance failed, retrying in %s: %v", interval, err)
 			}
-			timer.Reset(chunkDBInterval)
+			timer.Reset(interval)
 		}
 	}
 }
