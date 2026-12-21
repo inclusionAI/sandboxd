@@ -6,6 +6,7 @@ package distillfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestChunkDBSizeValidation(t *testing.T) {
@@ -151,4 +153,36 @@ func TestChunkDBCapacityIntegration(t *testing.T) {
 	}
 	checkRead()
 	checkStats()
+}
+
+func TestChunkDBMaintenance(t *testing.T) {
+	root := t.TempDir()
+	mgr := &manager{ctx: context.Background(), root: root, binPath: filepath.Join(root, "tool")}
+	const tool = `#!/bin/sh
+case "$1" in
+  hang) exec sleep 30 ;;
+  noisy) head -c 65536 /dev/zero ;;
+  stats-chunk) printf '{"storage":{"used_size_bytes":%s,"total_size_bytes":100}}' "$(cat "$3")" ;;
+  gc-chunk) echo 70 > "$3" ;;
+esac
+`
+	if err := os.WriteFile(mgr.binPath, []byte(tool), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.runChunkDB("hang", 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected timeout, got %v", err)
+	}
+	if out, err := mgr.runChunkDB("noisy", time.Second); err != nil || len(out) != chunkDBOutputLimit {
+		t.Fatalf("output length=%d, err=%v", len(out), err)
+	}
+	path := filepath.Join(root, "chunk_db")
+	if err := os.WriteFile(path, []byte("80"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.maintainChunkDB(); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err := mgr.checkChunkDBStats(); err != nil || stats.Storage.UsedSizeBytes != 70 {
+		t.Fatalf("after cleanup: %v, %v", stats, err)
+	}
 }

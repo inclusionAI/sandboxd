@@ -15,7 +15,6 @@
 package distillfs
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -100,7 +99,8 @@ type ChunkDBStats struct {
 		OldestEpochSecs int64 `json:"oldest_epoch_secs"`
 	} `json:"access_time"`
 	Chunks struct {
-		TotalCount int64 `json:"total_count"`
+		TotalCount      int64 `json:"total_count"`
+		IndexIncomplete bool  `json:"index_incomplete"`
 	} `json:"chunks"`
 	Readers struct {
 		Current      int64 `json:"current"`
@@ -889,26 +889,52 @@ func (mgr *manager) ListDaemons() []DaemonInfo {
 	return infos
 }
 
-// checkChunkDBStats runs 'distill_fs stats-chunk' and returns the parsed stats
-func (mgr *manager) checkChunkDBStats() (*ChunkDBStats, error) {
-	chunkDBDir := filepath.Join(mgr.root, "chunk_db")
-	cmd := exec.Command(mgr.binPath, chunkDBArgs("stats-chunk", chunkDBDir, mgr.chunkDBSize)...)
+// Maintenance commands are serialized by the worker. Bound both the wait and
+// captured output so a wedged writer or repeated LMDB errors cannot exhaust it.
+const (
+	chunkDBInterval     = 30 * time.Second
+	chunkDBStatsTimeout = 10 * time.Second
+	chunkDBGCTimeout    = 3 * time.Minute
+	chunkDBOutputLimit  = 16 << 10
+)
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+type commandOutput []byte
 
+func (b *commandOutput) Write(p []byte) (int, error) {
+	*b = append(*b, p[:min(len(p), chunkDBOutputLimit-len(*b))]...)
+	return len(p), nil
+}
+
+func (mgr *manager) runChunkDB(command string, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(mgr.ctx, timeout)
+	defer cancel()
+	args := chunkDBArgs(command, filepath.Join(mgr.root, "chunk_db"), mgr.chunkDBSize)
+	cmd := exec.CommandContext(ctx, mgr.binPath, args...)
+	cmd.WaitDelay = time.Second
+	var stdout, stderr commandOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("failed to run stats-chunk: %w, stderr: %s", err, stripANSI(stderr.String()))
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return nil, fmt.Errorf("%s: %w, stderr: %s, stdout: %s", command, err, stripANSI(string(stderr)), stripANSI(string(stdout)))
 	}
+	return stdout, nil
+}
 
+func (mgr *manager) checkChunkDBStats() (*ChunkDBStats, error) {
+	out, err := mgr.runChunkDB("stats-chunk", chunkDBStatsTimeout)
+	if err != nil {
+		return nil, err
+	}
 	var stats ChunkDBStats
-	if err := json.Unmarshal(stdout.Bytes(), &stats); err != nil {
-		return nil, fmt.Errorf("failed to parse stats-chunk output: %w, stdout: %s, stderr: %s", err, stripANSI(stdout.String()), stripANSI(stderr.String()))
+	if err := json.Unmarshal(out, &stats); err != nil {
+		return nil, fmt.Errorf("parse stats-chunk output: %w", err)
 	}
-
-	logrus.Debugf("stats-chunk: %s", formatChunkDBStats(&stats))
-
+	s := stats.Storage
+	if s.TotalSizeBytes <= 0 || s.UsedSizeBytes < 0 || s.UsedSizeBytes > s.TotalSizeBytes {
+		return nil, fmt.Errorf("invalid ChunkDB usage %d/%d", s.UsedSizeBytes, s.TotalSizeBytes)
+	}
 	return &stats, nil
 }
 
@@ -952,54 +978,49 @@ func formatChunkDBStats(stats *ChunkDBStats) string {
 		newestTime)
 }
 
-// gcChunkDB runs 'distill_fs gc-chunk' to clean up the ChunkDB
 func (mgr *manager) gcChunkDB() error {
-	chunkDBDir := filepath.Join(mgr.root, "chunk_db")
-	cmd := exec.Command(mgr.binPath, chunkDBArgs("gc-chunk", chunkDBDir, mgr.chunkDBSize)...)
+	_, err := mgr.runChunkDB("gc-chunk", chunkDBGCTimeout)
+	return err
+}
 
-	output, err := cmd.CombinedOutput()
+func (mgr *manager) maintainChunkDB() error {
+	before, err := mgr.checkChunkDBStats()
 	if err != nil {
-		return fmt.Errorf("failed to run gc-chunk: %w, output: %s", err, stripANSI(string(output)))
+		return err
 	}
-
-	logrus.Infof("gc-chunk completed successfully, output: %s", stripANSI(string(output)))
+	// Match distill-fs's 80% threshold without parsing rounded percentages.
+	s := before.Storage
+	if !before.Chunks.IndexIncomplete && s.UsedSizeBytes < s.TotalSizeBytes-s.TotalSizeBytes/5 {
+		logrus.Debugf("ChunkDB stats: %s", formatChunkDBStats(before))
+		return nil
+	}
+	start := time.Now()
+	if err := mgr.gcChunkDB(); err != nil {
+		return err
+	}
+	after, err := mgr.checkChunkDBStats()
+	if err != nil {
+		return err
+	}
+	if after.Chunks.IndexIncomplete || (!before.Chunks.IndexIncomplete && after.Storage.UsedSizeBytes >= s.UsedSizeBytes) {
+		return fmt.Errorf("ChunkDB GC made no net progress in %s: %s", time.Since(start), formatChunkDBStats(after))
+	}
+	logrus.Infof("ChunkDB GC completed in %s, before=%d bytes, after: %s", time.Since(start), s.UsedSizeBytes, formatChunkDBStats(after))
 	return nil
 }
 
-// chunkDBCleanupWorker periodically checks ChunkDB usage and triggers cleanup when needed
 func (mgr *manager) chunkDBCleanupWorker() {
-	ticker := time.NewTicker(10 * time.Minute)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		stats, err := mgr.checkChunkDBStats()
-		if err != nil {
-			logrus.Errorf("failed to check ChunkDB stats: %v", err)
-			continue
-		}
-
-		// Log the stats
-		logrus.Infof("ChunkDB stats: %s", formatChunkDBStats(stats))
-
-		// Parse usage percentage and check if cleanup is needed
-		var usagePercent float64
-		if _, err := fmt.Sscanf(stats.Storage.UsagePercent, "%f", &usagePercent); err != nil {
-			logrus.Errorf("failed to parse usage percent '%s': %v", stats.Storage.UsagePercent, err)
-			continue
-		}
-
-		if usagePercent > 80 {
-			logrus.Warnf("ChunkDB usage (%.2f%%) exceeds 80%%, triggering cleanup", usagePercent)
-			if err := mgr.gcChunkDB(); err != nil {
-				logrus.Errorf("failed to cleanup ChunkDB: %v", err)
-			} else {
-				logrus.Infof("ChunkDB cleanup completed successfully")
-
-				// Check stats again after cleanup
-				if newStats, err := mgr.checkChunkDBStats(); err == nil {
-					logrus.Infof("ChunkDB stats after cleanup: %s", formatChunkDBStats(newStats))
-				}
+	timer := time.NewTimer(chunkDBInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-mgr.ctx.Done():
+			return
+		case <-timer.C:
+			if err := mgr.maintainChunkDB(); err != nil && mgr.ctx.Err() == nil {
+				logrus.Warnf("ChunkDB maintenance failed, retrying in %s: %v", chunkDBInterval, err)
 			}
+			timer.Reset(chunkDBInterval)
 		}
 	}
 }
