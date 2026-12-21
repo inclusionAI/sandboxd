@@ -63,7 +63,7 @@ func measureUpdate(t *testing.T, f *aclConformanceFixture, update func() error) 
 		case <-tick.C:
 			var active policyV3Value
 			require.NoError(t, f.manager.objects.Policies.Lookup(uint32(link.Index), &active))
-			if active.UpdateBarrier != 0 {
+			if active.UpdateBarrier == barrierAll {
 				blocked += time.Millisecond
 			}
 		}
@@ -211,7 +211,7 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	}
 	peer := topo.remoteAliasIP
 	renew := func() error { return query(peer) }
-	require.NoError(t, renew())
+	runLoadedTraffic(t, f, renew)
 	active := func() policyV3Value {
 		var v policyV3Value
 		require.NoError(t, f.manager.objects.Policies.Lookup(index, &v))
@@ -230,48 +230,18 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	for range 16 {
 		f.assertUDP(t, peer, 18080, 4096, true)
 	}
-	state := func() (int, int) {
-		var k connectionKey
-		var v connectionValue
-		it := f.manager.objects.Connections.Iterate()
-		count := 0
-		for it.Next(&k, &v) {
-			if k.IfIndex == index && k.PeerIP == key.PeerIP && k.Protocol == unix.IPPROTO_UDP {
-				count++
-			}
-		}
-		require.NoError(t, it.Err())
-		t.Logf("UDP entries for prior address: %d", count)
-		var fk fragmentKey
-		var fv fragmentValue
-		it = f.manager.objects.Fragments.Iterate()
-		fragments := 0
-		for it.Next(&fk, &fv) {
-			if fk.IfIndex == index && fk.DestinationIP == key.PeerIP && fk.Protocol == unix.IPPROTO_UDP {
-				fragments++
-			}
-		}
-		require.NoError(t, it.Err())
-		return count, fragments
-	}
-	conns, frags := state()
-	require.Positive(t, conns)
-	require.Positive(t, frags)
-	for _, ip := range []net.IP{peer, topo.remoteIP} {
-		err := query(ip)
-		active()
-		require.NoError(t, err)
-		if !ip.Equal(peer) {
-			conns, frags = 0, 0
-		}
-		gotConns, gotFrags := state()
-		require.Equal(t, conns, gotConns)
-		require.Equal(t, frags, gotFrags)
-		out, err := exec.Command("ip", "netns", "exec", topo.sandboxNamespace, "ping", "-n", "-c", "2", "-i", "0.05", "-W", "1", topo.remoteIP.String()).CombinedOutput()
-		require.NoError(t, err, "%s", out)
-		require.Contains(t, string(out), "2 received")
-		t.Logf("answer=%s barrier=0 UDP=%d fragments=%d ping=2/2", ip, gotConns, gotFrags)
-	}
+	var epoch, renewed uint64
+	require.NoError(t, f.manager.objects.PeerEpochs.Lookup(key, &epoch))
+	require.NoError(t, renew())
+	require.NoError(t, f.manager.objects.PeerEpochs.Lookup(key, &renewed))
+	require.Equal(t, epoch, renewed)
+
+	// Rotate between two addresses distinct from the live TCP and ICMP peer.
+	rotated := append(net.IP(nil), peer...)
+	rotated[3]++
+	runLoadedTraffic(t, f, func() error { return query(rotated) })
+	active()
+	require.ErrorIs(t, f.manager.objects.PeerEpochs.Lookup(key, &renewed), ebpf.ErrKeyNotExist)
 }
 
 func runLoadedTraffic(t *testing.T, f *aclConformanceFixture, update func() error) {
