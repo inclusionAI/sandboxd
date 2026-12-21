@@ -841,7 +841,7 @@ run_network_acl_checks() {
 
     log "testing ${runtime_name} network ACL updates"
     set_network_policy "${SANDBOX_ID}" deny-all
-    if sbox_cmd exec "${SANDBOX_ID}" /bin/timeout 3 /bin/wget -qO- \
+    if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -qO- \
         "http://${GATEWAY_IP}:${HTTP_PORT}/health.txt" \
         >"/tmp/${log_slug}-acl-deny.log" 2>&1; then
         cat "/tmp/${log_slug}-acl-deny.log" >&2
@@ -2166,7 +2166,7 @@ run_runc_checks() {
         --mount "${HOST_MOUNT}:/mnt/host" \
         --cpu-millicores 200 \
         --memory-mb 128 \
-        /bin/sh -c 'echo "$E2E_MARKER" > /tmp/start-env && sleep 300')"
+        /bin/sh -c 'echo "$E2E_MARKER" > /tmp/start-env && exec sleep 300')"
     [ -n "${SANDBOX_ID}" ] || fail "runc start returned empty sandbox id"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
 
