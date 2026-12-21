@@ -943,6 +943,8 @@ func TestACLConformanceHelper(t *testing.T) {
 		size = 64
 	}
 	switch mode {
+	case "iptables-loaded":
+		runIPTablesLoadedDNS(t)
 	case "tcp-server":
 		runACLTCPEchoServer(t, address)
 	case "udp-server":

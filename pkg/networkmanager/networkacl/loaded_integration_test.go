@@ -15,10 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/inclusionAI/sandboxd/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/dns/dnsmessage"
@@ -47,6 +49,12 @@ func runTCPLatency(t *testing.T, address string, samples int) {
 // Sample the actual published policy, not the duration of the post-publish GC.
 func measureUpdate(t *testing.T, f *aclConformanceFixture, update func() error) time.Duration {
 	t.Helper()
+	if f.manager.iptables != nil {
+		start := time.Now()
+		require.NoError(t, update())
+		t.Logf("iptables update=%v", time.Since(start))
+		return 0
+	}
 	link, err := net.InterfaceByName(f.binding.HostVeth)
 	require.NoError(t, err)
 	done := make(chan error, 1)
@@ -173,6 +181,61 @@ func runACLQuery(t *testing.T, address string) {
 	fmt.Println(net.IP(reply.Answers[0].Body.(*dnsmessage.AResource).A[:]))
 }
 
+// Run in an isolated namespace: populate real conntrack entries on loopback
+// without sending any of the load through the measured sandbox.
+func TestIPTablesLoadedDNS(t *testing.T) {
+	cmd := aclHelperCommand(t.Context(), "", "iptables-loaded", "", 0)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNET}
+	cmd.Args = append(cmd.Args, "-test.v")
+	output, err := cmd.CombinedOutput()
+	t.Logf("%s", output)
+	require.NoError(t, err)
+}
+
+func runIPTablesLoadedDNS(t *testing.T) {
+	runACLCommand(t, "ip", "link", "set", "lo", "up")
+	require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0))
+	topo := newACLConformanceTopology(t)
+	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18081")
+	resolver := t.TempDir() + "/resolv.conf"
+	require.NoError(t, os.WriteFile(resolver, []byte("nameserver 127.0.0.1\n"), 0600))
+	cfg := Config{Backend: aclBackendIPTables, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, ResolverPath: resolver, Store: store.NewMockStore()}
+	m, err := New(cfg)
+	require.NoError(t, err)
+	defer m.Close()
+	binding := Binding{SandboxID: "loaded-iptables", IP: topo.sandboxIP, HostVeth: topo.sandboxHostVeth}
+	require.NoError(t, m.Register(binding, Policy{}))
+	defer m.Remove(binding.SandboxID)
+	f := &aclConformanceFixture{topology: topo, binding: binding, manager: m, config: cfg}
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer sock.Close()
+	count := func() int {
+		data, err := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_count")
+		require.NoError(t, err)
+		n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		require.NoError(t, err)
+		return n
+	}
+	seeded := 0
+	for _, n := range []int{0, 10000, 50000, 100000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			for ; seeded < n; seeded++ {
+				dst := net.UDPAddr{IP: net.IPv4(127, 100+byte(seeded>>16), byte(seeded>>8), byte(seeded)), Port: 18083}
+				if _, err := sock.WriteToUDP([]byte{1}, &dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows, err := listDNSFlows(topo.sandboxIP)
+			require.NoError(t, err)
+			t.Logf("conntrack count=%d returned=%d", count(), len(rows))
+			require.GreaterOrEqual(t, count(), n)
+			checkLoadedDNS(t, f, false, true)
+			require.GreaterOrEqual(t, count(), n)
+		})
+	}
+}
+
 func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective, changes bool) {
 	topo := f.topology
 	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53})
@@ -234,18 +297,37 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective, changes b
 		require.Zero(t, v.UpdateBarrier)
 		return v
 	}
-	key := domainPolicyKey{Generation: active().Generation, IfIndex: index, PeerIP: ipv4Value(peer)}
+	key := domainPolicyKey{IfIndex: index, PeerIP: ipv4Value(peer)}
+	if f.manager.iptables == nil {
+		key.Generation = active().Generation
+	}
 	if changes {
 		// Neither answer is the destination of the ongoing TCP/ICMP probes.
 		other := net.IPv4(192, 0, 2, 88).To4()
-		var value domainPolicyValue
-		require.ErrorIs(t, f.manager.objects.DomainPolicies.Lookup(key, &value), ebpf.ErrKeyNotExist)
+		lookup := func() error {
+			if f.manager.iptables != nil {
+				f.manager.mu.RLock()
+				defer f.manager.mu.RUnlock()
+				for _, grant := range f.manager.entries[f.binding.SandboxID].DomainGrants {
+					if grant.IP == peer.String() {
+						return nil
+					}
+				}
+				return ebpf.ErrKeyNotExist
+			}
+			var value domainPolicyValue
+			return f.manager.objects.DomainPolicies.Lookup(key, &value)
+		}
+		require.ErrorIs(t, lookup(), ebpf.ErrKeyNotExist)
 		t.Run("first", func(t *testing.T) { runLoadedTraffic(t, f, 120, renew) })
+		if f.manager.iptables != nil {
+			t.Run("renew", func(t *testing.T) { runLoadedTraffic(t, f, 120, renew) })
+		}
 		t.Run("rotate", func(t *testing.T) {
 			// Exercise retirement of a live peer as well as a cold lookup.
 			f.assertUDP(t, peer, 18080, 4096, true)
 			runLoadedTraffic(t, f, 120, func() error { return query(other) })
-			require.ErrorIs(t, f.manager.objects.DomainPolicies.Lookup(key, &value), ebpf.ErrKeyNotExist)
+			require.ErrorIs(t, lookup(), ebpf.ErrKeyNotExist)
 		})
 		t.Run("shorten", func(t *testing.T) {
 			ttl = 30
@@ -255,12 +337,15 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective, changes b
 			ttl = 1
 			require.NoError(t, renew())
 			f.assertUDP(t, peer, 18080, 4096, true)
-			require.NoError(t, f.manager.objects.DomainPolicies.Lookup(key, &value))
+			require.NoError(t, lookup())
 			runLoadedTraffic(t, f, 450, func() error {
 				// Wait for the real sweeper without sending another DNS request.
 				until := time.Now().Add(3 * time.Second)
 				for time.Now().Before(until) {
-					if errors.Is(f.manager.objects.DomainPolicies.Lookup(key, &value), ebpf.ErrKeyNotExist) {
+					if errors.Is(lookup(), ebpf.ErrKeyNotExist) {
+						if f.manager.iptables != nil {
+							return nil
+						}
 						var policy policyV3Value
 						if err := f.manager.objects.Policies.Lookup(index, &policy); err != nil {
 							return err
