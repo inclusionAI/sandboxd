@@ -958,7 +958,7 @@ func TestACLConformanceHelper(t *testing.T) {
 	case "tcp-session":
 		runACLTCPInvalidationSession(t, address, size)
 	case "tcp-latency":
-		runTCPLatency(t, address)
+		runTCPLatency(t, address, size)
 	case "dns-query":
 		runACLQuery(t, address)
 	default:

@@ -31,9 +31,9 @@ import (
 func TestBPFKeyLayoutsRemainStable(t *testing.T) {
 	var policy policyV3Value
 	assert.Equal(t, 24, binary.Size(ruleKey{}))
-	assert.Equal(t, 24, binary.Size(connectionKey{}))
+	assert.Equal(t, 32, binary.Size(connectionKey{}))
 	assert.Equal(t, 32, binary.Size(connectionValue{}))
-	assert.Equal(t, 24, binary.Size(fragmentKey{}))
+	assert.Equal(t, 32, binary.Size(fragmentKey{}))
 	assert.Equal(t, 16, binary.Size(fragmentValue{}))
 	assert.Equal(t, 24, binary.Size(policyV3Rule{}))
 	assert.Equal(t, 6184, binary.Size(policyV3Value{}))

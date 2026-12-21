@@ -38,7 +38,7 @@ func TestIntegrationV3IgnoresLegacyConnectionMapABI(t *testing.T) {
 	legacy, err := ebpf.NewMap(&ebpf.MapSpec{
 		Name:       "CONNECTION_MAP",
 		Type:       ebpf.LRUHash,
-		KeySize:    uint32(binary.Size(connectionKey{})),
+		KeySize:    24,
 		ValueSize:  uint32(binary.Size(uint64(0))),
 		MaxEntries: 131072,
 	})
@@ -57,7 +57,7 @@ func TestIntegrationV3IgnoresLegacyConnectionMapABI(t *testing.T) {
 
 // A pre-delivery daemon may leave these pinned maps behind. Freeze the V2
 // ABI here instead of deriving it from the structs being tested.
-func TestIntegrationUpgradeV2PinsToV3(t *testing.T) {
+func TestIntegrationUpgradeV2AndV3Pins(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	require.NoError(t, rlimit.RemoveMemlock())
 	require.NoError(t, os.RemoveAll(pinRoot))
@@ -69,11 +69,13 @@ func TestIntegrationUpgradeV2PinsToV3(t *testing.T) {
 		{Name: "DOMAIN_V2_MAP", Type: ebpf.Hash, KeySize: 16, ValueSize: 6152, MaxEntries: 262144, Flags: unix.BPF_F_NO_PREALLOC},
 		{Name: "CONN_V2_MAP", Type: ebpf.LRUHash, KeySize: 24, ValueSize: 16, MaxEntries: 131072},
 		{Name: "FRAGMENT_MAP", Type: ebpf.LRUHash, KeySize: 24, ValueSize: 8, MaxEntries: 65536},
+		{Name: "CONN_V3_MAP", Type: ebpf.LRUHash, KeySize: 24, ValueSize: 32, MaxEntries: 131072},
+		{Name: "FRAGMENT_V3_MAP", Type: ebpf.LRUHash, KeySize: 24, ValueSize: 16, MaxEntries: 65536},
 	} {
 		old, err := ebpf.NewMap(&spec)
 		require.NoError(t, err)
 		if spec.Name == "FRAGMENT_MAP" {
-			require.NoError(t, old.Put(fragmentKey{Generation: 1, Protocol: 6}, ^uint64(0)))
+			require.NoError(t, old.Put([24]byte{0: 1, 22: 6}, ^uint64(0)))
 		}
 		require.NoError(t, old.Pin(pinRoot+"/"+spec.Name))
 		require.NoError(t, old.Close())
@@ -106,6 +108,8 @@ func TestIntegrationUpgradeV2PinsToV3(t *testing.T) {
 	f.assertTCP(t, topo.remoteIP, 18081, false)
 	require.FileExists(t, pinRoot+"/FRAGMENT_MAP")
 	require.FileExists(t, pinRoot+"/FRAGMENT_V3_MAP")
+	require.FileExists(t, pinRoot+"/FRAGMENT_V4_MAP")
+	require.FileExists(t, pinRoot+"/CONN_V4_MAP")
 	require.Equal(t, uint32(16), m.objects.Fragments.ValueSize())
 	var fragment fragmentValue
 	require.ErrorIs(t, m.objects.Fragments.Lookup(fragmentKey{Generation: 1, Protocol: 6}, &fragment), ebpf.ErrKeyNotExist)
@@ -352,6 +356,53 @@ func TestIntegrationStatefulConnectionsAndFragments(t *testing.T) {
 	ret, _, err = objects.EgressProgram.Test(unknown)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(2), ret, "an out-of-order fragment fails closed")
+
+	t.Run("DNS deny takes effect before reclamation", func(t *testing.T) {
+		// No worker: the old allows are deliberately left in both maps.
+		m := &Manager{objects: objects}
+		entry := persistedEntry{Generation: 4, IfIndex: int(ifindex), IP: sandboxIP.String(),
+			Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
+				Mode: policyModeStateful, IngressDefaultAction: actionDeny, EgressDefaultAction: actionAllow,
+				Rules: []TrafficRule{{Action: actionDeny, Directions: []uint8{directionEgress},
+					Protocol: 6, PeerDomain: "blocked.example", Priority: defaultRulePriority}},
+			}}}
+		policy.Generation, policy.RuleCount, policy.DNSEnabled, policy.EgressDefaultAction = 4, 0, 1, actionAllow
+		require.NoError(t, objects.Policies.Put(ifindex, policy))
+		reply := makeTCPPacketWithFlags(remoteIP, sandboxIP, 443, 50091, 0x12)
+		check := func(program *ebpf.Program, packet []byte, expected uint32) {
+			t.Helper()
+			got, _, err := program.Test(packet)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		}
+		check(objects.EgressProgram, firstTCP, 0)
+		check(objects.IngressProgram, reply, 0)
+		check(objects.IngressProgram, pathMTU, 0)
+		check(objects.EgressProgram, tailTCP, 0)
+		other := net.ParseIP("192.0.2.99").To4()
+		keys := []domainPolicyKey{{Generation: entry.Generation, IfIndex: ifindex, PeerIP: ipv4Value(remoteIP)}}
+		original, err := m.beginDomainGrantUpdateLocked(entry, keys)
+		require.NoError(t, err)
+		require.NotNil(t, original)
+		check(objects.EgressProgram, outboundSYN, 2)
+		check(objects.IngressProgram, reply, 2)
+		check(objects.IngressProgram, makeICMPError(other, sandboxIP, 3, 4, outboundSYN), 2)
+		check(objects.EgressProgram, makeTCPPacketWithFlags(sandboxIP, other, 50092, 443, 0x02), 0)
+		check(objects.IngressProgram, makeTCPPacketWithFlags(other, sandboxIP, 443, 50092, 0x12), 0)
+		require.NoError(t, m.endDomainGrantUpdateLocked(entry.IfIndex, *original))
+		m.clearPendingPeers(keys)
+		blocked := entry
+		blocked.DomainGrants = []persistedDomainGrant{{Question: "blocked.example", IP: remoteIP.String(), ExpiresAt: time.Now().Add(time.Minute).UnixNano()}}
+		require.NoError(t, m.applyDomainGrantsLocked(entry, blocked))
+		check(objects.IngressProgram, reply, 2)
+		check(objects.IngressProgram, pathMTU, 2)
+		check(objects.EgressProgram, tailTCP, 2)
+		check(objects.EgressProgram, outboundSYN, 2)
+		require.NoError(t, m.applyDomainGrantsLocked(blocked, entry))
+		check(objects.IngressProgram, reply, 2)
+		check(objects.EgressProgram, outboundSYN, 0)
+		check(objects.IngressProgram, reply, 0)
+	})
 }
 
 func TestIntegrationStagesV3PolicyBeforePartialAttach(t *testing.T) {
@@ -635,6 +686,7 @@ func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
 	changedPeer := ipv4Value(net.ParseIP("192.0.2.30"))
 	otherPeer := ipv4Value(net.ParseIP("192.0.2.31"))
 	changedConnection := connectionKey{
+		PeerEpoch:  7,
 		Generation: generation, IfIndex: ifindex, PeerIP: changedPeer,
 		PeerPort: networkPort(443), SandboxPort: networkPort(32000), Protocol: 6,
 	}
@@ -645,6 +697,7 @@ func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
 	require.NoError(t, manager.objects.Connections.Update(&otherConnection, &connectionState, ebpf.UpdateAny))
 
 	changedFragment := fragmentKey{
+		PeerEpoch:  7,
 		Generation: generation, IfIndex: ifindex, SourceIP: sandboxIP,
 		DestinationIP: changedPeer, Identification: 10, Protocol: 17,
 		Direction: directionEgress,
@@ -655,10 +708,14 @@ func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
 	require.NoError(t, manager.objects.Fragments.Update(&changedFragment, &fragmentState, ebpf.UpdateAny))
 	require.NoError(t, manager.objects.Fragments.Update(&otherFragment, &fragmentState, ebpf.UpdateAny))
 
-	require.NoError(t, manager.deleteConnectionsForPeersLocked(
-		int(ifindex), generation, map[uint32]struct{}{changedPeer: {}},
-	))
+	fresh := changedConnection
+	fresh.PeerEpoch++
+	require.NoError(t, manager.objects.Connections.Put(fresh, connectionState))
+	require.NoError(t, manager.objects.PeerEpochs.Put(domainPolicyKey{generation, ifindex, changedPeer}, fresh.PeerEpoch))
+	require.NoError(t, manager.objects.PeerEpochs.Put(domainPolicyKey{generation, ifindex, otherPeer}, otherConnection.PeerEpoch))
+	require.NoError(t, manager.reclaimPeerState())
 	var retainedConnection connectionValue
+	require.NoError(t, manager.objects.Connections.Lookup(fresh, &retainedConnection))
 	err = manager.objects.Connections.Lookup(&changedConnection, &retainedConnection)
 	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
 	require.NoError(t, manager.objects.Connections.Lookup(&otherConnection, &retainedConnection))

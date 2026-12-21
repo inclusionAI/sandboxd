@@ -7,10 +7,12 @@ package networkacl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,7 +25,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func runTCPLatency(t *testing.T, address string) {
+func runTCPLatency(t *testing.T, address string, samples int) {
 	conn, err := net.DialTimeout("tcp4", address, time.Second)
 	require.NoError(t, err)
 	defer conn.Close()
@@ -33,7 +35,7 @@ func runTCPLatency(t *testing.T, address string) {
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	var worst time.Duration
-	for i := 0; i < 120; i++ {
+	for i := 0; i < samples; i++ {
 		<-tick.C
 		start := time.Now()
 		require.NoError(t, aclTCPRoundTrip(conn, 64))
@@ -43,7 +45,7 @@ func runTCPLatency(t *testing.T, address string) {
 }
 
 // Sample the actual published policy, not the duration of the post-publish GC.
-func measureUpdate(t *testing.T, f *aclConformanceFixture, update func() error) {
+func measureUpdate(t *testing.T, f *aclConformanceFixture, update func() error) time.Duration {
 	t.Helper()
 	link, err := net.InterfaceByName(f.binding.HostVeth)
 	require.NoError(t, err)
@@ -52,18 +54,20 @@ func measureUpdate(t *testing.T, f *aclConformanceFixture, update func() error) 
 	go func() { done <- update() }()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
-	var blocked time.Duration
+	var blocked, scoped time.Duration
 	for {
 		select {
 		case err := <-done:
 			require.NoError(t, err)
-			t.Logf("update=%v sampled barrier=%v", time.Since(start), blocked)
+			t.Logf("update=%v sampled barrier=%v peer-only=%v", time.Since(start), blocked, scoped)
 			assert.Zero(t, blocked, "update must not block unrelated traffic")
-			return
+			return scoped
 		case <-tick.C:
 			var active policyV3Value
 			require.NoError(t, f.manager.objects.Policies.Lookup(uint32(link.Index), &active))
-			if active.UpdateBarrier != 0 {
+			if active.UpdateBarrier == peerBarrier {
+				scoped += time.Millisecond
+			} else if active.UpdateBarrier != 0 {
 				blocked += time.Millisecond
 			}
 		}
@@ -93,19 +97,26 @@ func checkLoadedUpdate(t *testing.T, f *aclConformanceFixture, target TrafficRul
 			_ = flows.Delete(key(i))
 		}
 	}()
-	for _, count := range []int{10000, 50000, 100000} {
+	for _, count := range []int{0, 10000, 50000, 100000} {
 		for ; n < count; n++ {
 			require.NoError(t, flows.Update(key(n), connectionValue{ExpiresAt: ^uint64(0)}, ebpf.UpdateNoExist))
 		}
 		f.setPolicy(t, policy())
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			next := policy()
-			runLoadedTraffic(t, f, func() error { return m.SetPolicy(f.binding.SandboxID, next) })
+			assert.Zero(t, runLoadedTraffic(t, f, 120, func() error { return m.SetPolicy(f.binding.SandboxID, next) }))
+		})
+		t.Run(fmt.Sprintf("grant-%d", count), func(t *testing.T) {
+			for _, selective := range []bool{false, true} {
+				t.Run(fmt.Sprintf("proxy=%t", selective), func(t *testing.T) {
+					checkLoadedDNS(t, f, selective, true)
+				})
+			}
 		})
 	}
 	for _, selective := range []bool{true, false} {
 		t.Run(fmt.Sprintf("DNS selective=%t", selective), func(t *testing.T) {
-			checkLoadedDNS(t, f, selective)
+			checkLoadedDNS(t, f, selective, false)
 		})
 	}
 	// Publish a different path while the shared map is still populated.
@@ -162,7 +173,7 @@ func runACLQuery(t *testing.T, address string) {
 	fmt.Println(net.IP(reply.Answers[0].Body.(*dnsmessage.AResource).A[:]))
 }
 
-func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
+func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective, changes bool) {
 	topo := f.topology
 	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53})
 	require.NoError(t, err)
@@ -175,6 +186,10 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	index := uint32(link.Index)
 	// Serve a real A record via the manager's configured DNS upstream. The
 	// helper runs inside the sandbox namespace, so both hops traverse UDP.
+	type record struct {
+		ip  [4]byte
+		ttl uint32
+	}
 	var answer atomic.Value
 	go func() {
 		var buf [512]byte
@@ -187,10 +202,11 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 			if msg.Unpack(buf[:n]) != nil || len(msg.Questions) != 1 {
 				continue
 			}
+			r := answer.Load().(record)
 			msg.Response = true
 			msg.Answers = []dnsmessage.Resource{{
-				Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
-				Body:   &dnsmessage.AResource{A: answer.Load().([4]byte)},
+				Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: r.ttl},
+				Body:   &dnsmessage.AResource{A: r.ip},
 			}}
 			raw, err := msg.Pack()
 			if err == nil {
@@ -198,8 +214,9 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 			}
 		}
 	}()
+	ttl := uint32(60)
 	query := func(ip net.IP) error {
-		answer.Store([4]byte(ip))
+		answer.Store(record{[4]byte(ip), ttl})
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		cmd := aclHelperCommand(ctx, topo.sandboxNamespace, "dns-query", topo.gatewayIP.String()+":53", 0)
@@ -211,7 +228,6 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	}
 	peer := topo.remoteAliasIP
 	renew := func() error { return query(peer) }
-	require.NoError(t, renew())
 	active := func() policyV3Value {
 		var v policyV3Value
 		require.NoError(t, f.manager.objects.Policies.Lookup(index, &v))
@@ -219,13 +235,55 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 		return v
 	}
 	key := domainPolicyKey{Generation: active().Generation, IfIndex: index, PeerIP: ipv4Value(peer)}
+	if changes {
+		// Neither answer is the destination of the ongoing TCP/ICMP probes.
+		other := net.IPv4(192, 0, 2, 88).To4()
+		var value domainPolicyValue
+		require.ErrorIs(t, f.manager.objects.DomainPolicies.Lookup(key, &value), ebpf.ErrKeyNotExist)
+		t.Run("first", func(t *testing.T) { runLoadedTraffic(t, f, 120, renew) })
+		t.Run("rotate", func(t *testing.T) {
+			// Exercise retirement of a live peer as well as a cold lookup.
+			f.assertUDP(t, peer, 18080, 4096, true)
+			runLoadedTraffic(t, f, 120, func() error { return query(other) })
+			require.ErrorIs(t, f.manager.objects.DomainPolicies.Lookup(key, &value), ebpf.ErrKeyNotExist)
+		})
+		t.Run("shorten", func(t *testing.T) {
+			ttl = 30
+			runLoadedTraffic(t, f, 120, func() error { return query(other) })
+		})
+		t.Run("expire", func(t *testing.T) {
+			ttl = 1
+			require.NoError(t, renew())
+			f.assertUDP(t, peer, 18080, 4096, true)
+			require.NoError(t, f.manager.objects.DomainPolicies.Lookup(key, &value))
+			runLoadedTraffic(t, f, 450, func() error {
+				// Wait for the real sweeper without sending another DNS request.
+				until := time.Now().Add(3 * time.Second)
+				for time.Now().Before(until) {
+					if errors.Is(f.manager.objects.DomainPolicies.Lookup(key, &value), ebpf.ErrKeyNotExist) {
+						var policy policyV3Value
+						if err := f.manager.objects.Policies.Lookup(index, &policy); err != nil {
+							return err
+						}
+						if policy.UpdateBarrier == 0 {
+							return nil
+						}
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				return fmt.Errorf("expired grant still present")
+			})
+		})
+		return
+	}
+	require.NoError(t, renew())
 	expiry := func() uint64 {
 		var v domainPolicyValue
 		require.NoError(t, f.manager.objects.DomainPolicies.Lookup(key, &v))
 		return v.Rules[0].ExpiresAt
 	}
 	before := expiry()
-	runLoadedTraffic(t, f, renew)
+	assert.Zero(t, runLoadedTraffic(t, f, 120, renew))
 	require.Greater(t, expiry(), before)
 	for range 16 {
 		f.assertUDP(t, peer, 18080, 4096, true)
@@ -265,6 +323,10 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 			conns, frags = 0, 0
 		}
 		gotConns, gotFrags := state()
+		for deadline := time.Now().Add(3 * time.Second); (gotConns != conns || gotFrags != frags) && time.Now().Before(deadline); {
+			time.Sleep(25 * time.Millisecond)
+			gotConns, gotFrags = state()
+		}
 		require.Equal(t, conns, gotConns)
 		require.Equal(t, frags, gotFrags)
 		out, err := exec.Command("ip", "netns", "exec", topo.sandboxNamespace, "ping", "-n", "-c", "2", "-i", "0.05", "-W", "1", topo.remoteIP.String()).CombinedOutput()
@@ -274,28 +336,29 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	}
 }
 
-func runLoadedTraffic(t *testing.T, f *aclConformanceFixture, update func() error) {
+func runLoadedTraffic(t *testing.T, f *aclConformanceFixture, samples int, update func() error) time.Duration {
 	topo := f.topology
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	tcp := aclHelperCommand(ctx, topo.sandboxNamespace, "tcp-latency", topo.remoteIP.String()+":18081", 64)
+	tcp := aclHelperCommand(ctx, topo.sandboxNamespace, "tcp-latency", topo.remoteIP.String()+":18081", samples)
 	out, err := tcp.StdoutPipe()
 	require.NoError(t, err)
 	tcp.Stderr = os.Stderr
 	require.NoError(t, tcp.Start())
 	lines := scanACLHelperLines(out)
 	require.NoError(t, waitForACLHelperMarker(lines, aclHelperConnected, 3*time.Second))
-	ping := exec.CommandContext(ctx, "ip", "netns", "exec", topo.sandboxNamespace, "ping", "-n", "-q", "-c", "120", "-i", "0.005", "-W", "1", topo.remoteIP.String())
+	ping := exec.CommandContext(ctx, "ip", "netns", "exec", topo.sandboxNamespace, "ping", "-n", "-q", "-c", strconv.Itoa(samples), "-i", "0.005", "-W", "1", topo.remoteIP.String())
 	var result strings.Builder
 	ping.Stdout = &result
 	require.NoError(t, ping.Start())
 	time.Sleep(180 * time.Millisecond)
-	measureUpdate(t, f, update)
+	blocked := measureUpdate(t, f, update)
 	worst, err := time.ParseDuration(<-lines)
 	require.NoError(t, err)
 	require.NoError(t, tcp.Wait())
 	require.NoError(t, ping.Wait())
 	t.Logf("max TCP RTT=%v, ICMP: %s", worst, result.String())
-	assert.Contains(t, result.String(), "120 received")
+	assert.Contains(t, result.String(), strconv.Itoa(samples)+" received")
 	assert.Less(t, worst, 150*time.Millisecond)
+	return blocked
 }

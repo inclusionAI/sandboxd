@@ -65,10 +65,12 @@ type networkaclProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type networkaclMapSpecs struct {
 	CONFIG_MAP     *ebpf.MapSpec `ebpf:"CONFIG_MAP"`
-	CONN_V3MAP     *ebpf.MapSpec `ebpf:"CONN_V3_MAP"`
+	CONN_V4MAP     *ebpf.MapSpec `ebpf:"CONN_V4_MAP"`
 	DELIVERY_DROPS *ebpf.MapSpec `ebpf:"DELIVERY_DROPS"`
+	DNS_PENDING    *ebpf.MapSpec `ebpf:"DNS_PENDING"`
 	DOMAIN_V3MAP   *ebpf.MapSpec `ebpf:"DOMAIN_V3_MAP"`
-	FRAGMENT_V3MAP *ebpf.MapSpec `ebpf:"FRAGMENT_V3_MAP"`
+	FRAGMENT_V4MAP *ebpf.MapSpec `ebpf:"FRAGMENT_V4_MAP"`
+	PEER_EPOCHS    *ebpf.MapSpec `ebpf:"PEER_EPOCHS"`
 	POLICY_MAP     *ebpf.MapSpec `ebpf:"POLICY_MAP"`
 	POLICY_V3MAP   *ebpf.MapSpec `ebpf:"POLICY_V3_MAP"`
 	RULE_MAP       *ebpf.MapSpec `ebpf:"RULE_MAP"`
@@ -97,10 +99,12 @@ func (o *networkaclObjects) Close() error {
 // It can be passed to loadNetworkaclObjects or ebpf.CollectionSpec.LoadAndAssign.
 type networkaclMaps struct {
 	CONFIG_MAP     *ebpf.Map `ebpf:"CONFIG_MAP"`
-	CONN_V3MAP     *ebpf.Map `ebpf:"CONN_V3_MAP"`
+	CONN_V4MAP     *ebpf.Map `ebpf:"CONN_V4_MAP"`
 	DELIVERY_DROPS *ebpf.Map `ebpf:"DELIVERY_DROPS"`
+	DNS_PENDING    *ebpf.Map `ebpf:"DNS_PENDING"`
 	DOMAIN_V3MAP   *ebpf.Map `ebpf:"DOMAIN_V3_MAP"`
-	FRAGMENT_V3MAP *ebpf.Map `ebpf:"FRAGMENT_V3_MAP"`
+	FRAGMENT_V4MAP *ebpf.Map `ebpf:"FRAGMENT_V4_MAP"`
+	PEER_EPOCHS    *ebpf.Map `ebpf:"PEER_EPOCHS"`
 	POLICY_MAP     *ebpf.Map `ebpf:"POLICY_MAP"`
 	POLICY_V3MAP   *ebpf.Map `ebpf:"POLICY_V3_MAP"`
 	RULE_MAP       *ebpf.Map `ebpf:"RULE_MAP"`
@@ -112,10 +116,12 @@ type networkaclMaps struct {
 func (m *networkaclMaps) Close() error {
 	return _NetworkaclClose(
 		m.CONFIG_MAP,
-		m.CONN_V3MAP,
+		m.CONN_V4MAP,
 		m.DELIVERY_DROPS,
+		m.DNS_PENDING,
 		m.DOMAIN_V3MAP,
-		m.FRAGMENT_V3MAP,
+		m.FRAGMENT_V4MAP,
+		m.PEER_EPOCHS,
 		m.POLICY_MAP,
 		m.POLICY_V3MAP,
 		m.RULE_MAP,

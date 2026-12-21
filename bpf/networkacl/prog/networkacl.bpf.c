@@ -157,6 +157,7 @@ struct connection_key {
     __be16 sandbox_port;
     __u8 protocol;
     __u8 reserved[3];
+    __u64 peer_epoch;
 };
 
 struct connection_value {
@@ -176,6 +177,7 @@ struct fragment_key {
     __be16 identification;
     __u8 protocol;
     __u8 direction;
+    __u64 peer_epoch;
 };
 
 struct fragment_value {
@@ -219,6 +221,49 @@ struct {
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } DOMAIN_V3_MAP SEC(".maps");
 
+/* One token per active endpoint/generation/peer. Eviction is a cache miss:
+ * never reuse zero or a previously published token for a DNS-aware peer. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 262144);
+    __type(key, struct domain_policy_key);
+    __type(value, __u64);
+} PEER_EPOCHS SEC(".maps");
+
+/* Stage all affected peers before publishing the scoped barrier. No extra
+ * lookup outside a DNS transition. The pending set must not evict entries. */
+#define PEER_BARRIER 2
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 262144);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct domain_policy_key);
+    __type(value, __u8);
+} DNS_PENDING SEC(".maps");
+
+static __always_inline bool peer_blocked(struct policy_v3_value *policy, __u32 ifindex, __be32 peer)
+{
+    if (!policy->update_barrier)
+        return false;
+    if (policy->update_barrier != PEER_BARRIER)
+        return true;
+    struct domain_policy_key key = {
+        .generation = policy->generation, .ifindex = ifindex, .peer_ip = peer};
+    return bpf_map_lookup_elem(&DNS_PENDING, &key) != NULL;
+}
+
+static __noinline __u64 peer_epoch(__u32 ifindex, __u64 generation, __be32 peer)
+{
+    struct domain_policy_key key = {.generation = generation, .ifindex = ifindex, .peer_ip = peer};
+    __u64 *epoch = bpf_map_lookup_elem(&PEER_EPOCHS, &key);
+    if (!epoch) {
+        __u64 fresh = bpf_ktime_get_ns();
+        bpf_map_update_elem(&PEER_EPOCHS, &key, &fresh, BPF_NOEXIST);
+        epoch = bpf_map_lookup_elem(&PEER_EPOCHS, &key);
+    }
+    return epoch ? *epoch : 0;
+}
+
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 131072);
@@ -226,7 +271,7 @@ struct {
     __type(value, struct connection_value);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
     /* Record the original TCP path and decision epoch. */
-} CONN_V3_MAP SEC(".maps");
+} CONN_V4_MAP SEC(".maps");
 
 /* Only used on selective TCP generation misses. A change describes where
  * to recheck the current policy, never a permission to start a new flow. */
@@ -283,7 +328,7 @@ struct {
     __type(key, struct fragment_key);
     __type(value, struct fragment_value);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
-} FRAGMENT_V3_MAP SEC(".maps");
+} FRAGMENT_V4_MAP SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -496,7 +541,7 @@ static __always_inline struct connection_key connection_key(struct policy_v3_val
 static __always_inline bool connection_allowed(struct connection_key *key, __u64 now, __u64 refresh,
                                                __u64 *allowed_until)
 {
-    struct connection_value *value = bpf_map_lookup_elem(&CONN_V3_MAP, key);
+    struct connection_value *value = bpf_map_lookup_elem(&CONN_V4_MAP, key);
     struct connection_value next;
 
     if (!value || value->expires_at < now)
@@ -506,7 +551,7 @@ static __always_inline bool connection_allowed(struct connection_key *key, __u64
         next.expires_at = now + refresh;
         if (next.authorization_expires_at != 0 && next.authorization_expires_at < next.expires_at)
             next.expires_at = next.authorization_expires_at;
-        bpf_map_update_elem(&CONN_V3_MAP, key, &next, BPF_ANY);
+        bpf_map_update_elem(&CONN_V4_MAP, key, &next, BPF_ANY);
         *allowed_until = next.expires_at;
     } else {
         *allowed_until = value->expires_at;
@@ -521,7 +566,7 @@ static __always_inline void remember_connection(struct connection_key *key, __u6
         .expires_at = expires_at,
         .authorization_expires_at = authorization_expires_at,
     };
-    bpf_map_update_elem(&CONN_V3_MAP, key, &value, BPF_ANY);
+    bpf_map_update_elem(&CONN_V4_MAP, key, &value, BPF_ANY);
 }
 
 static __always_inline struct fragment_key
@@ -559,7 +604,7 @@ static __always_inline int deliver_path(struct __sk_buff *skb, __u8 direction,
 static __always_inline int deliver_fragment(struct __sk_buff *skb, struct policy_v3_value *policy,
                                             struct fragment_key *key, __u64 now)
 {
-    struct fragment_value *value = bpf_map_lookup_elem(&FRAGMENT_V3_MAP, key);
+    struct fragment_value *value = bpf_map_lookup_elem(&FRAGMENT_V4_MAP, key);
     if (!value)
         return TC_ACT_SHOT;
     struct fragment_value saved = *value;
@@ -579,7 +624,7 @@ static __always_inline int remember_fragment(struct fragment_key *key, __u64 now
 
     if (allowed_until != 0 && allowed_until < value.expires_at)
         value.expires_at = allowed_until;
-    return bpf_map_update_elem(&FRAGMENT_V3_MAP, key, &value, BPF_ANY);
+    return bpf_map_update_elem(&FRAGMENT_V4_MAP, key, &value, BPF_ANY);
 }
 
 static __always_inline bool related_icmp(void *l4, void *data_end, struct policy_v3_value *policy,
@@ -633,7 +678,14 @@ static __always_inline bool related_icmp(void *l4, void *data_end, struct policy
             return false;
         }
     }
+    if (peer_blocked(policy, ifindex, peer_ip))
+        return false;
     key = connection_key(policy, ifindex, peer_ip, peer_port, sandbox_port, inner->protocol);
+    if (policy->dns_enabled && !(policy->dns_epoch && inner->protocol == PROTOCOL_TCP)) {
+        key.peer_epoch = peer_epoch(ifindex, policy->generation, peer_ip);
+        if (!key.peer_epoch)
+            return false;
+    }
     return connection_allowed(&key, now, 0, allowed_until);
 }
 
@@ -711,7 +763,7 @@ static __always_inline int deliver_tcp(struct __sk_buff *skb, __u8 direction,
 
     /* SYN starts a fresh decision even if the tuple is still in the LRU. */
     if (!syn) {
-        cached = bpf_map_lookup_elem(&CONN_V3_MAP, key);
+        cached = bpf_map_lookup_elem(&CONN_V4_MAP, key);
         if (!cached)
             return TC_ACT_SHOT;
         next = *cached;
@@ -735,7 +787,7 @@ static __always_inline int deliver_tcp(struct __sk_buff *skb, __u8 direction,
                              key->peer_port, key->sandbox_port, now);
         path = origin == ACL_INGRESS ? PATH_REPLY : (result.proxy ? PATH_PROXY : PATH_DIRECT);
         if (result.action != ACL_ALLOW || (!syn && next.path != path)) {
-            bpf_map_delete_elem(&CONN_V3_MAP, key);
+            bpf_map_delete_elem(&CONN_V4_MAP, key);
             return TC_ACT_SHOT;
         }
         next.path = path;
@@ -744,7 +796,7 @@ static __always_inline int deliver_tcp(struct __sk_buff *skb, __u8 direction,
         next.authorization_expires_at = 0;
     }
     next.expires_at = now + refresh;
-    if (bpf_map_update_elem(&CONN_V3_MAP, key, &next, syn ? BPF_ANY : BPF_EXIST)) {
+    if (bpf_map_update_elem(&CONN_V4_MAP, key, &next, syn ? BPF_ANY : BPF_EXIST)) {
         __u32 zero = 0;
         __u64 *drops = bpf_map_lookup_elem(&DELIVERY_DROPS, &zero);
         if (drops)
@@ -790,8 +842,6 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
         return TC_ACT_SHOT;
     if (eth->h_proto == bpf_htons(ETH_P_ARP))
         return TC_ACT_OK;
-    if (policy->update_barrier)
-        return TC_ACT_SHOT;
     if (eth->h_proto != bpf_htons(ETH_P_IP))
         return TC_ACT_SHOT;
 
@@ -811,17 +861,29 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
             return TC_ACT_SHOT;
         peer_ip = iph->saddr;
     }
+    if (peer_blocked(policy, ifindex, peer_ip))
+        return TC_ACT_SHOT;
     protocol = iph->protocol;
     fragment = bpf_ntohs(iph->frag_off);
     if (policy->dns_epoch && direction == ACL_EGRESS)
         skb->mark = (skb->mark & ~PATH_MASK) | PATH_DIRECT;
     frag_key = fragment_key(policy, ifindex, iph, direction);
+    /* Use the same token in both directions. Selective TCP keeps its path
+     * through DNS changes; policy generation and SYN still govern its lifetime. */
+    if (policy->dns_enabled && !(policy->dns_epoch && protocol == PROTOCOL_TCP) &&
+        ((fragment & (IPV4_MORE_FRAGMENTS | IPV4_FRAGMENT_OFFSET_MASK)) ||
+         (policy->mode == POLICY_STATEFUL &&
+          (protocol == PROTOCOL_TCP || protocol == PROTOCOL_UDP || protocol == PROTOCOL_ICMP)))) {
+        frag_key.peer_epoch = peer_epoch(ifindex, policy->generation, peer_ip);
+        if (!frag_key.peer_epoch)
+            return TC_ACT_SHOT;
+    }
     if ((fragment & IPV4_FRAGMENT_OFFSET_MASK) != 0)
         return deliver_fragment(skb, policy, &frag_key, now);
     first_fragment = (fragment & IPV4_MORE_FRAGMENTS) != 0;
     /* A new first fragment supersedes any earlier use of this IPv4 ID, even on deny. */
     if (first_fragment && policy->dns_epoch && protocol == PROTOCOL_TCP)
-        bpf_map_delete_elem(&FRAGMENT_V3_MAP, &frag_key);
+        bpf_map_delete_elem(&FRAGMENT_V4_MAP, &frag_key);
 
     if (protocol == PROTOCOL_TCP) {
         struct tcphdr *tcp = l4;
@@ -870,13 +932,15 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
      * ACL. Consult the old registration only to retire its proxy tuples:
      * never import an old allow decision into the ordinary ACL cache. */
     conn_key = connection_key(policy, ifindex, peer_ip, peer_port, sandbox_port, protocol);
+    conn_key.peer_epoch = frag_key.peer_epoch;
     if (protocol == PROTOCOL_TCP && !policy->dns_epoch && policy->tcp_incarnation) {
         struct connection_key old = conn_key;
         old.generation = policy->tcp_incarnation;
+        old.peer_epoch = 0;
         if (create_connection) {
-            bpf_map_delete_elem(&CONN_V3_MAP, &old);
+            bpf_map_delete_elem(&CONN_V4_MAP, &old);
         } else {
-            struct connection_value *flow = bpf_map_lookup_elem(&CONN_V3_MAP, &old);
+            struct connection_value *flow = bpf_map_lookup_elem(&CONN_V4_MAP, &old);
             if (flow && flow->path == PATH_PROXY && flow->expires_at > now)
                 return TC_ACT_SHOT;
         }
