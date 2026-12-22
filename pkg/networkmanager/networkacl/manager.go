@@ -448,6 +448,13 @@ func (m *Manager) OwnerIDs() []string {
 	return ids
 }
 
+// HasPolicy reports whether the persisted owner needs managed runc DNS at startup.
+func (m *Manager) HasPolicy(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return !m.entries[id].Policy.Empty()
+}
+
 func (m *Manager) Restore(active map[string]Binding) error {
 	return m.RestoreRetaining(active, nil)
 }

@@ -1313,19 +1313,23 @@ func (h *sandboxService) SetNetworkPolicy(
 	if policy.RequiresProxy() && (current.Metadata == nil || current.Metadata.RuntimeHandler != config.RuntimeNameRunsc) {
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "PROXY delivery requires runsc")
 	}
-	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
-		return nil, errord.ToGRPC(fmt.Errorf(
-			"network ACL is not supported by runtime runc: %w",
-			errord.ErrFailedPrecondition,
-		))
-	}
 	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunsc && h.runscACLRecoveryPending.Load() {
 		return nil, errord.ToGRPCf(errord.ErrUnavailable, "runsc network ACL recovery is incomplete")
 	}
 	if current.Status == nil || current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPC(fmt.Errorf("sandbox %s is not running: %w", request.SandboxID, errord.ErrFailedPrecondition))
 	}
+	var rollback func() error
+	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
+		rollback, err = h.syncRuncResolver(request.SandboxID, !policy.Empty())
+		if err != nil {
+			return nil, errord.ToGRPC(err)
+		}
+	}
 	if err := h.aclMgr.SetPolicy(request.SandboxID, policy); err != nil {
+		if rollback != nil {
+			err = errors.Join(err, rollback())
+		}
 		return nil, errord.ToGRPC(err)
 	}
 	return &runtime.SetNetworkPolicyResponse{}, nil
@@ -1494,18 +1498,14 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		err := errors.New("selective_egress_v1 requires runsc and a ready node proxy")
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
 	}
-	if startReq.Runtime == config.RuntimeNameRunc && !networkPolicy.Empty() {
-		err := errors.New("network ACL is not supported by runtime runc")
-		return &runtime.StartResponse{Code: -1, Message: err.Error()},
-			errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
-	}
 	if !networkPolicy.Empty() && h.aclMgr == nil {
 		err := errors.New("network ACL is disabled")
 		return &runtime.StartResponse{Code: -1, Message: err.Error()},
 			errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
 	}
-	aclEnabled := h.aclMgr != nil && startReq.Runtime != config.RuntimeNameRunc
-	if aclEnabled {
+	aclEnabled := h.aclMgr != nil
+	managedDNS := aclEnabled && (startReq.Runtime != config.RuntimeNameRunc || !networkPolicy.Empty())
+	if managedDNS {
 		if err := validateManagedResolverMounts(startReq.Mounts); err != nil {
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
@@ -1871,23 +1871,15 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 	}
 	if aclEnabled {
-		if preparedResources.network == nil ||
-			preparedResources.network.Interface == nil ||
-			preparedResources.network.Interface.Name == "" {
-			err = errors.New("allocated network policy endpoint is missing")
-			return &runtime.StartResponse{
-				Code: -1, Message: err.Error(),
-			}, err
+		binding, bindErr := networkBinding(sandboxID, preparedResources.network)
+		if bindErr != nil {
+			return &runtime.StartResponse{Code: -1, Message: bindErr.Error()}, bindErr
 		}
 		// Retain this owner before registration becomes visible to recovery.
 		// Runtime startup and rollback need not hold the recovery barrier.
 		h.beginACLStart(sandboxID)
 		aclAttempted = true
-		err = h.aclMgr.Register(networkacl.Binding{
-			SandboxID: sandboxID,
-			IP:        preparedResources.network.Ip,
-			HostVeth:  preparedResources.network.Interface.Name,
-		}, networkPolicy)
+		err = h.aclMgr.Register(binding, networkPolicy)
 		if err != nil {
 			return &runtime.StartResponse{
 				Code: -1, Message: fmt.Sprintf("failed to install network ACL: %v", err),
@@ -1899,7 +1891,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		sandboxID,
 		defaults,
 		preparedResources.network.Ip,
-		aclEnabled,
+		managedDNS,
 		preparedFilesystem.Mounts(),
 		imageProcess,
 		startReq.InjectEntrypoint,
