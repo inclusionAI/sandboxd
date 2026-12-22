@@ -25,6 +25,8 @@ import (
 	"github.com/moby/sys/mountinfo"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func hostBind(path string, create bool) *runtime.Mount {
@@ -247,4 +249,18 @@ func TestHostPathLegacyLeafOptions(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(0750), info.Mode().Perm())
 	}
+}
+
+func TestHostPathRejectedMountIsDefinitive(t *testing.T) {
+	manager := newFSManager(newFSTestImageService())
+	root := t.TempDir()
+	manager.hostPathRoots = []config.HostPathRoot{{Path: root, Source: "absent", FSType: "xfs"}}
+	request := fsTestStartRequest("sbox-rejected")
+	request.Mounts = []*runtime.Mount{hostBind(root+"/demo/run", true)}
+	_, err := manager.Prepare(t.Context(), request)
+	require.Error(t, err)
+	// An Unknown status causes resume to treat a conclusive local refusal
+	// as an ambiguous transport result and repeatedly submit the request.
+	require.Equal(t, codes.FailedPrecondition, status.Code(startFailure(t.Context(), "filesystem preparation", err)))
+	require.NoDirExists(t, root+"/demo")
 }

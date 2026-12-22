@@ -140,7 +140,7 @@ func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) 
 		switch src := mount.GetSource().(type) {
 		case *runtime.Mount_HostPath:
 			if err := prepared.prepareHostPath(request.Runtime, mount); err != nil {
-				return nil, fmt.Errorf("prepare HostPath for %q: %w", mount.Target, err)
+				return nil, fmt.Errorf("prepare HostPath for %q: %w: %w", mount.Target, errord.ErrFailedPrecondition, err)
 			}
 		case *runtime.Mount_S3Config:
 			if err := requireReadOnlyMount(mount); err != nil {
