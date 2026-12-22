@@ -59,7 +59,8 @@ type Client struct {
 	Options Options
 
 	// Wait requests submitted during startup, before the monitor owns them.
-	startupWaits sync.Map // sandbox ID -> *rpcClient
+	startupWaits    sync.Map // sandbox ID -> *rpcClient
+	protocolLogOnce sync.Once
 }
 
 type Options struct {
@@ -73,6 +74,7 @@ type Options struct {
 	CheckpointDirectIO bool
 	BackgroundRestore  bool
 	ReflinkFilestores  bool
+	ProtocolProfile    ProtocolProfile
 }
 
 type StartArgs struct {
@@ -196,7 +198,7 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 		}
 		cmd.Dir = args.BundleDir
 	}
-	cmd.Env = os.Environ()
+	cmd.Env = runscCommandEnv(os.Environ())
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -286,7 +288,7 @@ func (c *Client) forSeededCreate(args StartArgs) (*Client, StartArgs, error) {
 
 func absoluteRunscPathFlag(key, value string) (string, error) {
 	switch key {
-	case "--log", "--debug-log", "--panic-log", "--coverage-report", "--pcap-log", "--final-metrics-log", "--profiling-metrics-log", "--profile-block", "--profile-cpu", "--profile-heap", "--profile-mutex", "--trace", "--pod-init-config", "--shared-root", "--TESTONLY-autosave-image-path":
+	case "--log", "--debug-log", "--panic-log", "--coverage-report", "--pcap-log", "--final-metrics-log", "--profiling-metrics-log", "--profile-block", "--profile-cpu", "--profile-heap", "--profile-mutex", "--trace", "--pod-init-config", "--shared-root", "--TESTONLY-autosave-image-path", "--boot-times-log", "--passt-binary", "--network-proxy-path":
 		if value != "" && !(key == "--profiling-metrics-log" && value == "-") {
 			return absoluteHostPath(value)
 		}
@@ -404,10 +406,96 @@ func outputSnippet(data []byte) string {
 	return strings.TrimSpace(strings.ToValidUTF8(string(data), "?"))
 }
 
+type startRootArgs struct {
+	payload filePayload `json:"-"`
+
+	CID string `json:"CID"`
+}
+
+func (a *startRootArgs) filePayload() []*os.File {
+	return a.payload.Files
+}
+
+func (a *startRootArgs) setFilePayload(files []*os.File) {
+	a.payload.Files = files
+}
+
+func buildStartRootArg(profile ProtocolProfile, cid string) (any, error) {
+	switch profile {
+	case ProtocolV1:
+		return &cid, nil
+	case ProtocolV2, ProtocolV3:
+		return &startRootArgs{CID: cid}, nil
+	default:
+		return nil, fmt.Errorf("unsupported runsc protocol profile %q", profile)
+	}
+}
+
+func (c *Client) logProtocolInfo(info runscBinaryInfo) {
+	c.protocolLogOnce.Do(func() {
+		logrus.WithFields(logrus.Fields{
+			"runsc_binary":     info.BinaryPath,
+			"runsc_version":    info.Version,
+			"protocol_profile": info.Profile,
+		}).Info("detected runsc protocol profile")
+	})
+}
+
+// LogProtocolInfo performs a best-effort startup probe so the daemon logs the
+// detected runsc binary, version, and protocol profile early.
+func (c *Client) LogProtocolInfo(ctx context.Context) {
+	info, err := c.RuntimeProtocolInfo(ctx)
+	if err != nil {
+		logrus.WithError(err).WithField("runsc_binary", c.Binary).Debug("skip eager runsc protocol probe")
+		return
+	}
+	c.logProtocolInfo(info)
+}
+
+func (c *Client) resolveProtocol(ctx context.Context) (ProtocolProfile, error) {
+	info, err := detectProtocolInfo(ctx, c.Binary, c.Options.ProtocolProfile)
+	if err != nil {
+		return "", err
+	}
+	c.logProtocolInfo(info)
+	return info.Profile, nil
+}
+
+// RuntimeProtocolInfo returns the effective protocol profile and, when the
+// binary is probeable, its resolved path and reported version string.
+func (c *Client) RuntimeProtocolInfo(ctx context.Context) (runscBinaryInfo, error) {
+	profile, explicit, err := resolveProtocolOverride(c.Options.ProtocolProfile)
+	if err != nil {
+		return runscBinaryInfo{}, err
+	}
+	if explicit {
+		info := runscBinaryInfo{
+			BinaryPath: c.Binary,
+			Profile:    profile,
+		}
+		if probed, probeErr := probeRunscBinary(ctx, c.Binary); probeErr == nil {
+			info.BinaryPath = probed.BinaryPath
+			info.Version = probed.Version
+		}
+		c.logProtocolInfo(info)
+		return info, nil
+	}
+	info, err := probeRunscBinary(ctx, c.Binary)
+	if err != nil {
+		return runscBinaryInfo{}, err
+	}
+	c.logProtocolInfo(info)
+	return info, nil
+}
+
 // Start configures external networking with a cached TAP FD and starts the root
 // container through gVisor's existing control RPCs.
 func (c *Client) Start(ctx context.Context, args StartArgs) error {
 	logrus.Debugf("runsc start rpc flow started, id: %s", args.ID)
+	profile, err := c.resolveProtocol(ctx)
+	if err != nil {
+		return fmt.Errorf("detect runsc protocol for %s: %w", args.ID, err)
+	}
 	state, err := c.loadState(args.ID)
 	if err != nil {
 		return fmt.Errorf("load runsc state for %s: %w", args.ID, err)
@@ -422,11 +510,15 @@ func (c *Client) Start(ctx context.Context, args StartArgs) error {
 	defer tap.Close()
 	logrus.Debugf("runsc start opened TAP, id: %s", args.ID)
 
-	networkArgs, err := BuildNetworkArgs(args.Network, tap)
+	networkArgs, err := buildNetworkArgsForProfile(profile, args.Network, tap)
 	if err != nil {
 		return err
 	}
-	logrus.Debugf("runsc start built network args, id: %s", args.ID)
+	startRootArg, err := buildStartRootArg(profile, args.ID)
+	if err != nil {
+		return err
+	}
+	logrus.Debugf("runsc start built network args, id: %s, profile: %s", args.ID, profile)
 
 	logrus.Debugf("runsc start connecting control socket, id: %s, socket: %s", args.ID, state.Sandbox.ControlSocketPath)
 	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
@@ -439,7 +531,7 @@ func (c *Client) Start(ctx context.Context, args StartArgs) error {
 		conn.Close()
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
-	if err := callContextWithTimeout(ctx, conn, contMgrRootContainerStart, &args.ID, nil, 30*time.Second); err != nil {
+	if err := callContextWithTimeout(ctx, conn, contMgrRootContainerStart, startRootArg, nil, 30*time.Second); err != nil {
 		conn.Close()
 		return fmt.Errorf("start root container %s: %w", args.ID, err)
 	}
@@ -481,6 +573,7 @@ func (c *Client) Checkpoint(
 	}
 	args = append(args, "--image-path", imageDir, id)
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd.Env = runscCommandEnv(os.Environ())
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -537,6 +630,10 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 		return fmt.Errorf("network interface is nil for %s", args.ID)
 	}
 
+	profile, err := c.resolveProtocol(ctx)
+	if err != nil {
+		return fmt.Errorf("detect runsc protocol for %s: %w", args.ID, err)
+	}
 	state, err := c.loadState(args.ID)
 	if err != nil {
 		return fmt.Errorf("load runsc state for %s: %w", args.ID, err)
@@ -547,7 +644,7 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	}
 	defer tap.Close()
 
-	networkArgs, err := BuildNetworkArgs(args.Network, tap)
+	networkArgs, err := buildNetworkArgsForProfile(profile, args.Network, tap)
 	if err != nil {
 		return err
 	}
@@ -826,6 +923,7 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 	args = append(args, id)
 
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd.Env = runscCommandEnv(os.Environ())
 	// A surviving child may inherit stdout/stderr even after the CLI is
 	// killed. Bound pipe draining as well as the command's lifetime.
 	cmd.WaitDelay = time.Second
@@ -854,6 +952,7 @@ var nativeStateFilename = regexp.MustCompile(`^([\w+.-]+)_sandbox:[\w+.-]+\.stat
 func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 	args := append(c.globalArgs(), "list", "--format", "json")
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd.Env = runscCommandEnv(os.Environ())
 	// Bound inherited pipes if a child outlives the canceled list process.
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
@@ -976,6 +1075,9 @@ func (c *Client) markStateRunning(id string) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("parse runsc state %s: %w", path, err)
+	}
+	if raw == nil {
+		return fmt.Errorf("parse runsc state %s: expected JSON object", path)
 	}
 	raw["status"] = json.RawMessage(`"running"`)
 

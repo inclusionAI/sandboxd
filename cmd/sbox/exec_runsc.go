@@ -18,12 +18,26 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 )
+
+const gvisorSidecarBinariesDirEnvPrefix = "GVISOR_SIDECAR_BINARIES_DIR="
+
+func runscCommandEnv(base []string) []string {
+	env := make([]string, 0, len(base))
+	for _, entry := range base {
+		if strings.HasPrefix(entry, gvisorSidecarBinariesDirEnvPrefix) {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return env
+}
 
 type runscExecRunner struct {
 	binary        string
@@ -59,7 +73,9 @@ func (r *runscExecRunner) command(
 	}
 	args = append(args, request.sandboxID, request.command)
 	args = append(args, request.args...)
-	return exec.Command(r.binary, args...)
+	cmd := exec.Command(r.binary, args...)
+	cmd.Env = runscCommandEnv(os.Environ())
+	return cmd
 }
 
 func (r *runscExecRunner) execWithoutTTY(request execRequest) error {

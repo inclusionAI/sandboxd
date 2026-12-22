@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -40,13 +41,28 @@ var _ runtimecore.CheckpointRestoreCapabilitiesProvider = &Handler{}
 var _ runtimecore.SandboxDefaultsProvider = &Handler{}
 
 const (
-	ImageName                  = "rootfs.img"
-	SplitSeparator             = "__.__"
-	checkpointImageName        = "checkpoint.img"
-	runscRestoreCleanupTimeout = 20 * time.Second
-	checkpointHandoffPath      = "/proc/gvisor/checkpoint"
-	restoreEnvPath             = "/proc/gvisor/spec_environ"
+	ImageName                    = "rootfs.img"
+	SplitSeparator               = "__.__"
+	checkpointImageName          = "checkpoint.img"
+	runtimeManifestFileName      = "runtime-manifest.json"
+	runtimeManifestSchemaVersion = 1
+	runscRestoreCleanupTimeout   = 20 * time.Second
+	checkpointHandoffPath        = "/proc/gvisor/checkpoint"
+	restoreEnvPath               = "/proc/gvisor/spec_environ"
 )
+
+type protocolInfoProvider interface {
+	RuntimeProtocolInfo(context.Context) (runscBinaryInfo, error)
+}
+
+type runtimeManifest struct {
+	SchemaVersion   int             `json:"schema_version"`
+	Runtime         string          `json:"runtime"`
+	RunscVersion    string          `json:"runsc_version"`
+	ProtocolProfile ProtocolProfile `json:"protocol_profile"`
+	Arch            string          `json:"arch"`
+	CreatedAt       string          `json:"created_at"`
+}
 
 // Handler manages the runsc sandbox lifecycle.
 type Handler struct {
@@ -99,18 +115,21 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		return nil, fmt.Errorf("initialize EROFS loop manager: %w", err)
 	}
 
+	client := NewClientWithOptions(bin, runscRoot, Options{
+		ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
+		Platform:           platform,
+		FilestoreDir:       cfg.RuntimeConfig.FilestoreDir,
+		OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
+		DebugLogPath:       runscLogPath,
+		IgnoreCgroups:      cfg.DisableCgroup,
+		CheckpointDirectIO: cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+		BackgroundRestore:  cfg.RuntimeConfig.Runsc.BackgroundRestore,
+		ReflinkFilestores:  checkpointMode == "reflink",
+	})
+	client.LogProtocolInfo(context.Background())
+
 	return &Handler{
-		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:           platform,
-			FilestoreDir:       cfg.RuntimeConfig.FilestoreDir,
-			OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:       runscLogPath,
-			IgnoreCgroups:      cfg.DisableCgroup,
-			CheckpointDirectIO: cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:  cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			ReflinkFilestores:  checkpointMode == "reflink",
-		}),
+		runsc:                  client,
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
 		filestoreDir:           cfg.RuntimeConfig.FilestoreDir,
@@ -244,20 +263,79 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 	); err != nil {
 		return err
 	}
-	if state == nil {
-		return nil
-	}
 	if err := os.MkdirAll(config.Directory, 0700); err != nil {
 		return err
 	}
-	if privateManagedHosts(state) {
-		if err := writeHostsSeed(config.Directory, seed); err != nil {
+	if state != nil {
+		if privateManagedHosts(state) {
+			if err := writeHostsSeed(config.Directory, seed); err != nil {
+				return errors.Join(err, removeManagedHostsFiles(config.Directory))
+			}
+		}
+		if err := runtimecore.WriteManagedHostsState(config.Directory, state); err != nil {
 			return errors.Join(err, removeManagedHostsFiles(config.Directory))
 		}
 	}
-	if err := runtimecore.WriteManagedHostsState(config.Directory, state); err != nil {
-		return errors.Join(err, removeManagedHostsFiles(config.Directory))
+	if err := r.writeRuntimeManifest(ctx, config.Directory); err != nil {
+		return err
 	}
+	return nil
+}
+
+func (r *Handler) writeRuntimeManifest(ctx context.Context, directory string) error {
+	manifest := runtimeManifest{
+		SchemaVersion: runtimeManifestSchemaVersion,
+		Runtime:       config.RuntimeNameRunsc,
+		Arch:          runtime.GOARCH,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if provider, ok := r.runsc.(protocolInfoProvider); ok {
+		info, err := provider.RuntimeProtocolInfo(ctx)
+		if err != nil {
+			logrus.WithError(err).Warn("detect runsc version for checkpoint runtime manifest")
+		} else {
+			manifest.RunscVersion = info.Version
+			manifest.ProtocolProfile = info.Profile
+		}
+	}
+
+	data, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode runtime manifest: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(directory, "."+runtimeManifestFileName+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("write runtime manifest: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write runtime manifest: %w", err)
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write runtime manifest: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write runtime manifest: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("write runtime manifest: %w", err)
+	}
+	if err := os.Rename(tmpPath, filepath.Join(directory, runtimeManifestFileName)); err != nil {
+		return fmt.Errorf("write runtime manifest: %w", err)
+	}
+	cleanup = false
 	return nil
 }
 
