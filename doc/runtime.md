@@ -110,7 +110,9 @@ When upgrading custom base specs or callers that previously relied on duplicate 
 
 ## HostPath directory creation
 
-A trusted client may send `Mount.create_if_missing = true` for an absolute HostPath directory bind when the selected `RuntimeInfo.supports_host_path_creation` is true. Authorize the requested path before scheduling. The capability covers start and restore. It says nothing about which roots exist on the worker. With no matching root only the final directory can be created. Ordinary mounts without the flag remain unchanged outside configured roots.
+A trusted client may send `Mount.create_if_missing = true` for an absolute HostPath directory bind when the selected `RuntimeInfo.supports_host_path_creation` is true. Authorize the requested path before scheduling. The capability covers start and restore. It says nothing about which roots exist on the worker. With no matching root only the final directory can be created. Outside configured roots, an ordinary mount keeps its original behavior unless it shares an exact source path with a creation request.
+
+If several bind targets share a HostPath, sandboxd uses the first request with creation enabled to prepare the directory once. All targets bind the same verified directory in their original order, even if a non-creating target comes first. Each retains its own creation flag and mount options. For runsc, sandboxd normalizes an explicit `disable_file_handle_sharing` on each target after opening the shared directory.
 
 To allow missing parents, provision the storage mount first and add a separate entry per non-overlapping mount to the worker TOML. Example for a dedicated XFS filesystem mounted at its root
 

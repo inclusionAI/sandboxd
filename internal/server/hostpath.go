@@ -172,9 +172,41 @@ func openHostDirectory(m *runtime.Mount, root *config.HostPathRoot) (int, error)
 	return fd, nil
 }
 
-// A bind from the descriptor pins the verified leaf across the runtime's
-// subsequent path lookup. Never clone submounts of a verified root.
-func (p *preparedFS) prepareHostPath(runtimeClass string, m *runtime.Mount) error {
+// Group only exact HostPath binds, before image and S3 mounts are rewritten.
+// Keep the original target order and validate non-bind sources independently.
+func groupHostPaths(mounts []*runtime.Mount) [][]*runtime.Mount {
+	var groups [][]*runtime.Mount
+	byPath := make(map[string]int)
+	for _, m := range mounts {
+		src, ok := m.GetSource().(*runtime.Mount_HostPath)
+		if !ok {
+			continue
+		}
+		if m.Type != "bind" {
+			groups = append(groups, []*runtime.Mount{m})
+			continue
+		}
+		i, found := byPath[src.HostPath]
+		if !found {
+			i = len(groups)
+			byPath[src.HostPath] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], m)
+	}
+	return groups
+}
+
+func (p *preparedFS) prepareHostPath(runtimeClass string, mounts ...*runtime.Mount) error {
+	// Only the first creator supplies creation attributes. Consumers keep
+	// their own intent and bind options regardless of their position.
+	m := mounts[0]
+	for _, candidate := range mounts {
+		if candidate.CreateIfMissing {
+			m = candidate
+			break
+		}
+	}
 	path := m.GetHostPath()
 	var root *config.HostPathRoot
 	for _, r := range p.manager.hostPathRoots {
@@ -194,17 +226,29 @@ func (p *preparedFS) prepareHostPath(runtimeClass string, m *runtime.Mount) erro
 		return err
 	}
 	defer unix.Close(fd)
-	if runtimeClass == config.RuntimeNameRunsc && m.CreateIfMissing {
-		if err := normalizeRunscHostOptions(fd, m); err != nil {
+	for _, target := range mounts {
+		if runtimeClass == config.RuntimeNameRunsc && m.CreateIfMissing {
+			if err := normalizeRunscHostOptions(fd, target); err != nil {
+				return err
+			}
+		}
+		recursive := root == nil && slices.Contains(target.Options, "rbind")
+		if err := p.stageHostPath(fd, target, recursive); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// A bind from the descriptor pins the verified leaf across the runtime's
+// subsequent path lookup. Never clone submounts of a verified root.
+func (p *preparedFS) stageHostPath(fd int, m *runtime.Mount, recursive bool) error {
 	stage, err := os.MkdirTemp("/run", "sandboxd-hostpath-")
 	if err != nil {
 		return err
 	}
 	flags := uintptr(unix.MS_BIND)
-	if root == nil && slices.Contains(m.Options, "rbind") {
+	if recursive {
 		flags |= unix.MS_REC
 	}
 	if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", fd), stage, "", flags, ""); err != nil {
