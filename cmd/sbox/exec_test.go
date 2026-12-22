@@ -15,6 +15,7 @@
 package main
 
 import (
+	"strings"
 	"syscall"
 	"testing"
 
@@ -70,6 +71,29 @@ func TestRunscExecCommand(t *testing.T) {
 		"-c",
 		"echo ok",
 	}, command.Args)
+}
+
+func TestRunscExecCommandStripsSidecarBinariesDir(t *testing.T) {
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "/stale/gvisor-bin")
+	t.Setenv("SBOX_TEST_PRESERVE", "yes")
+
+	runner := &runscExecRunner{
+		binary: "/usr/local/bin/runsc",
+		root:   "/run/runsc",
+	}
+	command := runner.command(execRequest{
+		sandboxID: "sbox-test",
+		command:   "/bin/sh",
+	})
+
+	var sawPreserved bool
+	for _, entry := range command.Env {
+		assert.False(t, strings.HasPrefix(entry, gvisorSidecarBinariesDirEnvPrefix))
+		if entry == "SBOX_TEST_PRESERVE=yes" {
+			sawPreserved = true
+		}
+	}
+	assert.True(t, sawPreserved, "unrelated env vars must be preserved")
 }
 
 func TestParseRuncExecUser(t *testing.T) {
