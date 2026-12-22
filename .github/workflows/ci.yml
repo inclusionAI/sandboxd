@@ -123,6 +123,22 @@ jobs:
           sudo modprobe fuse
           test -c /dev/fuse
 
+      - name: Verify HostPath staging and crash recovery
+        shell: bash
+        run: |
+          cases=(TestHostPathStaging TestHostPathSharedSource TestHostPathCreationOrder TestHostPathCrashRecovery)
+          pattern=$(IFS='|'; echo "${cases[*]}")
+          go test -c -o "$RUNNER_TEMP/hostpath.test" ./internal/server
+          sudo unshare -m --propagation private env SANDBOXD_RUN_HOSTPATH_INTEGRATION=1 \
+            "$RUNNER_TEMP/hostpath.test" -test.v -test.timeout 2m -test.run "^($pattern)$" | tee "$RUNNER_TEMP/hostpath.log"
+          if grep -q -- '--- SKIP:' "$RUNNER_TEMP/hostpath.log"; then
+            echo "HostPath integration test skipped"
+            exit 1
+          fi
+          for name in "${cases[@]}"; do
+            grep -q "^--- PASS: $name (" "$RUNNER_TEMP/hostpath.log" || { echo "$name did not pass"; exit 1; }
+          done
+
       - name: Run privileged storage tests
         run: make storage-test
 
