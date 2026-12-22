@@ -47,7 +47,18 @@ type Config struct {
 	StoreDir string `json:"stateDir" toml:"storeDir"`
 }
 
+// HostPathRoot permits recursive directory creation on one exact worker mount.
+type HostPathRoot struct {
+	Path   string `toml:"path" json:"path"`
+	Source string `toml:"source" json:"source"`
+	FSType string `toml:"fs_type" json:"fsType"`
+	// FSRoot is the bind source within the filesystem. Empty means "/".
+	FSRoot string `toml:"fs_root" json:"fsRoot"`
+}
+
 type PluginConfig struct {
+	HostPathRoots []HostPathRoot `toml:"host_path_roots" json:"hostPathRoots,omitempty"`
+
 	NetworkConfig `toml:"network" json:"network"`
 
 	RuntimeConfig `toml:"runtime" json:"runtime"`

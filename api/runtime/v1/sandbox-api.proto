@@ -198,6 +198,9 @@ message Mount {
   string target = 2;
   // Options contains zero or more fstab-style mount options.
   repeated string options = 3;
+  // Only for HostPath binds. The worker decides whether missing parents may be created.
+  bool create_if_missing = 4;
+  HostPathCreateOptions create_options = 5;
   oneof source {
     // HostPath is a host path for bind mounts or a volume name.
     string host_path = 10;
@@ -529,6 +532,8 @@ message RuntimeInfo {
   string restore_env_path = 4;
   // True when runsc can admit PROXY delivery on this node.
   bool selective_egress_v1 = 6;
+  // The server handles HostPath directory creation on Start, including restore.
+  bool supports_host_path_creation = 7;
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.
@@ -550,4 +555,12 @@ message ProcessUser {
 enum TrafficDelivery {
   DIRECT = 0; // No proxy requirement; another matching rule can still require it.
   PROXY = 1;
+}
+
+// HostPathCreateOptions specifies the initial attributes of a new HostPath directory.
+message HostPathCreateOptions {
+  // Applied only to a newly created leaf. Mode contains Unix permission bits (0000..0777).
+  uint32 uid = 1;
+  uint32 gid = 2;
+  uint32 mode = 3;
 }
