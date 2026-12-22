@@ -9,8 +9,8 @@ COPY go.mod go.sum /tmp/sandboxd-deps/
 
 RUN cd /tmp/sandboxd-deps && go mod download
 
-# The generator stays on its pinned Bookworm toolchain. Data plane tests
-# need nft with bridge broute support, as shipped in Ubuntu 24.04.
+# Keep the generator on its pinned Bookworm toolchain and test the data
+# plane with Ubuntu 24.04 networking tools.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 COPY --from=tools /usr/local/go /usr/local/go
 COPY --from=tools /tmp/go-mod /tmp/go-mod
