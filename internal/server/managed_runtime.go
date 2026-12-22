@@ -294,16 +294,11 @@ func (h *sandboxService) configureManagedRuntime(request *runtime.StartRequest, 
 	}
 	standalone := profileName == dindCollection
 	if standalone {
-		if dir := profile.ToolsDir; dir != "" {
-			if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
-				return nil, fmt.Errorf("invalid DinD tools directory")
-			}
-			info, err := os.Lstat(dir)
+		if profile.ToolsDir != "" {
+			// Only the per-request copy carries the verified bundle identity.
+			profile.ToolsDigest, err = verifyDinDTools(profile.ToolsDir, root)
 			if err != nil {
-				return nil, fmt.Errorf("DinD tools directory: %w", err)
-			}
-			if !info.IsDir() {
-				return nil, fmt.Errorf("invalid DinD tools directory")
+				return nil, err
 			}
 		}
 		for _, m := range request.Mounts {

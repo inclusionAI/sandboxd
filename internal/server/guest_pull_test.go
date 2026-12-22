@@ -118,6 +118,7 @@ func TestBuildProfileRejectsOtherRepositoriesAndTags(t *testing.T) {
 func TestDinDToolsMount(t *testing.T) {
 	h := &sandboxService{}
 	dir := t.TempDir()
+	writeDinDTestTools(t, dir, "bridge")
 	require.NoError(t, toml.Unmarshal([]byte(fmt.Sprintf(`
 [plugin.dind]
 allowed_tenants = ["trusted"]

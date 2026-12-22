@@ -592,13 +592,14 @@ registry = "registry.example.com"
 ```
 
 Pass `extra_config={"dind": True}` at creation and on restore.
-This preserves the requested rootfs and adds one read-only bind at
+This preserves the requested rootfs and adds a read-only bind at
 `/opt/akernel-images`. The guest reads its token from `.metadata/token`.
 The generated `/etc/hosts` maps `sandboxd.akernel.internal` to the bridge.
 If you supply your own hosts file, include the mapping yourself. The
 private hosts file survives restore, so keep the same bridge address.
-Docker startup and writable storage belong to the guest. Collection
-state uses `<rootDir>/dind` unless a managed runtime root is configured.
+The guest starts Docker once. On a node with shared root filestore support, runsc supplies a private writable directory at `/var/lib/akernel-image-snapshots` that shares the sandbox root quota. Leave this path free of user mounts. Collection state uses `<rootDir>/dind` unless a managed runtime root is configured.
+
+Optionally set `[plugin.dind].tools_dir` to an immutable node directory such as `/opt/akernel/dind`, separate from the managed runtime root. Sandboxd mounts it read-only at `/__dind` and verifies the output of `sha256sum akernel-image-bridge start-docker containerd.toml daemon.json > SHA256SUMS` before creation and restore. Restore requires the same path and identical files. Keep the matching node image available until all its checkpoints expire. Leaving `tools_dir` unset preserves the original guest-supplied tools layout and profile fingerprint.
 
 The existing managed tool profiles can still set `dind = true` to use
 their pinned image and writable storage. The two request modes are

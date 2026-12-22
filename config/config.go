@@ -83,6 +83,7 @@ type ManagedRuntimeConfig struct {
 type ManagedRuntimeProfile struct {
 	// Set only by [plugin.dind]. Keep the mount layout in the checkpoint fingerprint.
 	ToolsDir         string `toml:"-" json:"toolsDir,omitempty"`
+	ToolsDigest      string `toml:"-" json:"toolsDigest,omitempty"`
 	DinD             bool   `toml:"dind" json:"dind,omitempty"`
 	Image            string `toml:"image" json:"image"`
 	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
