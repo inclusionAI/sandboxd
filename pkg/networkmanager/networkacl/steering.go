@@ -42,6 +42,7 @@ type steering struct {
 	ifIndex     uint32
 	healthy     atomic.Bool
 	useIPTables bool
+	bridgeOnly  bool
 }
 
 var linkName = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,15}$`)
@@ -91,6 +92,14 @@ func localEndpoints(raw []string, listener uint16) ([]netip.AddrPort, error) {
 	return endpoints, nil
 }
 
+func (s *steering) target() string {
+	host := ""
+	if s.bridgeOnly {
+		host = s.gateway
+	}
+	return host + ":" + strconv.Itoa(int(s.port))
+}
+
 func (s *steering) rules() string {
 	var reserved, direct strings.Builder
 	source := fmt.Sprintf("iifname %q", s.bridge)
@@ -109,7 +118,7 @@ func (s *steering) rules() string {
 	}
 	return fmt.Sprintf(`create table ip sd_delivery { comment "sandboxd selective v1"; }
 add chain ip sd_delivery pre { type filter hook prerouting priority %[7]s; policy accept; }
-%[4]sadd rule ip sd_delivery pre %[6]s meta mark & 0x07000000 == 0x02000000 meta l4proto tcp tproxy to :%[2]d meta mark set meta mark | 0x04000000 counter accept
+%[4]sadd rule ip sd_delivery pre %[6]s meta mark & 0x07000000 == 0x02000000 meta l4proto tcp tproxy to %[2]s meta mark set meta mark | 0x04000000 counter accept
 add rule ip sd_delivery pre %[6]s meta mark & 0x07000000 == 0x02000000 counter drop
 add chain ip sd_delivery forward { type filter hook forward priority -10; policy accept; }
 add rule ip sd_delivery forward %[6]s meta mark & 0x03000000 == 0x02000000 counter drop
@@ -117,7 +126,7 @@ add rule ip sd_delivery forward %[6]s oifname "%[1]s" meta mark & 0x07000000 != 
 add chain ip sd_delivery input { type filter hook input priority -10; policy accept; }
 add rule ip sd_delivery input %[6]s ip daddr %[3]s meta l4proto { tcp, udp } th dport 53 meta mark & 0x07000000 == 0x01000000 accept
 %[5]sadd rule ip sd_delivery input %[6]s meta mark & 0x07000000 { 0x01000000, 0x02000000 } counter drop
-`, s.bridge, s.port, s.gateway, reserved.String(), direct.String(), source, priority)
+`, s.bridge, s.target(), s.gateway, reserved.String(), direct.String(), source, priority)
 }
 
 // If PREROUTING is missing, or its route disappears, neither a pending
@@ -243,7 +252,11 @@ func (s *steering) owned() (bool, error) {
 // CleanupDisabled handles a restart that disables the entire ACL plugin.
 // A node that never enabled delivery must not require nft or policy routing.
 func CleanupDisabled(db store.DbStore, bridge string) error {
-	return (&Manager{store: db}).disableSteering(bridge)
+	m := &Manager{store: db}
+	if err := m.disableSteering(bridge); err != nil {
+		return err
+	}
+	return m.configureControl(bridge, 0, 0)
 }
 
 func (m *Manager) disableSteering(bridge string) error {
@@ -405,10 +418,10 @@ func (m *Manager) monitorSteering() {
 
 // ss -H -4 -lnt prints state, queues, local endpoint, then peer.
 // The peer wildcard says nothing about the actual bind address.
-func transparentListener(out string, port uint16) bool {
+func transparentListener(out, endpoint string) bool {
 	fields := strings.Fields(out)
 	return len(fields) >= 5 && fields[0] == "LISTEN" && strings.Count(out, "LISTEN") == 1 &&
-		fields[3] == "0.0.0.0:"+strconv.Itoa(int(port)) && strings.Contains(out, "transparent")
+		fields[3] == endpoint && strings.Contains(out, "transparent")
 }
 
 // Admission reads the last sample without invoking external tools;
@@ -418,13 +431,25 @@ func (s *steering) probe() bool {
 	if err != nil || uint32(link.Attrs().Index) != s.ifIndex {
 		return false
 	}
+	endpoint := s.target()
+	if s.bridgeOnly {
+		if !bridgeAddress(link, s.gateway) {
+			return false
+		}
+		guard, err := runNetworkTool("", "nft", "-n", "-s", "list", "chain", "ip", "sd_control", "input")
+		if err != nil || !strings.Contains(guard, fmt.Sprintf("ip daddr %s tcp dport %d counter drop", s.gateway, s.port)) {
+			return false
+		}
+	} else {
+		endpoint = "0.0.0.0" + endpoint
+	}
 	// A normal listening socket is not an IP_TRANSPARENT endpoint.
 	out, err := runNetworkTool("", "ss", "-H", "-4", "-lnt", "--inet-sockopt", "sport", "=", fmt.Sprintf(":%d", s.port))
-	if err != nil || !transparentListener(out, s.port) {
+	if err != nil || !transparentListener(out, endpoint) {
 		return false
 	}
 	pre, err := runNetworkTool("", "nft", "list", "chain", "ip", "sd_delivery", "pre")
-	if err != nil || !strings.Contains(pre, fmt.Sprintf("tproxy to :%d ", s.port)) {
+	if err != nil || !strings.Contains(pre, "tproxy to "+s.target()+" ") {
 		return false
 	}
 	forward, err := runNetworkTool("", "nft", "list", "chain", "ip", "sd_delivery", "forward")

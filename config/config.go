@@ -456,6 +456,9 @@ type NetworkConfig struct {
 	// proxy. It is disabled by default so existing nodes keep their current
 	// networking and resolver behavior.
 	EnableNetworkACL bool `toml:"enable_network_acl" json:"enableNetworkACL"`
+	// BridgeControlPort restricts runtime control and delivery to the bridge IPv4.
+	BridgeControlPort uint16 `toml:"bridge_control_port" json:"bridgeControlPort"`
+
 	// SelectiveEgressPort opts in to IPv4 TCP TPROXY on the sandbox bridge.
 	// Zero disables node steering. The listener must be owned by trusted Egress.
 	SelectiveEgressPort uint16 `toml:"selective_egress_port" json:"selectiveEgressPort"`
