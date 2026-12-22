@@ -173,41 +173,49 @@ func openHostDirectory(m *runtime.Mount, root *config.HostPathRoot) (int, error)
 	return fd, nil
 }
 
-// Group only exact HostPath binds, before image and S3 mounts are rewritten.
-// Keep the original target order and validate non-bind sources independently.
+// Prepare each directory at its first creator's position. A consumer must
+// not move a child's mkdir ahead of an explicit request for its parent.
+// These groups reference the cloned mounts without reordering the RPC list.
 func groupHostPaths(mounts []*runtime.Mount) [][]*runtime.Mount {
-	var groups [][]*runtime.Mount
+	groups := make([][]*runtime.Mount, len(mounts))
 	byPath := make(map[string]int)
-	for _, m := range mounts {
+	for i, m := range mounts {
+		if !m.GetCreateIfMissing() || m.Type != "bind" || m.GetHostPath() == "" {
+			continue
+		}
+		if _, found := byPath[m.GetHostPath()]; !found {
+			byPath[m.GetHostPath()] = i
+			groups[i] = []*runtime.Mount{m}
+		}
+	}
+	for i, m := range mounts {
 		src, ok := m.GetSource().(*runtime.Mount_HostPath)
 		if !ok {
 			continue
 		}
 		if m.Type != "bind" {
-			groups = append(groups, []*runtime.Mount{m})
+			groups[i] = []*runtime.Mount{m}
 			continue
 		}
-		i, found := byPath[src.HostPath]
-		if !found {
-			i = len(groups)
-			byPath[src.HostPath] = i
-			groups = append(groups, nil)
+		// Only a validated creator establishes directory semantics. Preserve
+		// ordinary file binds and never clean interior path components.
+		path := src.HostPath
+		if j, found := byPath[strings.TrimRight(path, "/")]; found && mounts[j].CreateIfMissing {
+			if i != j {
+				groups[j] = append(groups[j], m)
+			}
+		} else if j, found := byPath[path]; found {
+			groups[j] = append(groups[j], m)
+		} else {
+			byPath[path] = i
+			groups[i] = []*runtime.Mount{m}
 		}
-		groups[i] = append(groups[i], m)
 	}
-	return groups
+	return slices.DeleteFunc(groups, func(group []*runtime.Mount) bool { return len(group) == 0 })
 }
 
 func (p *preparedFS) prepareHostPath(runtimeClass string, mounts ...*runtime.Mount) error {
-	// Only the first creator supplies creation attributes. Consumers keep
-	// their own intent and bind options regardless of their position.
 	m := mounts[0]
-	for _, candidate := range mounts {
-		if candidate.CreateIfMissing {
-			m = candidate
-			break
-		}
-	}
 	path := m.GetHostPath()
 	var root *config.HostPathRoot
 	for _, r := range p.manager.hostPathRoots {

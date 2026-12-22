@@ -15,6 +15,7 @@
 package server
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -274,15 +275,18 @@ func TestHostPathSharedSource(t *testing.T) {
 	for _, policy := range []string{"configured", "ordinary"} {
 		for _, first := range []string{"creator", "consumer"} {
 			for _, mode := range []string{"plain", "explicit"} {
-				t.Run(policy+"/"+first+"/"+mode, func(t *testing.T) {
-					checkSharedHostPath(t, policy, first, mode)
-				})
+				for _, suffix := range []string{"", "/", "//"} {
+					name := fmt.Sprintf("%s/%s/%s/slashes=%d", policy, first, mode, len(suffix))
+					t.Run(name, func(t *testing.T) {
+						checkSharedHostPath(t, policy, first, mode, suffix)
+					})
+				}
 			}
 		}
 	}
 }
 
-func checkSharedHostPath(t *testing.T, policy, first, mode string) {
+func checkSharedHostPath(t *testing.T, policy, first, mode, suffix string) {
 	t.Helper()
 	root, dir := hostPathTestRoot(t)
 	manager := newFSManager(newFSTestImageService())
@@ -294,7 +298,7 @@ func checkSharedHostPath(t *testing.T, policy, first, mode string) {
 	}
 	const option = "disable_file_handle_sharing"
 	creator := hostBind(leaf, true)
-	consumer := hostBind(leaf, false)
+	consumer := hostBind(leaf+suffix, false)
 	consumer.Target = "/other"
 	consumer.Options = []string{"rw", "bind"}
 	want := []string{"rw", "bind"}
@@ -313,9 +317,10 @@ func checkSharedHostPath(t *testing.T, policy, first, mode string) {
 	defer prepared.Rollback()
 	mounts := prepared.Mounts()
 	require.Len(t, mounts, 2)
+	require.Equal(t, leaf+suffix, consumer.GetHostPath())
+	require.Equal(t, leaf, creator.GetHostPath())
 	for i, m := range mounts {
-		require.Equal(t, leaf, req.Mounts[i].GetHostPath())
-		require.NotEqual(t, leaf, m.GetHostPath())
+		require.NotEqual(t, req.Mounts[i].GetHostPath(), m.GetHostPath())
 		require.Equal(t, req.Mounts[i].Target, m.Target)
 		require.Equal(t, req.Mounts[i].CreateIfMissing, m.CreateIfMissing)
 		if m.Target == "/other" {
@@ -337,15 +342,74 @@ func checkSharedHostPath(t *testing.T, policy, first, mode string) {
 	}
 }
 
-func TestHostPathGroupsOnlyExactBinds(t *testing.T) {
-	consumer := hostBind("/data/leaf", false)
+func TestHostPathCreationOrder(t *testing.T) {
+	if os.Getenv("SANDBOXD_RUN_HOSTPATH_INTEGRATION") != "1" {
+		t.Skip("requires CAP_SYS_ADMIN in a private mount namespace and chown")
+	}
+	for _, policy := range []string{"configured", "ordinary"} {
+		for _, first := range []string{"reader", "parent"} {
+			t.Run(policy+"/"+first, func(t *testing.T) {
+				root, dir := hostPathTestRoot(t)
+				manager := newFSManager(newFSTestImageService())
+				manager.hostPathStageDir = t.TempDir() + "/stages"
+				if policy == "configured" {
+					manager.hostPathRoots = []config.HostPathRoot{root}
+				}
+				parent := hostBind(dir+"/p", true)
+				parent.Target = "/parent"
+				parent.CreateOptions = &runtime.HostPathCreateOptions{Uid: 10001, Gid: 10002, Mode: 0700}
+				child := hostBind(dir+"/p/c", true)
+				child.Target = "/writer"
+				reader := hostBind(dir+"/p/c", false)
+				reader.Target = "/reader"
+				req := fsTestStartRequest("sbox-order")
+				req.Mounts = []*runtime.Mount{parent, child, reader}
+				if first == "reader" {
+					req.Mounts = []*runtime.Mount{reader, parent, child}
+				}
+				for attempt := 0; attempt < 2; attempt++ {
+					prepared, err := manager.Prepare(t.Context(), req)
+					require.NoError(t, err)
+					prepared.Rollback()
+					require.Len(t, prepared.Mounts(), 3)
+					for i, m := range prepared.Mounts() {
+						require.Equal(t, req.Mounts[i].Target, m.Target)
+						require.Equal(t, req.Mounts[i].CreateIfMissing, m.CreateIfMissing)
+					}
+					var st unix.Stat_t
+					require.NoError(t, unix.Stat(parent.GetHostPath(), &st))
+					t.Logf("attempt %d, parent %d:%d %04o", attempt, st.Uid, st.Gid, st.Mode&0777)
+					require.Equal(t, uint32(10001), st.Uid)
+					require.Equal(t, uint32(10002), st.Gid)
+					require.Equal(t, uint32(0700), st.Mode&0777)
+					require.DirExists(t, child.GetHostPath())
+					parent.CreateOptions = &runtime.HostPathCreateOptions{Uid: 10003, Gid: 10004, Mode: 0755}
+				}
+			})
+		}
+	}
+}
+
+func TestHostPathGroupsFollowFirstCreatorAndOnlyMatchDirectoryBinds(t *testing.T) {
+	consumer := hostBind("/data/leaf/", false)
 	creator := hostBind("/data/leaf", true)
+	later := hostBind("/data/leaf", true)
+	later.CreateOptions = &runtime.HostPathCreateOptions{Mode: 0750}
 	other := hostBind("/data/leaf-other", true)
 	nonBind := hostBind("/data/leaf", false)
 	nonBind.Type = "tmpfs"
 	image := &runtime.Mount{Source: &runtime.Mount_ImageUrl{ImageUrl: "/data/leaf"}}
-	groups := groupHostPaths([]*runtime.Mount{nil, consumer, image, other, nonBind, creator})
-	require.Equal(t, [][]*runtime.Mount{{consumer, creator}, {other}, {nonBind}}, groups)
+	for _, path := range []string{"/data/leaf", "/data/leaf/", "/data/leaf//"} {
+		consumer.Source = &runtime.Mount_HostPath{HostPath: path}
+		groups := groupHostPaths([]*runtime.Mount{nil, consumer, image, other, nonBind, creator, later})
+		require.Equal(t, [][]*runtime.Mount{{other}, {nonBind}, {creator, consumer, later}}, groups)
+	}
+	for _, path := range []string{"/data//leaf", "/data/./leaf", "/data/x/../leaf", "/data/leaf/child"} {
+		other := hostBind(path, false)
+		require.Equal(t, [][]*runtime.Mount{{other}, {creator}}, groupHostPaths([]*runtime.Mount{other, creator}))
+	}
+	file, directory := hostBind("/file", false), hostBind("/file/", false)
+	require.Equal(t, [][]*runtime.Mount{{file}, {directory}}, groupHostPaths([]*runtime.Mount{file, directory}))
 }
 
 func TestHostPathCrashRecovery(t *testing.T) {
