@@ -33,9 +33,11 @@ import (
 )
 
 type fsManager struct {
-	rootfs *langrtmanager.LangRTManager
-	s3     *s3MountManager
-	oci    *ociMountManager
+	hostPathRoots    []config.HostPathRoot
+	hostPathStageDir string
+	rootfs           *langrtmanager.LangRTManager
+	s3               *s3MountManager
+	oci              *ociMountManager
 
 	mu              sync.Mutex
 	sandboxRootfs   map[string]*langrtmanager.LanguageRuntime
@@ -47,12 +49,13 @@ type fsManager struct {
 }
 
 type preparedFS struct {
-	manager *fsManager
-	rootfs  *langrtmanager.LanguageRuntime
-	source  *runtime.RootfsConfig
-	mounts  []*runtime.Mount
-	s3      []*runtime.S3Config
-	oci     []string
+	hostPaths []string
+	manager   *fsManager
+	rootfs    *langrtmanager.LanguageRuntime
+	source    *runtime.RootfsConfig
+	mounts    []*runtime.Mount
+	s3        []*runtime.S3Config
+	oci       []string
 }
 
 type sandboxFSState struct {
@@ -131,12 +134,16 @@ func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) 
 	}()
 
 	prepared.mounts = cloneMounts(request.Mounts)
+	for _, group := range groupHostPaths(prepared.mounts) {
+		if err := prepared.prepareHostPath(request.Runtime, group...); err != nil {
+			return nil, fmt.Errorf("prepare HostPath for %q: %w: %w", group[0].Target, errord.ErrFailedPrecondition, err)
+		}
+	}
 	for _, mount := range prepared.mounts {
 		if mount == nil {
 			continue
 		}
 		switch src := mount.GetSource().(type) {
-		case *runtime.Mount_HostPath:
 		case *runtime.Mount_S3Config:
 			if err := requireReadOnlyMount(mount); err != nil {
 				return nil, fmt.Errorf("invalid S3 mount: %w", err)
@@ -303,6 +310,9 @@ func (m *fsManager) persistCurrentState() error {
 // restarts in the same pod. State belonging to sandboxes that no longer exist
 // is re-acquired and immediately released so the underlying mount is cleaned.
 func (m *fsManager) Restore(sandboxExists func(string) bool) error {
+	// The worker holds the exclusive metadata store lock and has not
+	// admitted new starts yet. Runtime-owned binds survive this cleanup.
+	m.recoverHostPathStages()
 	if m.store == nil {
 		return nil
 	}
@@ -468,6 +478,7 @@ func (p *preparedFS) Rollback() {
 	if p == nil {
 		return
 	}
+	p.releaseHostPaths()
 	if p.rootfs != nil {
 		p.rootfs.DecRef()
 		p.rootfs = nil
