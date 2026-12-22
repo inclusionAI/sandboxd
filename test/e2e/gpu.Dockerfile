@@ -80,7 +80,7 @@ RUN set -eux; \
     asset=/tmp/gvisor.tar.bz2; \
     curl -fSL --retry 10 --retry-delay 2 --retry-all-errors \
       "${GVISOR_AMD64_URL}" -o "${asset}"; \
-    bash /usr/local/libexec/install-gvisor.sh "${asset}" \
+    GVISOR_RELEASE="${GVISOR_RELEASE}" bash /usr/local/libexec/install-gvisor.sh "${asset}" \
       "${GVISOR_AMD64_SHA512}" /usr/local/bin; \
     rm -f "${asset}" /tmp/runtime-versions.env
 

@@ -6,13 +6,18 @@
 set -euo pipefail
 export LC_ALL=C
 
-if [[ $# != 3 || ! $2 =~ ^[[:xdigit:]]{128}$ ]]; then
-    echo "usage: $0 ARCHIVE SHA512 BIN_DIRECTORY" >&2
+if [[ ($# -ne 3 && $# -ne 4) || ! $2 =~ ^[[:xdigit:]]{128}$ ]]; then
+    echo "usage: $0 ARCHIVE SHA512 BIN_DIRECTORY [GVISOR_RELEASE]" >&2
     exit 1
 fi
 archive="$(realpath "$1")"
-digest="$2"
+digest="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
 destination="$3"
+release="${4:-${GVISOR_RELEASE:-}}"
+if [[ -n "$release" && ( ${#release} -gt 128 || ! "$release" =~ ^[A-Za-z0-9._+-]+$ ) ]]; then
+    echo "invalid GVISOR_RELEASE: $release" >&2
+    exit 1
+fi
 printf '%s  %s\n' "$digest" "$archive" | sha512sum --check --status
 
 # Accept only the controlled release layout: top-level runsc and
@@ -114,3 +119,14 @@ while IFS= read -r member; do
     [[ -f "$stage/$member" && ! -L "$stage/$member" ]]
     install -m 0755 "$stage/$member" "$destination/$member"
 done <<< "$unique_members"
+
+printf '%s\n' "$digest" > "$stage/.gvisor-archive-sha512"
+chmod 0644 "$stage/.gvisor-archive-sha512"
+mv -f "$stage/.gvisor-archive-sha512" "$destination/.gvisor-archive-sha512"
+if [[ -n "$release" ]]; then
+    printf '%s\n' "$release" > "$stage/.gvisor-version"
+    chmod 0644 "$stage/.gvisor-version"
+    mv -f "$stage/.gvisor-version" "$destination/.gvisor-version"
+else
+    rm -f -- "$destination/.gvisor-version"
+fi

@@ -82,4 +82,15 @@ copy_gvisor_bundle() {
         fi
         install -m 0755 "${source}/${member}" "${destination}/${member}" || return 1
     done
+    for member in .gvisor-version .gvisor-archive-sha512; do
+        if [ ! -L "${source}/${member}" ] && [ -f "${source}/${member}" ]; then
+            if [ "${source}/${member}" -ef "${destination}/${member}" ]; then
+                continue
+            fi
+            rm -f -- "${destination}/${member}" || return 1
+            install -m 0644 "${source}/${member}" "${destination}/${member}" || return 1
+        elif [ ! "${source}" -ef "${destination}" ]; then
+            rm -f -- "${destination}/${member}" || return 1
+        fi
+    done
 }

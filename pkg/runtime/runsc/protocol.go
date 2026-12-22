@@ -16,8 +16,11 @@ package runsc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,12 +52,19 @@ const (
 
 	runscProtocolEnv                  = "SANDBOXD_RUNSC_PROTOCOL"
 	gvisorSidecarBinariesDirEnvPrefix = "GVISOR_SIDECAR_BINARIES_DIR="
+	gvisorVersionFileName             = ".gvisor-version"
+	gvisorArchiveSHA512FileName       = ".gvisor-archive-sha512"
+	maxGVisorVersionIDLen             = 128
+	maxGVisorMetadataFileBytes        = 256
 )
 
 var (
-	protocolProbeTimeout    = 3 * time.Second
-	runscReleaseDatePattern = regexp.MustCompile(`release-(\d{8})\.(\d+)`)
-	protocolCache           sync.Map // protocolCacheKey -> runscBinaryInfo
+	protocolProbeTimeout       = 3 * time.Second
+	runscReleaseDatePattern    = regexp.MustCompile(`release-(\d{8})\.(\d+)`)
+	gvisorVersionIDPattern     = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+	gvisorArchiveSHA512Pattern = regexp.MustCompile(`^[0-9A-Fa-f]{128}$`)
+	protocolCache              sync.Map // protocolCacheKey -> runscBinaryInfo
+	runscSHA256Cache           sync.Map // protocolCacheKey -> string
 )
 
 // protocolCacheKey identifies the resolved runsc binary on disk. Wrapper
@@ -71,9 +81,12 @@ type protocolCacheKey struct {
 }
 
 type runscBinaryInfo struct {
-	BinaryPath string
-	Version    string
-	Profile    ProtocolProfile
+	BinaryPath    string
+	Version       string
+	VersionID     string
+	RunscSHA256   string
+	ArchiveSHA512 string
+	Profile       ProtocolProfile
 }
 
 // runscCommandEnv returns a copy of base with GVISOR_SIDECAR_BINARIES_DIR
@@ -167,16 +180,116 @@ func resolveRunscBinary(binary string) (string, protocolCacheKey, error) {
 	return realpath, key, nil
 }
 
-func cachedRunscBinaryInfo(binary string) (runscBinaryInfo, bool) {
-	_, key, err := resolveRunscBinary(binary)
+func cachedFileSHA256(realpath string, key protocolCacheKey) (string, error) {
+	if cached, ok := runscSHA256Cache.Load(key); ok {
+		return cached.(string), nil
+	}
+	digest, err := computeFileSHA256(realpath)
 	if err != nil {
-		return runscBinaryInfo{}, false
+		return "", err
 	}
-	cached, ok := protocolCache.Load(key)
+	runscSHA256Cache.Store(key, digest)
+	return digest, nil
+}
+
+func computeFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func readTrustedMetadataFile(path string, maxBytes int64) (string, bool, error) {
+	lstat, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if lstat.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("metadata file %s must not be a symlink", path)
+	}
+	if !lstat.Mode().IsRegular() {
+		return "", false, fmt.Errorf("metadata file %s must be a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	defer f.Close()
+
+	stat, err := f.Stat()
+	if err != nil {
+		return "", false, err
+	}
+	if !stat.Mode().IsRegular() {
+		return "", false, fmt.Errorf("metadata file %s must be a regular file", path)
+	}
+	if stat.Size() > maxBytes {
+		return "", false, fmt.Errorf("metadata file %s exceeds %d bytes", path, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return "", false, fmt.Errorf("metadata file %s exceeds %d bytes", path, maxBytes)
+	}
+	return string(data), true, nil
+}
+
+func readGVisorVersionID(path string) string {
+	raw, ok, err := readTrustedMetadataFile(path, maxGVisorMetadataFileBytes)
+	if err != nil {
+		logrus.WithError(err).WithField("path", path).Warn("ignoring invalid gVisor version metadata file")
+		return ""
+	}
 	if !ok {
-		return runscBinaryInfo{}, false
+		return ""
 	}
-	return cached.(runscBinaryInfo), true
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > maxGVisorVersionIDLen || !gvisorVersionIDPattern.MatchString(trimmed) {
+		logrus.WithField("path", path).Warn("ignoring invalid gVisor version metadata file")
+		return ""
+	}
+	return trimmed
+}
+
+func readGVisorArchiveSHA512(path string) string {
+	raw, ok, err := readTrustedMetadataFile(path, maxGVisorMetadataFileBytes)
+	if err != nil {
+		logrus.WithError(err).WithField("path", path).Warn("ignoring invalid gVisor archive sha512 metadata file")
+		return ""
+	}
+	if !ok {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !gvisorArchiveSHA512Pattern.MatchString(trimmed) {
+		logrus.WithField("path", path).Warn("ignoring invalid gVisor archive sha512 metadata file")
+		return ""
+	}
+	return strings.ToLower(trimmed)
+}
+
+func readAdjacentGVisorIdentity(realpath string) (versionID, archiveSHA512 string) {
+	if realpath == "" {
+		return "", ""
+	}
+	dir := filepath.Dir(realpath)
+	versionID = readGVisorVersionID(filepath.Join(dir, gvisorVersionFileName))
+	archiveSHA512 = readGVisorArchiveSHA512(filepath.Join(dir, gvisorArchiveSHA512FileName))
+	return versionID, archiveSHA512
 }
 
 func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, error) {
@@ -184,6 +297,10 @@ func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, erro
 	if err != nil {
 		return runscBinaryInfo{}, err
 	}
+	return probeRunscBinaryResolved(ctx, realpath, key, true)
+}
+
+func probeRunscBinaryResolved(ctx context.Context, realpath string, key protocolCacheKey, warnUnmatched bool) (runscBinaryInfo, error) {
 	if cached, ok := protocolCache.Load(key); ok {
 		return cached.(runscBinaryInfo), nil
 	}
@@ -211,7 +328,7 @@ func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, erro
 	}
 
 	version, profile, matched := parseRunscVersionOutput(string(output))
-	if !matched {
+	if !matched && warnUnmatched {
 		logrus.WithFields(logrus.Fields{
 			"runsc_binary":     realpath,
 			"runsc_version":    version,
@@ -219,10 +336,16 @@ func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, erro
 		}).Warn("unable to parse gVisor release date from runsc --version; defaulting to latest protocol profile (set SANDBOXD_RUNSC_PROTOCOL=v1|v2|v3 to override)")
 	}
 
+	sha256Hex, hashErr := cachedFileSHA256(realpath, key)
+	if hashErr != nil {
+		logrus.WithError(hashErr).WithField("runsc_binary", realpath).Warn("compute runsc sha256")
+	}
+
 	info := runscBinaryInfo{
-		BinaryPath: realpath,
-		Version:    version,
-		Profile:    profile,
+		BinaryPath:  realpath,
+		Version:     version,
+		RunscSHA256: sha256Hex,
+		Profile:     profile,
 	}
 	protocolCache.Store(key, info)
 	return info, nil
