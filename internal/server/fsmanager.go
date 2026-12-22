@@ -33,10 +33,11 @@ import (
 )
 
 type fsManager struct {
-	hostPathRoots []config.HostPathRoot
-	rootfs        *langrtmanager.LangRTManager
-	s3            *s3MountManager
-	oci           *ociMountManager
+	hostPathRoots    []config.HostPathRoot
+	hostPathStageDir string
+	rootfs           *langrtmanager.LangRTManager
+	s3               *s3MountManager
+	oci              *ociMountManager
 
 	mu              sync.Mutex
 	sandboxRootfs   map[string]*langrtmanager.LanguageRuntime
@@ -309,6 +310,9 @@ func (m *fsManager) persistCurrentState() error {
 // restarts in the same pod. State belonging to sandboxes that no longer exist
 // is re-acquired and immediately released so the underlying mount is cleaned.
 func (m *fsManager) Restore(sandboxExists func(string) bool) error {
+	// The worker holds the exclusive metadata store lock and has not
+	// admitted new starts yet. Runtime-owned binds survive this cleanup.
+	m.recoverHostPathStages()
 	if m.store == nil {
 		return nil
 	}

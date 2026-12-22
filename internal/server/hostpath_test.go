@@ -16,6 +16,7 @@ package server
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -206,6 +207,7 @@ func TestHostPathStaging(t *testing.T) {
 	root, dir := hostPathTestRoot(t)
 	manager := newFSManager(nil)
 	manager.hostPathRoots = []config.HostPathRoot{root}
+	manager.hostPathStageDir = t.TempDir() + "/stages"
 	prepared := &preparedFS{manager: manager}
 	defer prepared.Rollback()
 	leaf := dir + "/demo/run"
@@ -271,52 +273,67 @@ func TestHostPathSharedSource(t *testing.T) {
 	}
 	for _, policy := range []string{"configured", "ordinary"} {
 		for _, first := range []string{"creator", "consumer"} {
-			t.Run(policy+"/"+first, func(t *testing.T) {
-				root, dir := hostPathTestRoot(t)
-				manager := newFSManager(newFSTestImageService())
-				leaf := dir + "/leaf"
-				if policy == "configured" {
-					manager.hostPathRoots = []config.HostPathRoot{root}
-					leaf += "/child"
-				}
-				const option = "disable_file_handle_sharing"
-				creator := hostBind(leaf, true)
-				consumer := hostBind(leaf, false)
-				consumer.Target = "/other"
-				consumer.Options = []string{"rw", "bind", option, option}
-				req := fsTestStartRequest("sbox-shared")
-				req.Runtime = "runsc"
-				req.Mounts = []*runtime.Mount{creator, consumer}
-				if first == "consumer" {
-					req.Mounts[0], req.Mounts[1] = consumer, creator
-				}
-				prepared, err := manager.Prepare(t.Context(), req)
-				require.NoError(t, err)
-				defer prepared.Rollback()
-				mounts := prepared.Mounts()
-				require.Len(t, mounts, 2)
-				for i, m := range mounts {
-					require.Equal(t, leaf, req.Mounts[i].GetHostPath())
-					require.NotEqual(t, leaf, m.GetHostPath())
-					require.Equal(t, req.Mounts[i].Target, m.Target)
-					require.Equal(t, req.Mounts[i].CreateIfMissing, m.CreateIfMissing)
-					if m.Target == "/other" {
-						require.Equal(t, []string{"rw", "bind", option}, m.Options)
-					} else {
-						require.Equal(t, []string{"ro", "rbind"}, m.Options)
-					}
-				}
-				require.Equal(t, []string{"rw", "bind", option, option}, consumer.Options)
-				require.NoError(t, os.WriteFile(mounts[0].GetHostPath()+"/probe", []byte("ready"), 0600))
-				data, err := os.ReadFile(mounts[1].GetHostPath() + "/probe")
-				require.NoError(t, err)
-				require.Equal(t, "ready", string(data))
-				prepared.Rollback()
-				for _, m := range mounts {
-					require.NoDirExists(t, m.GetHostPath())
-				}
-			})
+			for _, mode := range []string{"plain", "explicit"} {
+				t.Run(policy+"/"+first+"/"+mode, func(t *testing.T) {
+					checkSharedHostPath(t, policy, first, mode)
+				})
+			}
 		}
+	}
+}
+
+func checkSharedHostPath(t *testing.T, policy, first, mode string) {
+	t.Helper()
+	root, dir := hostPathTestRoot(t)
+	manager := newFSManager(newFSTestImageService())
+	manager.hostPathStageDir = t.TempDir() + "/stages"
+	leaf := dir + "/leaf"
+	if policy == "configured" {
+		manager.hostPathRoots = []config.HostPathRoot{root}
+		leaf += "/child"
+	}
+	const option = "disable_file_handle_sharing"
+	creator := hostBind(leaf, true)
+	consumer := hostBind(leaf, false)
+	consumer.Target = "/other"
+	consumer.Options = []string{"rw", "bind"}
+	want := []string{"rw", "bind"}
+	if mode == "explicit" {
+		consumer.Options = append(consumer.Options, option, option)
+		want = append(want, option)
+	}
+	req := fsTestStartRequest("sbox-shared")
+	req.Runtime = "runsc"
+	req.Mounts = []*runtime.Mount{creator, consumer}
+	if first == "consumer" {
+		req.Mounts[0], req.Mounts[1] = consumer, creator
+	}
+	prepared, err := manager.Prepare(t.Context(), req)
+	require.NoError(t, err)
+	defer prepared.Rollback()
+	mounts := prepared.Mounts()
+	require.Len(t, mounts, 2)
+	for i, m := range mounts {
+		require.Equal(t, leaf, req.Mounts[i].GetHostPath())
+		require.NotEqual(t, leaf, m.GetHostPath())
+		require.Equal(t, req.Mounts[i].Target, m.Target)
+		require.Equal(t, req.Mounts[i].CreateIfMissing, m.CreateIfMissing)
+		if m.Target == "/other" {
+			require.Equal(t, want, m.Options)
+		} else {
+			require.Equal(t, []string{"ro", "rbind"}, m.Options)
+		}
+	}
+	if mode == "explicit" {
+		require.Equal(t, []string{"rw", "bind", option, option}, consumer.Options)
+	}
+	require.NoError(t, os.WriteFile(mounts[0].GetHostPath()+"/probe", []byte("ready"), 0600))
+	data, err := os.ReadFile(mounts[1].GetHostPath() + "/probe")
+	require.NoError(t, err)
+	require.Equal(t, "ready", string(data))
+	prepared.Rollback()
+	for _, m := range mounts {
+		require.NoDirExists(t, m.GetHostPath())
 	}
 }
 
@@ -329,4 +346,98 @@ func TestHostPathGroupsOnlyExactBinds(t *testing.T) {
 	image := &runtime.Mount{Source: &runtime.Mount_ImageUrl{ImageUrl: "/data/leaf"}}
 	groups := groupHostPaths([]*runtime.Mount{nil, consumer, image, other, nonBind, creator})
 	require.Equal(t, [][]*runtime.Mount{{consumer, creator}, {other}, {nonBind}}, groups)
+}
+
+func TestHostPathCrashRecovery(t *testing.T) {
+	if os.Getenv("SANDBOXD_RUN_HOSTPATH_INTEGRATION") != "1" {
+		t.Skip("requires CAP_SYS_ADMIN in a private mount namespace")
+	}
+	const env = "SANDBOXD_HOSTPATH_CRASH_FIXTURE"
+	if dir := os.Getenv(env); dir != "" {
+		m := hostBind(dir+"/data", true)
+		p := &preparedFS{manager: newFSManager(nil)}
+		p.manager.hostPathStageDir = dir + "/stages"
+		require.NoError(t, p.prepareHostPath("runsc", m))
+		// Model a runtime that already took its own bind before the crash.
+		require.NoError(t, unix.Mount(m.GetHostPath(), dir+"/runtime", "", unix.MS_BIND, ""))
+		require.NoError(t, os.WriteFile(dir+"/report", []byte(m.GetHostPath()), 0600))
+		require.NoError(t, unix.Kill(os.Getpid(), unix.SIGKILL))
+		return
+	}
+
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(dir+"/data", 0700))
+	require.NoError(t, os.WriteFile(dir+"/data/probe", []byte("keep"), 0600))
+	require.NoError(t, os.Mkdir(dir+"/runtime", 0700))
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHostPathCrashRecovery$")
+	cmd.Env = append(os.Environ(), env+"="+dir)
+	output, err := cmd.CombinedOutput()
+	require.Error(t, err, "%s", output)
+	require.Equal(t, "signal: killed", err.Error(), "%s", output)
+	defer unix.Unmount(dir+"/runtime", unix.MNT_DETACH)
+	report, err := os.ReadFile(dir + "/report")
+	require.NoError(t, err)
+	stage := string(report)
+	defer func() {
+		_ = unix.Unmount(stage, unix.MNT_DETACH)
+		_ = unix.Rmdir(stage)
+	}()
+	require.FileExists(t, stage+"/probe")
+	manager := newFSManager(nil)
+	manager.hostPathStageDir = dir + "/stages"
+
+	// A live reference or a replacement bind must keep the stage intact.
+	busy, err := os.Open(stage)
+	require.NoError(t, err)
+	require.NoError(t, manager.Restore(nil))
+	require.FileExists(t, stage+"/probe")
+	require.NoError(t, busy.Close())
+	require.NoError(t, os.Mkdir(dir+"/other", 0700))
+	require.NoError(t, unix.Mount(dir+"/other", stage, "", unix.MS_BIND, ""))
+	require.NoError(t, manager.Restore(nil))
+	require.NoFileExists(t, stage+"/probe")
+	require.NoError(t, unix.Unmount(stage, 0))
+	require.FileExists(t, stage+"/probe")
+
+	empty := manager.hostPathStageDir + "/bind-123-456"
+	require.NoError(t, os.Mkdir(empty, 0700))
+	unrelated := manager.hostPathStageDir + "/bind-123-backup"
+	require.NoError(t, os.Mkdir(unrelated, 0700))
+	require.NoError(t, manager.Restore(nil))
+	require.DirExists(t, unrelated)
+	require.NoDirExists(t, stage)
+	require.NoDirExists(t, empty)
+	for _, source := range []string{"/runtime", "/data"} {
+		data, err := os.ReadFile(dir + source + "/probe")
+		require.NoError(t, err)
+		require.Equal(t, "keep", string(data))
+	}
+}
+
+func TestHostPathStageDirectoryRejectsUntrustedPaths(t *testing.T) {
+	dir := t.TempDir()
+	manager := newFSManager(nil)
+	manager.hostPathStageDir = dir + "/stages"
+	require.NoError(t, os.Mkdir(dir+"/other", 0700))
+	require.NoError(t, os.Mkdir(dir+"/other/bind-123-456", 0700))
+	require.NoError(t, os.Symlink(dir+"/other", manager.hostPathStageDir))
+	require.Error(t, checkHostPathStageDir(manager.hostPathStageDir))
+	manager.recoverHostPathStages()
+	require.DirExists(t, dir+"/other/bind-123-456")
+	require.NoError(t, os.Chmod(dir+"/other", 0777))
+	require.Error(t, checkHostPathStageDir(dir+"/other"))
+}
+
+func TestHostPathSharedWithoutCreator(t *testing.T) {
+	root, dir := hostPathTestRoot(t)
+	manager := newFSManager(newFSTestImageService())
+	manager.hostPathRoots = []config.HostPathRoot{root}
+	req := fsTestStartRequest("sbox-consumers")
+	req.Runtime = "runsc"
+	leaf := dir + "/missing/leaf"
+	req.Mounts = []*runtime.Mount{hostBind(leaf, false), hostBind(leaf, false)}
+	req.Mounts[0].Target = "/workspace"
+	_, err := manager.Prepare(t.Context(), req)
+	require.ErrorIs(t, err, unix.ENOENT)
+	require.NoDirExists(t, dir+"/missing")
 }

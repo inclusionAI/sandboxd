@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -69,8 +70,8 @@ func validateHostPathIntent(m *runtime.Mount) error {
 // Match the opened directory, not just a path prefix or the device of an
 // ancestor. A different bind of the same filesystem can expose unrelated data.
 func verifyHostPathRoot(fd int, root config.HostPathRoot) error {
-	var st unix.Statx_t
-	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &st); err != nil {
+	id, err := hostPathMountID(fd, "")
+	if err != nil {
 		return err
 	}
 	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(root.Path))
@@ -80,7 +81,7 @@ func verifyHostPathRoot(fd int, root config.HostPathRoot) error {
 	if root.FSRoot == "" {
 		root.FSRoot = "/"
 	}
-	if len(mounts) != 1 || st.Mask&unix.STATX_MNT_ID == 0 || uint64(mounts[0].ID) != st.Mnt_id ||
+	if len(mounts) != 1 || uint64(mounts[0].ID) != id ||
 		mounts[0].Source != root.Source || mounts[0].FSType != root.FSType || mounts[0].Root != root.FSRoot {
 		return fmt.Errorf("HostPath root %q does not match the configured backing mount", root.Path)
 	}
@@ -240,24 +241,116 @@ func (p *preparedFS) prepareHostPath(runtimeClass string, mounts ...*runtime.Mou
 	return nil
 }
 
-// A bind from the descriptor pins the verified leaf across the runtime's
-// subsequent path lookup. Never clone submounts of a verified root.
+// Name the stage with its kernel mount ID *before* attaching the bind.
+// A crash before move_mount leaves at most an empty directory. A crash
+// afterwards leaves enough information to distinguish a replacement mount.
 func (p *preparedFS) stageHostPath(fd int, m *runtime.Mount, recursive bool) error {
-	stage, err := os.MkdirTemp("/run", "sandboxd-hostpath-")
+	flags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
+	if recursive {
+		flags |= unix.AT_RECURSIVE
+	}
+	tree, err := unix.OpenTree(fd, "", flags)
+	if err != nil {
+		return fmt.Errorf("clone HostPath bind: %w", err)
+	}
+	defer unix.Close(tree)
+	id, err := hostPathMountID(tree, "")
 	if err != nil {
 		return err
 	}
-	flags := uintptr(unix.MS_BIND)
-	if recursive {
-		flags |= unix.MS_REC
-	}
-	if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", fd), stage, "", flags, ""); err != nil {
-		os.Remove(stage)
+	dir := p.manager.hostPathStageDir
+	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
 		return err
+	}
+	if err := checkHostPathStageDir(dir); err != nil {
+		return err
+	}
+	// IDs can be reused between a concurrent unmount and rmdir.
+	stage, err := os.MkdirTemp(dir, fmt.Sprintf("bind-%d-", id))
+	if err != nil {
+		return err
+	}
+	if err := unix.MoveMount(tree, "", unix.AT_FDCWD, stage, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+		_ = unix.Rmdir(stage)
+		return fmt.Errorf("attach HostPath bind: %w", err)
 	}
 	p.hostPaths = append(p.hostPaths, stage)
 	m.Source = &runtime.Mount_HostPath{HostPath: stage}
 	return nil
+}
+
+func checkHostPathStageDir(dir string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0077 != 0 || int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("expected a private sandboxd-owned staging directory at %q", dir)
+	}
+	return nil
+}
+
+func hostPathMountID(fd int, path string) (uint64, error) {
+	var st unix.Statx_t
+	if err := unix.Statx(fd, path, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st); err != nil {
+		return 0, err
+	}
+	if st.Mask&unix.STATX_MNT_ID == 0 {
+		return 0, errors.New("HostPath mount ID unavailable")
+	}
+	return st.Mnt_id, nil
+}
+
+// Never sweep /run or descend into staged data. Only detach a matching,
+// idle bind in the worker's own staging directory. Keep busy or replaced
+// mounts for inspection. Rmdir also handles a crash before attachment.
+func (m *fsManager) recoverHostPathStages() {
+	dir := m.hostPathStageDir
+	if dir == "" {
+		return
+	}
+	if err := checkHostPathStageDir(dir); err != nil {
+		if !os.IsNotExist(err) {
+			logrus.WithError(err).Warn("skip untrusted HostPath staging directory")
+		}
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		logrus.WithError(err).Warn("read HostPath staging directory")
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "bind-") {
+			removeHostPathStage(filepath.Join(dir, entry.Name()), 0)
+		}
+	}
+}
+
+func removeHostPathStage(path string, flags int) {
+	value, suffix, ok := strings.Cut(strings.TrimPrefix(filepath.Base(path), "bind-"), "-")
+	expected, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || !ok || suffix == "" {
+		return
+	}
+	if _, err := strconv.ParseUint(suffix, 10, 64); err != nil {
+		return
+	}
+	if flags == 0 && unix.Rmdir(path) == nil {
+		return
+	}
+	id, err := hostPathMountID(unix.AT_FDCWD, path)
+	if err != nil || id != expected {
+		logrus.Warnf("skip unverified HostPath stage %s", path)
+		return
+	}
+	if err := unix.Unmount(path, flags|unix.UMOUNT_NOFOLLOW); err != nil {
+		logrus.WithError(err).Warnf("keep HostPath stage %s", path)
+		return
+	}
+	if err := unix.Rmdir(path); err != nil {
+		logrus.WithError(err).Warnf("remove HostPath stage %s", path)
+	}
 }
 
 // runsc appends this option itself on NFS and FUSE. Preserve one effective
@@ -283,13 +376,7 @@ func normalizeRunscHostOptions(fd int, m *runtime.Mount) error {
 
 func (p *preparedFS) releaseHostPaths() {
 	for _, stage := range p.hostPaths {
-		if err := unix.Unmount(stage, unix.MNT_DETACH); err != nil {
-			logrus.WithError(err).Warnf("detach HostPath staging mount %s", stage)
-			continue
-		}
-		if err := os.Remove(stage); err != nil {
-			logrus.WithError(err).Warnf("remove HostPath staging directory %s", stage)
-		}
+		removeHostPathStage(stage, unix.MNT_DETACH)
 	}
 	p.hostPaths = nil
 }

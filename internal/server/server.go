@@ -1069,6 +1069,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	}
 
 	s.fsMgr.hostPathRoots = cfg.HostPathRoots
+	s.fsMgr.hostPathStageDir = filepath.Join(cfg.RootDir, "hostpath-staging")
 
 	// VolumeManager comes up before runtime handlers. An ordinary directory is
 	// the default; a configured bounded filesystem must be established fully.
