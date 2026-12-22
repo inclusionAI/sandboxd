@@ -170,3 +170,41 @@ func TestFilestoreRestoreUsesCheckpointSiblingDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestDinDUsesRootFilestore(t *testing.T) {
+	h := Handler{sandboxRoot: t.TempDir()}
+	cfg := runtimecore.StartConfig{
+		ID: "dind", WritableLayerLimitBytes: 48 << 30,
+		Annotations: map[string]string{sharedTmpfsAnnotation: "/arbitrary"},
+		ExtraConfig: `{"dind":true}`,
+	}
+	// A raw annotation or unadmitted extra configuration is insufficient.
+	got, enabled, err := h.prepareFileBackedTmpfs(cfg)
+	if err != nil || enabled || got.Annotations[sharedTmpfsAnnotation] != "" {
+		t.Fatalf("unadmitted mount: %+v, %v", got, err)
+	}
+	cfg.DinD = true
+	got, enabled, err = h.prepareFileBackedTmpfs(cfg)
+	if err != nil || enabled || got.Annotations[sharedTmpfsAnnotation] != dindSnapshotRoot ||
+		got.WritableLayerLimitBytes != cfg.WritableLayerLimitBytes || len(got.Mounts) != 0 ||
+		got.Annotations[filestoreCheckpointAnnotation] != "" || cfg.Annotations[sharedTmpfsAnnotation] != "/arbitrary" {
+		t.Fatalf("unexpected DinD storage: %+v, %v", got, err)
+	}
+	for _, target := range []string{"/var", dindSnapshotRoot, dindSnapshotRoot + "/sub"} {
+		cfg.Mounts = []*runtimeapi.Mount{{Target: target}}
+		if _, _, err := h.prepareFileBackedTmpfs(cfg); err == nil {
+			t.Fatalf("accepted overlapping mount %q", target)
+		}
+	}
+	cfg.Mounts = nil
+	cfg.ExtraConfig = `{"dind":true,"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":512}]}`
+	if _, _, err := h.prepareFileBackedTmpfs(cfg); err == nil {
+		t.Fatal("accepted a second mount over DinD storage")
+	}
+	cfg.ExtraConfig = `{"dind":true,"fileBackedTmpfsMounts":[{"target":"/data","sizeMB":512}]}`
+	got, enabled, err = h.prepareFileBackedTmpfs(cfg)
+	if err != nil || !enabled || got.WritableLayerLimitBytes != cfg.WritableLayerLimitBytes-512<<20 ||
+		got.Annotations[sharedTmpfsAnnotation] != dindSnapshotRoot || len(got.Mounts) != 1 {
+		t.Fatalf("unrelated reservation: %+v, %v", got, err)
+	}
+}

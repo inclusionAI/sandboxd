@@ -1895,6 +1895,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 		aclRegistered = true
 	}
+	dind := startReq.Labels[managedProfileLabel] == dindCollection
 	sandboxFiles, err = h.prepareSandboxFiles(
 		sandboxID,
 		defaults,
@@ -1905,7 +1906,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		startReq.InjectEntrypoint,
 		sandboxHostsPolicy{
 			runtime:       startReq.Runtime,
-			dind:          startReq.Labels[managedProfileLabel] == dindCollection,
+			dind:          dind,
 			rootReadonly:  svc.EffectiveRootReadonly(startReq.Rootfs.GetReadonly(), startReq.WritableLayerLimitBytes, specUpdates),
 			checkpointDir: checkpointDir,
 		},
@@ -1917,6 +1918,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}, err
 	}
 	runtimeConfig := svc.StartConfig{
+		DinD:                    dind,
 		ID:                      sandboxID,
 		Hostname:                defaults.Hostname,
 		Command:                 startReq.Command,

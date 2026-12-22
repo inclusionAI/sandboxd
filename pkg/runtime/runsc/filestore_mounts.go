@@ -31,6 +31,9 @@ import (
 const filestoreCheckpointAnnotation = "sandbox.akernel.dev/filestore-checkpoint"
 const filestoreCheckpointFormat = "reflink-v1"
 
+const sharedTmpfsAnnotation = "dev.gvisor.rootfs.shared-tmpfs"
+const dindSnapshotRoot = "/var/lib/akernel-image-snapshots"
+
 type fileBackedTmpfsMount struct {
 	Target string `json:"target"`
 	SizeMB uint64 `json:"sizeMB"`
@@ -76,7 +79,8 @@ func (r *Handler) prepareFileBackedTmpfs(config runtimecore.StartConfig) (runtim
 	}
 	config.Annotations = maps.Clone(config.Annotations)
 	delete(config.Annotations, filestoreCheckpointAnnotation)
-	if len(storage.FileBackedTmpfsMounts) == 0 {
+	delete(config.Annotations, sharedTmpfsAnnotation)
+	if !config.DinD && len(storage.FileBackedTmpfsMounts) == 0 {
 		return config, false, nil
 	}
 	if len(storage.FileBackedTmpfsMounts) > 16 {
@@ -85,18 +89,30 @@ func (r *Handler) prepareFileBackedTmpfs(config runtimecore.StartConfig) (runtim
 	remaining := config.WritableLayerLimitBytes
 	targets := []string{"/dev", "/proc", "/sys", "/run", "/tmp"}
 	for _, mount := range config.Mounts {
-		targets = append(targets, mount.GetTarget())
+		target := mount.GetTarget()
+		if config.DinD && targetsOverlap(dindSnapshotRoot, target) {
+			return config, false, fmt.Errorf("mount %q overlaps DinD snapshot storage", target)
+		}
+		targets = append(targets, target)
+	}
+	if config.Annotations == nil {
+		config.Annotations = map[string]string{}
+	}
+	if config.DinD {
+		// runsc attaches a disjoint tmpfs tree on the root filestore. Keep
+		// the full root budget and the node's root checkpoint mode.
+		config.Annotations[sharedTmpfsAnnotation] = dindSnapshotRoot
+		targets = append(targets, dindSnapshotRoot)
+		if len(storage.FileBackedTmpfsMounts) == 0 {
+			return config, false, nil
+		}
 	}
 	for _, mount := range storage.FileBackedTmpfsMounts {
 		if !filepath.IsAbs(mount.Target) || filepath.Clean(mount.Target) != mount.Target || mount.Target == "/" {
 			return config, false, fmt.Errorf("invalid file-backed tmpfs target %q", mount.Target)
 		}
 		for _, target := range targets {
-			if target == "" {
-				continue
-			}
-			a, b := strings.TrimSuffix(mount.Target, "/")+"/", strings.TrimSuffix(filepath.Clean(target), "/")+"/"
-			if strings.HasPrefix(a, b) || strings.HasPrefix(b, a) {
+			if targetsOverlap(mount.Target, target) {
 				return config, false, fmt.Errorf("file-backed tmpfs target %q overlaps %q", mount.Target, target)
 			}
 		}
@@ -111,9 +127,6 @@ func (r *Handler) prepareFileBackedTmpfs(config runtimecore.StartConfig) (runtim
 		return config, false, err
 	}
 	config.Mounts = append([]*runtimeapi.Mount(nil), config.Mounts...)
-	if config.Annotations == nil {
-		config.Annotations = map[string]string{}
-	}
 	for index, mount := range storage.FileBackedTmpfsMounts {
 		source := filepath.Join(bundle, "filestore-mounts", strconv.Itoa(index))
 		if err := os.MkdirAll(source, 0700); err != nil {
@@ -128,4 +141,13 @@ func (r *Handler) prepareFileBackedTmpfs(config runtimecore.StartConfig) (runtim
 	config.WritableLayerLimitBytes = remaining
 	config.Annotations[filestoreCheckpointAnnotation] = filestoreCheckpointFormat
 	return config, true, nil
+}
+
+func targetsOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	a = strings.TrimSuffix(filepath.Clean(a), "/") + "/"
+	b = strings.TrimSuffix(filepath.Clean(b), "/") + "/"
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
