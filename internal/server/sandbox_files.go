@@ -15,7 +15,9 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -27,6 +29,7 @@ import (
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/util"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 )
@@ -254,13 +257,7 @@ func (h *sandboxService) prepareSandboxFiles(
 		prepared.mounts = append(prepared.mounts, sandboxFileMount("/etc/hostname", source))
 	}
 	if needsResolver {
-		resolver := h.config.ResolvConfPath
-		if !managedDNS && h.config.DirectResolvConfPath != "" {
-			resolver = h.config.DirectResolvConfPath
-		}
-		if resolver == "" {
-			resolver = "/etc/resolv.conf"
-		}
+		resolver := h.resolverSource(managedDNS)
 		info, err := os.Stat(resolver)
 		if err != nil {
 			return nil, fmt.Errorf("inspect resolver source %s: %w", resolver, err)
@@ -268,13 +265,10 @@ func (h *sandboxService) prepareSandboxFiles(
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("resolver source %s is not a regular file", resolver)
 		}
-		if !managedDNS {
+		if !managedDNS && (h.aclMgr == nil || hostsPolicy.runtime != config.RuntimeNameRunc) {
 			prepared.mounts = append(prepared.mounts, sandboxFileMount("/etc/resolv.conf", resolver))
 		} else {
-			if h.interfaceMgr == nil || h.interfaceMgr.BridgeIp.To4() == nil {
-				return nil, fmt.Errorf("sandbox bridge IPv4 address is required for managed DNS")
-			}
-			content, err := managedResolverContent(h.interfaceMgr.BridgeIp, resolver)
+			content, err := h.resolverContent(managedDNS)
 			if err != nil {
 				return nil, err
 			}
@@ -336,6 +330,55 @@ func validateImageProcessMounts(mounts []*runtime.Mount, target string) error {
 		}
 	}
 	return nil
+}
+
+func (h *sandboxService) resolverSource(managed bool) string {
+	if !managed && h.config.DirectResolvConfPath != "" {
+		return h.config.DirectResolvConfPath
+	}
+	if h.config.ResolvConfPath != "" {
+		return h.config.ResolvConfPath
+	}
+	return "/etc/resolv.conf"
+}
+
+func (h *sandboxService) resolverContent(managed bool) ([]byte, error) {
+	if !managed {
+		return os.ReadFile(h.resolverSource(false))
+	}
+	if h.interfaceMgr == nil || h.interfaceMgr.BridgeIp.To4() == nil {
+		return nil, fmt.Errorf("sandbox bridge IPv4 address is required for managed DNS")
+	}
+	return managedResolverContent(h.interfaceMgr.BridgeIp, h.resolverSource(true))
+}
+
+// The guest has a read-only bind of this private inode. A rename would
+// leave the guest reading the old file. Called under the per-sandbox lock
+// or before admission during recovery. Never write a caller-owned resolver.
+func (h *sandboxService) syncRuncResolver(id string, managed bool) (func() error, error) {
+	name, err := util.JoinWithinRoot(h.config.RootDir, "containers", id, "sandbox-files", "resolv.conf")
+	if err != nil {
+		return nil, err
+	}
+	old, err := os.ReadFile(name)
+	if os.IsNotExist(err) {
+		if !managed {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("runc resolver is not managed by sandboxd: %w", errord.ErrFailedPrecondition)
+	}
+	if err != nil {
+		return nil, err
+	}
+	content, err := h.resolverContent(managed)
+	if err != nil || bytes.Equal(content, old) {
+		return nil, err
+	}
+	rollback := func() error { return os.WriteFile(name, old, 0644) }
+	if err := os.WriteFile(name, content, 0644); err != nil {
+		return nil, errors.Join(err, rollback())
+	}
+	return rollback, nil
 }
 
 func managedResolverContent(gateway net.IP, resolverPath string) ([]byte, error) {

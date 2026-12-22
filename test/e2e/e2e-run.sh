@@ -839,9 +839,9 @@ run_network_acl_checks() {
     local runtime_name="$1"
     local log_slug="$2"
 
-    log "testing ${runtime_name} TAP network ACL updates"
+    log "testing ${runtime_name} network ACL updates"
     set_network_policy "${SANDBOX_ID}" deny-all
-    if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -t 1 -qO- \
+    if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -qO- \
         "http://${GATEWAY_IP}:${HTTP_PORT}/health.txt" \
         >"/tmp/${log_slug}-acl-deny.log" 2>&1; then
         cat "/tmp/${log_slug}-acl-deny.log" >&2
@@ -1082,7 +1082,8 @@ run_checkpoint_restore_check() {
     for checkpoint_index in $(seq 1 "${checkpoint_count}"); do
         checkpoint_dir="${checkpoint_root}/${checkpoint_index}"
         sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c \
-            "printf '%s\\n' '${checkpoint_index}' > /var/checkpoint-generation"
+            "printf '%s\\n' '${checkpoint_index}' > /var/checkpoint-generation &&
+                sync /var/checkpoint-generation /var/checkpoint-counter"
         restore_floor="${before}"
         log "checkpointing ${suffix} source ${checkpoint_index}/${checkpoint_count}"
         checkpoint-restore \
@@ -1223,8 +1224,7 @@ run_checkpoint_restore_check() {
     [[ "${restored}" =~ ^[0-9]+$ ]] &&
         [ "${restored}" -ge "${restore_floor}" ] ||
         fail "${suffix} restored counter lost final checkpoint state: before=${restore_floor} restored=${restored}"
-    # Each iteration syncs the guest filesystems. With virtio-fs that can
-    # exceed 300ms, so use the same bounded progress wait as the source.
+    # Reading the saved value alone does not prove the restored process runs.
     local advanced=""
     for attempt in $(seq 1 600); do
         advanced="$(sbox_cmd exec "${SANDBOX_ID}" \
@@ -1236,7 +1236,7 @@ run_checkpoint_restore_check() {
         sleep 0.1
     done
     [[ "${advanced}" =~ ^[0-9]+$ ]] && [ "${advanced}" -gt "${restored}" ] ||
-        fail "${suffix} restored process stopped: ${restored} -> ${advanced}"
+        fail "${suffix} restored counter did not advance: ${restored} -> ${advanced}"
     local restored_network
     restored_network="$(sbox_cmd exec "${SANDBOX_ID}" \
         /bin/wget -qO- "http://${GATEWAY_IP}:${HTTP_PORT}/health.txt")"
@@ -2166,7 +2166,7 @@ run_runc_checks() {
         --mount "${HOST_MOUNT}:/mnt/host" \
         --cpu-millicores 200 \
         --memory-mb 128 \
-        /bin/sh -c 'echo "$E2E_MARKER" > /tmp/start-env && sleep 300')"
+        /bin/sh -c 'echo "$E2E_MARKER" > /tmp/start-env && exec sleep 300')"
     [ -n "${SANDBOX_ID}" ] || fail "runc start returned empty sandbox id"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
 
@@ -2181,6 +2181,10 @@ run_runc_checks() {
     assert_eq "${got}" "sandboxd-network-ok" "runc sandbox network"
     got="$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /etc/resolv.conf)"
     assert_eq "${got}" "$(cat "${CONFIG_DIR}/direct-resolv.conf")" "direct resolver on an ACL-enabled node"
+    assert_direct_resolver_query
+    run_network_acl_checks runc runc
+    got="$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /etc/resolv.conf)"
+    assert_eq "${got}" "$(cat "${CONFIG_DIR}/direct-resolv.conf")" "direct resolver after ACL clear"
     assert_direct_resolver_query
     sbox_cmd exec "${SANDBOX_ID}" /bin/test -c /dev/kvm
     local tty_status=0
