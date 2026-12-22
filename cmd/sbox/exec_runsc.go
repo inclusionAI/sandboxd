@@ -29,6 +29,9 @@ import (
 const gvisorSidecarBinariesDirEnvPrefix = "GVISOR_SIDECAR_BINARIES_DIR="
 
 func runscCommandEnv(base []string) []string {
+	if base == nil {
+		base = os.Environ()
+	}
 	env := make([]string, 0, len(base))
 	for _, entry := range base {
 		if strings.HasPrefix(entry, gvisorSidecarBinariesDirEnvPrefix) {

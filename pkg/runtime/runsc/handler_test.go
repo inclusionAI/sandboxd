@@ -113,6 +113,15 @@ func TestNewRunscHandlerRejectsMissingFilestore(t *testing.T) {
 	assert.ErrorContains(t, err, "plugin.runtime.filestore_dir")
 }
 
+func TestNewRunscHandlerRejectsInvalidProtocolEnv(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "v99")
+	rootDir := filepath.Join(t.TempDir(), "sandboxd", "root")
+	cfg := config.Config{RootDir: rootDir}
+	cfg.RuntimeConfig.FilestoreDir = filepath.Join(t.TempDir(), "filestore")
+	_, err := NewHandler(cfg, "/usr/local/bin/runsc", nil)
+	assert.ErrorContains(t, err, "invalid runsc protocol profile")
+}
+
 func TestRunscHandlerDoesNotPrepareNVProxyRootfsForGenericSpecUpdates(t *testing.T) {
 	bundleRoot := t.TempDir()
 	bundlePath := filepath.Join(bundleRoot, "sbox-generic-updates")
@@ -342,6 +351,9 @@ printf 'checkpoint-bytes' > "$dir/checkpoint.img"
 	}))
 
 	manifestPath := filepath.Join(checkpointDir, runtimeManifestFileName)
+	info, err := os.Stat(manifestPath)
+	assert.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
 	data, err := os.ReadFile(manifestPath)
 	assert.NoError(t, err)
 
@@ -376,7 +388,7 @@ func TestHandlerCheckpointManifestWriteFailurePreservesCheckpoint(t *testing.T) 
 		ID:        "sbox-manifest-err",
 		Directory: checkpointDir,
 	})
-	assert.ErrorContains(t, err, "write runtime manifest")
+	assert.NoError(t, err)
 
 	// Existing checkpoint artifact must remain intact and no temp file left behind.
 	img, readErr := os.ReadFile(imagePath)

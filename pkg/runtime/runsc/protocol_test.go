@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -39,6 +40,13 @@ func TestParseRunscVersionOutput(t *testing.T) {
 		{
 			name:        "akernel-1012",
 			output:      "runsc version release-20261012.0-akernel.11\nspec: 1.1.0-rc.1\n",
+			wantVersion: "release-20261012.0-akernel.11",
+			wantProfile: ProtocolV1,
+			wantMatched: true,
+		},
+		{
+			name:        "leading-banner-before-version-line",
+			output:      "WARNING: experimental feature enabled\nrunsc version release-20261012.0-akernel.11\nspec: 1.1.0-rc.1\n",
 			wantVersion: "release-20261012.0-akernel.11",
 			wantProfile: ProtocolV1,
 			wantMatched: true,
@@ -139,12 +147,12 @@ func TestDetectProtocolCachingAndInvalidation(t *testing.T) {
 	}
 
 	writeFakeRunsc("runsc version release-20261012.0-akernel.11")
-	p1, err := detectProtocol(context.Background(), binary, ProtocolAuto)
+	p1, err := detectProtocolInfo(context.Background(), binary, ProtocolAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p1 != ProtocolV1 {
-		t.Fatalf("first probe profile = %q, want %q", p1, ProtocolV1)
+	if p1.Profile != ProtocolV1 {
+		t.Fatalf("first probe profile = %q, want %q", p1.Profile, ProtocolV1)
 	}
 
 	// Verify GVISOR_SIDECAR_BINARIES_DIR was stripped during probe.
@@ -157,12 +165,12 @@ func TestDetectProtocolCachingAndInvalidation(t *testing.T) {
 	}
 
 	// Second call hits cache with zero additional forks.
-	p2, err := detectProtocol(context.Background(), binary, ProtocolAuto)
+	p2, err := detectProtocolInfo(context.Background(), binary, ProtocolAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p2 != ProtocolV1 {
-		t.Fatalf("cached probe profile = %q, want %q", p2, ProtocolV1)
+	if p2.Profile != ProtocolV1 {
+		t.Fatalf("cached probe profile = %q, want %q", p2.Profile, ProtocolV1)
 	}
 	calls, err := os.ReadFile(countFile)
 	if err != nil {
@@ -178,12 +186,12 @@ func TestDetectProtocolCachingAndInvalidation(t *testing.T) {
 	if err := os.Chtimes(binary, future, future); err != nil {
 		t.Fatal(err)
 	}
-	p3, err := detectProtocol(context.Background(), binary, ProtocolAuto)
+	p3, err := detectProtocolInfo(context.Background(), binary, ProtocolAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p3 != ProtocolV3 {
-		t.Fatalf("updated probe profile = %q, want %q", p3, ProtocolV3)
+	if p3.Profile != ProtocolV3 {
+		t.Fatalf("updated probe profile = %q, want %q", p3.Profile, ProtocolV3)
 	}
 	calls, err = os.ReadFile(countFile)
 	if err != nil {
@@ -191,6 +199,51 @@ func TestDetectProtocolCachingAndInvalidation(t *testing.T) {
 	}
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 forks after mtime change, got %d", len(calls))
+	}
+}
+
+func TestProbeRunscBinaryIgnoresStderrNoise(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "")
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runsc")
+	script := "#!/bin/sh\n" +
+		"printf 'WARNING: noisy stderr message\\n' >&2\n" +
+		"printf 'runsc version release-20261012.0-akernel.11\\nspec: 1.1.0-rc.1\\n'\n"
+	if err := os.WriteFile(binary, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := probeRunscBinary(context.Background(), binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Profile != ProtocolV1 {
+		t.Fatalf("profile = %q, want %q (stderr noise must not trigger v3 fallback)", info.Profile, ProtocolV1)
+	}
+	if info.Version != "release-20261012.0-akernel.11" {
+		t.Fatalf("version = %q, want release-20261012.0-akernel.11", info.Version)
+	}
+}
+
+func TestProbeRunscBinaryTimeoutReturnsDeadlineExceeded(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "")
+	origTimeout := protocolProbeTimeout
+	protocolProbeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { protocolProbeTimeout = origTimeout })
+
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexec sleep 5\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	started := time.Now()
+	_, err := probeRunscBinary(context.Background(), binary)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probe error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("probe timeout took %s", elapsed)
 	}
 }
 
@@ -212,15 +265,16 @@ func TestDetectProtocolDevBuildDefaultsToV3WithWarning(t *testing.T) {
 		logrus.SetLevel(origLevel)
 	})
 
-	profile, err := detectProtocol(context.Background(), binary, ProtocolAuto)
+	info, err := detectProtocolInfo(context.Background(), binary, ProtocolAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile != ProtocolV3 {
-		t.Fatalf("dev build profile = %q, want %q", profile, ProtocolV3)
+	if info.Profile != ProtocolV3 {
+		t.Fatalf("dev build profile = %q, want %q", info.Profile, ProtocolV3)
 	}
-	if !strings.Contains(buf.String(), "defaulting to latest protocol profile") {
-		t.Fatalf("expected warning log for unparseable version, got %q", buf.String())
+	if !strings.Contains(buf.String(), "defaulting to latest protocol profile") ||
+		!strings.Contains(buf.String(), "SANDBOXD_RUNSC_PROTOCOL=v1|v2|v3") {
+		t.Fatalf("expected warning log with override hint for unparseable version, got %q", buf.String())
 	}
 }
 
@@ -238,9 +292,9 @@ func TestDetectProtocolOverrides(t *testing.T) {
 		{override: "V2", want: ProtocolV2},
 	} {
 		t.Setenv(runscProtocolEnv, "v1")
-		got, err := detectProtocol(context.Background(), missingBinary, tc.override)
-		if err != nil || got != tc.want {
-			t.Fatalf("detectProtocol(override=%q) = (%q, %v), want (%q, nil)", tc.override, got, err, tc.want)
+		got, err := detectProtocolInfo(context.Background(), missingBinary, tc.override)
+		if err != nil || got.Profile != tc.want {
+			t.Fatalf("detectProtocolInfo(override=%q) = (%+v, %v), want (%q, nil)", tc.override, got, err, tc.want)
 		}
 	}
 
@@ -254,9 +308,9 @@ func TestDetectProtocolOverrides(t *testing.T) {
 		{env: "v3", want: ProtocolV3},
 	} {
 		t.Setenv(runscProtocolEnv, tc.env)
-		got, err := detectProtocol(context.Background(), missingBinary, ProtocolAuto)
-		if err != nil || got != tc.want {
-			t.Fatalf("detectProtocol(env=%q) = (%q, %v), want (%q, nil)", tc.env, got, err, tc.want)
+		got, err := detectProtocolInfo(context.Background(), missingBinary, ProtocolAuto)
+		if err != nil || got.Profile != tc.want {
+			t.Fatalf("detectProtocolInfo(env=%q) = (%+v, %v), want (%q, nil)", tc.env, got, err, tc.want)
 		}
 	}
 
@@ -267,19 +321,72 @@ func TestDetectProtocolOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(runscProtocolEnv, "AUTO")
-	got, err := detectProtocol(context.Background(), binary, "auto")
-	if err != nil || got != ProtocolV2 {
-		t.Fatalf("detectProtocol(auto) = (%q, %v), want (%q, nil)", got, err, ProtocolV2)
+	got, err := detectProtocolInfo(context.Background(), binary, "auto")
+	if err != nil || got.Profile != ProtocolV2 {
+		t.Fatalf("detectProtocolInfo(auto) = (%+v, %v), want (%q, nil)", got, err, ProtocolV2)
 	}
 
 	// Invalid overrides fail explicitly.
 	t.Setenv(runscProtocolEnv, "")
-	if _, err := detectProtocol(context.Background(), binary, "v99"); err == nil {
+	if _, err := detectProtocolInfo(context.Background(), binary, "v99"); err == nil {
 		t.Fatal("expected error for invalid option override")
 	}
 	t.Setenv(runscProtocolEnv, "invalid")
-	if _, err := detectProtocol(context.Background(), binary, ProtocolAuto); err == nil {
+	if _, err := detectProtocolInfo(context.Background(), binary, ProtocolAuto); err == nil {
 		t.Fatal("expected error for invalid env override")
+	}
+}
+
+func TestRuntimeProtocolInfoOverrideDoesNotProbeUncachedBinary(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "")
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "calls")
+	slowBinary := filepath.Join(dir, "runsc-slow")
+	script := "#!/bin/sh\nprintf 'x' >> " + countFile + "\nexec sleep 5\n"
+	if err := os.WriteFile(slowBinary, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClientWithOptions(slowBinary, dir, Options{ProtocolProfile: ProtocolV1})
+	started := time.Now()
+	info, err := client.RuntimeProtocolInfo(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Profile != ProtocolV1 || info.Version != "" {
+		t.Fatalf("RuntimeProtocolInfo = %+v, want profile=v1 empty version", info)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("override path blocked for %s", elapsed)
+	}
+	if _, statErr := os.Stat(countFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("override path should not fork uncached binary, stat err=%v", statErr)
+	}
+
+	// When already cached, override reuses cached version without forking again.
+	cachedBinary := filepath.Join(dir, "runsc-cached")
+	cachedCount := filepath.Join(dir, "cached-calls")
+	cachedScript := "#!/bin/sh\nprintf 'x' >> " + cachedCount + "\nprintf 'runsc version release-20261222.0-akernel.1\\n'\n"
+	if err := os.WriteFile(cachedBinary, []byte(cachedScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probeRunscBinary(context.Background(), cachedBinary); err != nil {
+		t.Fatal(err)
+	}
+	overridden := NewClientWithOptions(cachedBinary, dir, Options{ProtocolProfile: ProtocolV2})
+	info, err = overridden.RuntimeProtocolInfo(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Profile != ProtocolV2 || info.Version != "release-20261222.0-akernel.1" {
+		t.Fatalf("cached override info = %+v, want profile=v2 version=release-20261222.0-akernel.1", info)
+	}
+	calls, err := os.ReadFile(cachedCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 total fork (from initial probe only), got %d", len(calls))
 	}
 }
 
@@ -297,6 +404,22 @@ func TestRunscCommandEnvStripsSidecarDir(t *testing.T) {
 	}
 	if len(filtered) != len(want) || filtered[0] != want[0] || filtered[1] != want[1] {
 		t.Fatalf("runscCommandEnv = %v, want %v", filtered, want)
+	}
+
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "/stale/sidecars")
+	t.Setenv("RUNSC_ENV_NIL_KEEP", "ok")
+	fromNil := runscCommandEnv(nil)
+	var sawKeep bool
+	for _, entry := range fromNil {
+		if strings.HasPrefix(entry, gvisorSidecarBinariesDirEnvPrefix) {
+			t.Fatalf("runscCommandEnv(nil) kept %q", entry)
+		}
+		if entry == "RUNSC_ENV_NIL_KEEP=ok" {
+			sawKeep = true
+		}
+	}
+	if !sawKeep {
+		t.Fatalf("runscCommandEnv(nil) did not inherit process environment")
 	}
 }
 

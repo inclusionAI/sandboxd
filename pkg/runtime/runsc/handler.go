@@ -101,6 +101,9 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if err := validateExtraArgs(cfg.RuntimeConfig.Runsc.ExtraArgs); err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
 	}
+	if _, _, err := resolveProtocolOverride(ProtocolAuto); err != nil {
+		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
 	runscRoot := filepath.Join(root, config.RuntimeNameRunsc)
 	if err := os.MkdirAll(runscRoot, 0711); err != nil {
 		return nil, err
@@ -277,7 +280,7 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 		}
 	}
 	if err := r.writeRuntimeManifest(ctx, config.Directory); err != nil {
-		return err
+		logrus.WithError(err).WithField("checkpoint_dir", config.Directory).Warn("write checkpoint runtime manifest")
 	}
 	return nil
 }
@@ -321,7 +324,7 @@ func (r *Handler) writeRuntimeManifest(ctx context.Context, directory string) er
 		_ = tmp.Close()
 		return fmt.Errorf("write runtime manifest: %w", err)
 	}
-	if err := tmp.Chmod(0644); err != nil {
+	if err := tmp.Chmod(0600); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write runtime manifest: %w", err)
 	}
@@ -336,7 +339,20 @@ func (r *Handler) writeRuntimeManifest(ctx context.Context, directory string) er
 		return fmt.Errorf("write runtime manifest: %w", err)
 	}
 	cleanup = false
+	if err := syncDirectory(directory); err != nil {
+		return fmt.Errorf("sync runtime manifest directory: %w", err)
+	}
 	return nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	return errors.Join(syncErr, closeErr)
 }
 
 func (r *Handler) Restore(

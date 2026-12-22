@@ -461,8 +461,8 @@ func (c *Client) resolveProtocol(ctx context.Context) (ProtocolProfile, error) {
 	return info.Profile, nil
 }
 
-// RuntimeProtocolInfo returns the effective protocol profile and, when the
-// binary is probeable, its resolved path and reported version string.
+// RuntimeProtocolInfo returns the effective protocol profile and, when
+// auto-detected or already cached, the resolved binary path and version string.
 func (c *Client) RuntimeProtocolInfo(ctx context.Context) (runscBinaryInfo, error) {
 	profile, explicit, err := resolveProtocolOverride(c.Options.ProtocolProfile)
 	if err != nil {
@@ -473,9 +473,9 @@ func (c *Client) RuntimeProtocolInfo(ctx context.Context) (runscBinaryInfo, erro
 			BinaryPath: c.Binary,
 			Profile:    profile,
 		}
-		if probed, probeErr := probeRunscBinary(ctx, c.Binary); probeErr == nil {
-			info.BinaryPath = probed.BinaryPath
-			info.Version = probed.Version
+		if cached, ok := cachedRunscBinaryInfo(c.Binary); ok {
+			info.BinaryPath = cached.BinaryPath
+			info.Version = cached.Version
 		}
 		c.logProtocolInfo(info)
 		return info, nil

@@ -94,6 +94,62 @@ class InstallTest(unittest.TestCase):
             dirs.append(info)
         self.check_archive(members=MEMBERS_1222, extra=dirs, success=True)
 
+    def test_complete_bundle_with_spaced_owner_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "gvisor.tar.bz2"
+            destination = root / "bin"
+            with tarfile.open(archive, "w:bz2", format=tarfile.PAX_FORMAT) as output:
+                for dir_name in ("./", "./gvisor-bin/"):
+                    info = tarfile.TarInfo(dir_name)
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    info.uname = "domain user"
+                    info.gname = "domain admins"
+                    output.addfile(info)
+                for name in MEMBERS_1222:
+                    info = tarfile.TarInfo("./" + name)
+                    data = f"payload:{name}\n".encode()
+                    info.size = len(data)
+                    info.uname = "domain user"
+                    info.gname = "domain admins"
+                    output.addfile(info, io.BytesIO(data))
+            digest = hashlib.sha512(archive.read_bytes()).hexdigest()
+            result = subprocess.run(
+                ["bash", str(INSTALLER), str(archive), digest, str(destination)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in MEMBERS_1222:
+                self.assertTrue(os.access(destination / name, os.X_OK))
+
+    def test_leading_dash_helper_rejected(self):
+        self.check_archive(members=MEMBERS_1012 + ("gvisor-bin/-dash-helper",))
+
+    def test_non_searchable_directory_cleans_up_stage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "gvisor.tar.bz2"
+            destination = root / "bin"
+            with tarfile.open(archive, "w:bz2") as output:
+                bad_dir = tarfile.TarInfo("./gvisor-bin/")
+                bad_dir.type = tarfile.DIRTYPE
+                bad_dir.mode = 0o644
+                output.addfile(bad_dir)
+                for name in MEMBERS_1012:
+                    info = tarfile.TarInfo("./" + name)
+                    data = b"payload\n"
+                    info.size = len(data)
+                    output.addfile(info, io.BytesIO(data))
+            digest = hashlib.sha512(archive.read_bytes()).hexdigest()
+            result = subprocess.run(
+                ["bash", str(INSTALLER), str(archive), digest, str(destination)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(destination.glob(".gvisor-install.*")), [])
+            self.assertFalse((destination / "runsc").exists())
+
     def test_bad_checksum(self):
         self.check_archive(bad_hash=True)
 
@@ -237,8 +293,38 @@ class LocalBundleTest(unittest.TestCase):
     def test_hidden_helper_rejected(self):
         self.stage(hidden_helper="gvisor-bin/.hidden")
 
+    def test_leading_dash_helper_rejected(self):
+        self.stage(hidden_helper="gvisor-bin/-dash-helper")
+
     def test_nested_subdir_rejected(self):
         self.stage(nested_subdir=True)
+
+    def test_downgrade_removes_stale_sidecars(self):
+        helper = INSTALLER.parent.parent / "test/e2e/gvisor-bundle.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            src_1222 = root / "src-1222"
+            src_1012 = root / "src-1012"
+            destination = root / "output"
+            for src, members in ((src_1222, MEMBERS_1222), (src_1012, MEMBERS_1012)):
+                for name in members:
+                    path = src / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(f"{src.name}:{name}")
+                    path.chmod(0o755)
+
+            for src in (src_1222, src_1012):
+                result = subprocess.run(
+                    ["bash", "-ec", '. "$1"; copy_gvisor_bundle "$2" "$3"',
+                     "test", str(helper), str(src / "runsc"), str(destination)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            for name in MEMBERS_1012:
+                self.assertEqual((destination / name).read_text(), f"src-1012:{name}")
+            self.assertFalse((destination / "gvisor-bin/runsc-netgofer").exists())
+            self.assertFalse((destination / "gvisor-bin/gvisor-proc-umounter").exists())
 
 
 if __name__ == "__main__":
