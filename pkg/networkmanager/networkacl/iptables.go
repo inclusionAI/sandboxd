@@ -900,11 +900,12 @@ func (b *iptablesBackend) deleteDomainSets(ip net.IP, generation uint64, policy 
 	return errors.Join(errs...)
 }
 
-func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) error {
+func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (result error) {
 	if next.Policy.Traffic == nil || !policyHasDomainRules(next.Policy) {
 		return nil
 	}
-	changed := changedIPSetPeers(previous, next)
+	old, fresh := ipsetDeadlines(previous), ipsetDeadlines(next)
+	changed := changedIPSetPeers(old, fresh)
 	if len(changed) == 0 {
 		return nil
 	}
@@ -914,52 +915,101 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) error
 	}
 	stableEgress, stableIngress, generationEgress, generationIngress :=
 		iptablesChainNames(ip, next.Generation)
-	// Block the active generation before even preparing replacement sets.
-	// ensureDomainSets may have to recreate a missing stable set; doing that
-	// while a default-allow domain DENY chain is reachable would create an
-	// allow window before the later atomic swap.
-	if err := errors.Join(
-		b.forceStableBarrier(stableEgress),
-		b.forceStableBarrier(stableIngress),
-	); err != nil {
+	block := func() error {
+		return errors.Join(b.forceStableBarrier(stableEgress), b.forceStableBarrier(stableIngress))
+	}
+	out, errOut := b.stableIsCanonical(stableEgress, generationEgress)
+	in, errIn := b.stableIsCanonical(stableIngress, generationIngress)
+	if err := errors.Join(errOut, errIn); err != nil {
+		return errors.Join(err, block())
+	}
+	active := out && in
+	if active {
+		if b.renewIPSetGrants(ip, next.Generation, old, fresh) {
+			return nil
+		}
+		// Guard both directions before touching any set. Never remove a
+		// partial guard after failure until the full barrier is in place.
+		guards := domainPeerGuards(generationEgress, generationIngress, changed)
+		defer func() {
+			if result == nil {
+				result = b.changePeerGuards(guards, false)
+			}
+			if result != nil {
+				if err := block(); err != nil {
+					result = errors.Join(result, err)
+					return
+				}
+				for _, guard := range guards {
+					result = errors.Join(result, b.client.DeleteIfExists(filterTable, guard.chain, guard.rule...))
+				}
+			}
+		}()
+		if err := b.changePeerGuards(guards, true); err != nil {
+			return err
+		}
+	} else if err := block(); err != nil {
 		return err
 	}
-	preparedIP, prepared, err := b.prepareDomainGrantSets(next)
-	if err != nil {
-		// The caller performs the explicit reverse update. Keep the dispatchers
-		// on the barrier until that repair has restored the complete old sets.
-		return err
-	}
-	ip = preparedIP
-	if err := b.swapPreparedDomainGrantSets(ip, next.Generation, prepared); err != nil {
+	if err := b.stageDomainGrants(next); err != nil {
 		return err
 	}
 	if err := b.deleteConntrackPeers(ip, changed); err != nil {
-		// Keep both dispatchers on the drop barrier. The caller retries by
-		// applying the previous grant set; traffic must not use stale
-		// conntrack state in between those attempts.
 		return err
 	}
+	if active {
+		return nil
+	}
 	if err := b.activateStable(stableEgress, generationEgress); err != nil {
-		barrierErr := errors.Join(
-			b.forceStableBarrier(stableEgress),
-			b.forceStableBarrier(stableIngress),
-		)
-		return errors.Join(err, barrierErr)
+		return errors.Join(err, block())
 	}
 	if err := b.activateStable(stableIngress, generationIngress); err != nil {
-		barrierErr := errors.Join(
-			b.forceStableBarrier(stableEgress),
-			b.forceStableBarrier(stableIngress),
-		)
-		return errors.Join(err, barrierErr)
+		return errors.Join(err, block())
 	}
 	return nil
 }
 
-// stageDomainGrants fills generation-specific sets before any generation
-// chain can reference them. Policy replacement assigns a fresh generation, so
-// swapping these sets cannot affect the currently active policy.
+// Prepend to the generation chains, ahead of ESTABLISHED/RELATED. Match
+// both the packet and the original/translated peer used by conntrack.
+// The shared drop target distinguishes guards from ordinary policy DROPs.
+func domainPeerGuards(egress, ingress string, peers map[string]struct{}) []iptablesHook {
+	var rules []iptablesHook
+	for peer := range peers {
+		for _, dir := range []struct{ chain, flag string }{{egress, "-d"}, {ingress, "-s"}} {
+			rules = append(rules, iptablesHook{dir.chain, []string{dir.flag, peer, "-j", dropBarrierChain}})
+			for _, field := range []string{"--ctorigdst", "--ctreplsrc"} {
+				rules = append(rules, iptablesHook{dir.chain, []string{"-m", "conntrack", field, peer, "-j", dropBarrierChain}})
+			}
+		}
+	}
+	return rules
+}
+
+func (b *iptablesBackend) changePeerGuards(guards []iptablesHook, install bool) error {
+	if b.batch != nil {
+		op := "-D"
+		if install {
+			op = "-I"
+		}
+		var rules rulesBatch
+		rules.hooks(op, guards)
+		return b.batch.v4.commit(rules)
+	}
+	for _, guard := range guards {
+		var err error
+		if install {
+			err = b.client.Insert(filterTable, guard.chain, 1, guard.rule...)
+		} else {
+			err = b.client.Delete(filterTable, guard.chain, guard.rule...)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Publish into either an inactive generation or a guarded live one.
 func (b *iptablesBackend) stageDomainGrants(entry persistedEntry) error {
 	if entry.Policy.Traffic == nil || !policyHasDomainRules(entry.Policy) {
 		return nil
@@ -1002,13 +1052,9 @@ func (b *iptablesBackend) prepareDomainGrantSets(entry persistedEntry) (net.IP, 
 		}
 		prepared = append(prepared, index)
 		for address, expiresAt := range sets[index] {
-			remaining := time.Until(time.Unix(0, expiresAt))
-			seconds := int((remaining + time.Second - 1) / time.Second)
+			seconds := ipsetTTL(expiresAt)
 			if seconds < 1 {
 				continue
-			}
-			if seconds > int(maxDomainGrantTTL) {
-				seconds = int(maxDomainGrantTTL)
 			}
 			if err := b.ipset.Run("add", temporary, address, "timeout", strconv.Itoa(seconds), "-exist"); err != nil {
 				b.destroyTemporarySets(ip, entry.Generation, prepared)
@@ -1075,25 +1121,55 @@ func (b *iptablesBackend) destroyTemporarySets(ip net.IP, generation uint64, ind
 	}
 }
 
-func changedIPSetPeers(previous, next persistedEntry) map[string]struct{} {
-	type grantKey struct {
-		peer      string
-		ruleIndex uint16
-	}
-	previousGrants := make(map[grantKey]int64)
-	nextGrants := make(map[grantKey]int64)
-	for _, grant := range previous.DomainGrants {
+func ipsetTTL(expiresAt int64) int {
+	remaining := time.Until(time.Unix(0, expiresAt))
+	return min(int((remaining+time.Second-1)/time.Second), int(maxDomainGrantTTL))
+}
+
+type grantKey struct {
+	peer      string
+	ruleIndex uint16
+}
+
+func ipsetDeadlines(entry persistedEntry) map[grantKey]int64 {
+	deadlines := make(map[grantKey]int64)
+	for _, grant := range entry.DomainGrants {
 		key := grantKey{peer: grant.IP, ruleIndex: grant.RuleIndex}
-		if grant.ExpiresAt > previousGrants[key] {
-			previousGrants[key] = grant.ExpiresAt
+		deadlines[key] = max(deadlines[key], grant.ExpiresAt)
+	}
+	return deadlines
+}
+
+// Refresh only live, identical per-rule memberships. A gap, partial
+// refresh or deadline crossed during the writes needs full reconciliation.
+func (b *iptablesBackend) renewIPSetGrants(ip net.IP, generation uint64, old, fresh map[grantKey]int64) bool {
+	if len(old) == 0 || len(old) != len(fresh) {
+		return false
+	}
+	deadline := int64(1<<63 - 1)
+	for key, expiry := range old {
+		if fresh[key] < expiry {
+			return false
+		}
+		deadline = min(deadline, expiry)
+	}
+	if time.Now().UnixNano() >= deadline {
+		return false
+	}
+	for key, expiry := range fresh {
+		if old[key] == expiry {
+			continue
+		}
+		name := domainSetName(ip, generation, int(key.ruleIndex), false)
+		ttl := ipsetTTL(expiry)
+		if ttl < 1 || b.ipset.Run("add", name, key.peer, "timeout", strconv.Itoa(ttl), "-exist") != nil {
+			return false
 		}
 	}
-	for _, grant := range next.DomainGrants {
-		key := grantKey{peer: grant.IP, ruleIndex: grant.RuleIndex}
-		if grant.ExpiresAt > nextGrants[key] {
-			nextGrants[key] = grant.ExpiresAt
-		}
-	}
+	return time.Now().UnixNano() < deadline
+}
+
+func changedIPSetPeers(previousGrants, nextGrants map[grantKey]int64) map[string]struct{} {
 	changed := make(map[string]struct{})
 	for key, expiry := range previousGrants {
 		if nextGrants[key] != expiry {
@@ -1119,12 +1195,7 @@ func (b *iptablesBackend) deleteConntrackPeers(sandboxIP net.IP, peers map[strin
 	if len(normalizedPeers) == 0 {
 		return nil
 	}
-	_, err := netlink.ConntrackDeleteFilter(
-		netlink.ConntrackTable,
-		netlink.InetFamily(unix.AF_INET),
-		domainPeerConntrackFilter{sandboxIP: sandboxIP.To4(), peers: normalizedPeers},
-	)
-	return err
+	return deleteDNSFlows(sandboxIP, domainPeerConntrackFilter{sandboxIP: sandboxIP.To4(), peers: normalizedPeers})
 }
 
 type domainPeerConntrackFilter struct {

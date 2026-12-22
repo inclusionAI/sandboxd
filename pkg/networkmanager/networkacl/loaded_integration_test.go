@@ -11,19 +11,22 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/inclusionAI/sandboxd/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
 )
 
-func runTCPLatency(t *testing.T, address string) {
+func runTCPLatency(t *testing.T, address string, samples int) {
 	conn, err := net.DialTimeout("tcp4", address, time.Second)
 	require.NoError(t, err)
 	defer conn.Close()
@@ -33,7 +36,7 @@ func runTCPLatency(t *testing.T, address string) {
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	var worst time.Duration
-	for i := 0; i < 120; i++ {
+	for i := 0; i < samples; i++ {
 		<-tick.C
 		start := time.Now()
 		require.NoError(t, aclTCPRoundTrip(conn, 64))
@@ -162,6 +165,104 @@ func runACLQuery(t *testing.T, address string) {
 	fmt.Println(net.IP(reply.Answers[0].Body.(*dnsmessage.AResource).A[:]))
 }
 
+// Run in an isolated namespace: populate real conntrack entries on loopback
+// without sending any of the load through the measured sandbox.
+func TestIPTablesLoadedDNS(t *testing.T) {
+	cmd := aclHelperCommand(t.Context(), "", "iptables-loaded", "", 0)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNET}
+	cmd.Args = append(cmd.Args, "-test.v")
+	output, err := cmd.CombinedOutput()
+	t.Logf("%s", output)
+	require.NoError(t, err)
+}
+
+func runIPTablesLoadedDNS(t *testing.T) {
+	runACLCommand(t, "ip", "link", "set", "lo", "up")
+	require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0))
+	topo := newACLConformanceTopology(t)
+	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18081")
+	resolver := t.TempDir() + "/resolv.conf"
+	require.NoError(t, os.WriteFile(resolver, []byte("nameserver 127.0.0.1\n"), 0600))
+	cfg := Config{Backend: aclBackendIPTables, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, ResolverPath: resolver, Store: store.NewMockStore()}
+	m, err := New(cfg)
+	require.NoError(t, err)
+	defer m.Close()
+	binding := Binding{SandboxID: "loaded-iptables", IP: topo.sandboxIP, HostVeth: topo.sandboxHostVeth}
+	require.NoError(t, m.Register(binding, Policy{}))
+	defer m.Remove(binding.SandboxID)
+	f := &aclConformanceFixture{topology: topo, binding: binding, manager: m, config: cfg}
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer sock.Close()
+	count := func() int {
+		data, err := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_count")
+		require.NoError(t, err)
+		n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		require.NoError(t, err)
+		return n
+	}
+	seeded := 0
+	for _, n := range []int{0, 10000, 50000, 100000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			for ; seeded < n; seeded++ {
+				dst := net.UDPAddr{IP: net.IPv4(127, 100+byte(seeded>>16), byte(seeded>>8), byte(seeded)), Port: 18083}
+				if _, err := sock.WriteToUDP([]byte{1}, &dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Logf("conntrack count=%d", count())
+			require.GreaterOrEqual(t, count(), n)
+			checkLoadedDNS(t, f, false)
+			require.GreaterOrEqual(t, count(), n)
+		})
+	}
+}
+
+func checkIPTablesDNSChanges(t *testing.T, f *aclConformanceFixture, query func(net.IP, uint32) error) {
+	peer := f.topology.remoteAliasIP
+	other := net.IPv4(192, 0, 2, 88).To4()
+	granted := func() bool {
+		f.manager.mu.RLock()
+		defer f.manager.mu.RUnlock()
+		for _, grant := range f.manager.entries[f.binding.SandboxID].DomainGrants {
+			if grant.IP == peer.String() {
+				return true
+			}
+		}
+		return false
+	}
+	renew := func() error { return query(peer, 60) }
+	require.False(t, granted())
+	t.Run("first", func(t *testing.T) {
+		probeLoadedTraffic(t, f, 120, renew)
+		require.True(t, granted())
+	})
+	t.Run("renew", func(t *testing.T) { probeLoadedTraffic(t, f, 120, renew) })
+	t.Run("rotate", func(t *testing.T) {
+		f.assertUDP(t, peer, 18080, 4096, true)
+		probeLoadedTraffic(t, f, 120, func() error { return query(other, 60) })
+		require.False(t, granted())
+	})
+	t.Run("shorten", func(t *testing.T) {
+		probeLoadedTraffic(t, f, 120, func() error { return query(other, 30) })
+	})
+	t.Run("expire", func(t *testing.T) {
+		require.NoError(t, query(peer, 1))
+		f.assertUDP(t, peer, 18080, 4096, true)
+		require.True(t, granted())
+		probeLoadedTraffic(t, f, 450, func() error {
+			// Wait for the real sweeper without issuing another query.
+			for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
+				if !granted() {
+					return nil
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			return fmt.Errorf("expired grant still present")
+		})
+	})
+}
+
 func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	topo := f.topology
 	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53})
@@ -175,6 +276,10 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	index := uint32(link.Index)
 	// Serve a real A record via the manager's configured DNS upstream. The
 	// helper runs inside the sandbox namespace, so both hops traverse UDP.
+	type record struct {
+		ip  [4]byte
+		ttl uint32
+	}
 	var answer atomic.Value
 	go func() {
 		var buf [512]byte
@@ -187,10 +292,11 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 			if msg.Unpack(buf[:n]) != nil || len(msg.Questions) != 1 {
 				continue
 			}
+			r := answer.Load().(record)
 			msg.Response = true
 			msg.Answers = []dnsmessage.Resource{{
-				Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
-				Body:   &dnsmessage.AResource{A: answer.Load().([4]byte)},
+				Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: r.ttl},
+				Body:   &dnsmessage.AResource{A: r.ip},
 			}}
 			raw, err := msg.Pack()
 			if err == nil {
@@ -198,8 +304,8 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 			}
 		}
 	}()
-	query := func(ip net.IP) error {
-		answer.Store([4]byte(ip))
+	resolve := func(ip net.IP, ttl uint32) error {
+		answer.Store(record{[4]byte(ip), ttl})
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		cmd := aclHelperCommand(ctx, topo.sandboxNamespace, "dns-query", topo.gatewayIP.String()+":53", 0)
@@ -209,6 +315,11 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 		}
 		return nil
 	}
+	if f.manager.iptables != nil {
+		checkIPTablesDNSChanges(t, f, resolve)
+		return
+	}
+	query := func(ip net.IP) error { return resolve(ip, 60) }
 	peer := topo.remoteAliasIP
 	renew := func() error { return query(peer) }
 	require.NoError(t, renew())
@@ -275,27 +386,37 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 }
 
 func runLoadedTraffic(t *testing.T, f *aclConformanceFixture, update func() error) {
+	probeLoadedTraffic(t, f, 120, update)
+}
+
+func probeLoadedTraffic(t *testing.T, f *aclConformanceFixture, samples int, update func() error) {
 	topo := f.topology
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	tcp := aclHelperCommand(ctx, topo.sandboxNamespace, "tcp-latency", topo.remoteIP.String()+":18081", 64)
+	tcp := aclHelperCommand(ctx, topo.sandboxNamespace, "tcp-latency", topo.remoteIP.String()+":18081", samples)
 	out, err := tcp.StdoutPipe()
 	require.NoError(t, err)
 	tcp.Stderr = os.Stderr
 	require.NoError(t, tcp.Start())
 	lines := scanACLHelperLines(out)
 	require.NoError(t, waitForACLHelperMarker(lines, aclHelperConnected, 3*time.Second))
-	ping := exec.CommandContext(ctx, "ip", "netns", "exec", topo.sandboxNamespace, "ping", "-n", "-q", "-c", "120", "-i", "0.005", "-W", "1", topo.remoteIP.String())
+	ping := exec.CommandContext(ctx, "ip", "netns", "exec", topo.sandboxNamespace, "ping", "-n", "-q", "-c", strconv.Itoa(samples), "-i", "0.005", "-W", "1", topo.remoteIP.String())
 	var result strings.Builder
 	ping.Stdout = &result
 	require.NoError(t, ping.Start())
 	time.Sleep(180 * time.Millisecond)
-	measureUpdate(t, f, update)
+	if f.manager.iptables != nil {
+		start := time.Now()
+		require.NoError(t, update())
+		t.Logf("iptables update=%v", time.Since(start))
+	} else {
+		measureUpdate(t, f, update)
+	}
 	worst, err := time.ParseDuration(<-lines)
 	require.NoError(t, err)
 	require.NoError(t, tcp.Wait())
 	require.NoError(t, ping.Wait())
 	t.Logf("max TCP RTT=%v, ICMP: %s", worst, result.String())
-	assert.Contains(t, result.String(), "120 received")
+	assert.Contains(t, result.String(), strconv.Itoa(samples)+" received")
 	assert.Less(t, worst, 150*time.Millisecond)
 }
