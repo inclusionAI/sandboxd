@@ -17,6 +17,8 @@ package runsc
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -337,57 +339,326 @@ func TestDetectProtocolOverrides(t *testing.T) {
 	}
 }
 
-func TestRuntimeProtocolInfoOverrideDoesNotProbeUncachedBinary(t *testing.T) {
+func testFileSHA256(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestProtocolOverrideHotPathNonBlockingAndIdentityProbe(t *testing.T) {
+	t.Run("hot_path_override_does_not_probe_uncached_binary", func(t *testing.T) {
+		t.Setenv(runscProtocolEnv, "")
+		dir := t.TempDir()
+		countFile := filepath.Join(dir, "calls")
+		slowBinary := filepath.Join(dir, "runsc-slow")
+		script := "#!/bin/sh\nprintf 'x' >> " + countFile + "\nexec sleep 5\n"
+		if err := os.WriteFile(slowBinary, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		client := NewClientWithOptions(slowBinary, dir, Options{ProtocolProfile: ProtocolV1})
+		started := time.Now()
+		profile, err := client.resolveProtocol(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if profile != ProtocolV1 {
+			t.Fatalf("resolveProtocol = %q, want %q", profile, ProtocolV1)
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("override hot path blocked for %s", elapsed)
+		}
+		if _, statErr := os.Stat(countFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("override hot path should not fork uncached binary, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("env_override_populates_identity_and_caches_probe", func(t *testing.T) {
+		t.Setenv(runscProtocolEnv, "v3")
+		dir := t.TempDir()
+		countFile := filepath.Join(dir, "calls")
+		binary := filepath.Join(dir, "runsc")
+		script := "#!/bin/sh\nprintf 'x' >> " + countFile + "\nprintf 'runsc version release-20261012.0-akernel.10-1-ga850a1b65ee4\\nspec: 1.1.0-rc.1\\n'\n"
+		if err := os.WriteFile(binary, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		archiveDigestUpper := strings.Repeat("AB", 64)
+		if err := os.WriteFile(filepath.Join(dir, gvisorVersionFileName), []byte("release-20261012.0-akernel.11\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, gvisorArchiveSHA512FileName), []byte(archiveDigestUpper+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		wantSHA256 := testFileSHA256(t, binary)
+
+		client := NewClient(binary, dir)
+		info, err := client.RuntimeProtocolInfo(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Profile != ProtocolV3 {
+			t.Fatalf("Profile = %q, want %q", info.Profile, ProtocolV3)
+		}
+		if info.Version != "release-20261012.0-akernel.10-1-ga850a1b65ee4" {
+			t.Fatalf("Version = %q, want release-20261012.0-akernel.10-1-ga850a1b65ee4", info.Version)
+		}
+		if info.VersionID != "release-20261012.0-akernel.11" {
+			t.Fatalf("VersionID = %q, want release-20261012.0-akernel.11", info.VersionID)
+		}
+		if info.RunscSHA256 != wantSHA256 {
+			t.Fatalf("RunscSHA256 = %q, want %q", info.RunscSHA256, wantSHA256)
+		}
+		if info.ArchiveSHA512 != strings.ToLower(archiveDigestUpper) {
+			t.Fatalf("ArchiveSHA512 = %q, want %q", info.ArchiveSHA512, strings.ToLower(archiveDigestUpper))
+		}
+
+		// Second call reuses cache with zero extra forks.
+		info2, err := client.RuntimeProtocolInfo(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info2 != info {
+			t.Fatalf("second RuntimeProtocolInfo = %+v, want %+v", info2, info)
+		}
+		calls, err := os.ReadFile(countFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 total fork, got %d", len(calls))
+		}
+	})
+
+	t.Run("override_version_probe_failure_preserves_profile_and_identity", func(t *testing.T) {
+		t.Setenv(runscProtocolEnv, "v3")
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "runsc-fail")
+		if err := os.WriteFile(binary, []byte("#!/bin/sh\necho 'boom' >&2\nexit 1\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		archiveDigest := strings.Repeat("cd", 64)
+		if err := os.WriteFile(filepath.Join(dir, gvisorVersionFileName), []byte("release-20261012.0-akernel.11\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, gvisorArchiveSHA512FileName), []byte(archiveDigest+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		wantSHA256 := testFileSHA256(t, binary)
+
+		var buf bytes.Buffer
+		origOut := logrus.StandardLogger().Out
+		origLevel := logrus.GetLevel()
+		logrus.SetOutput(&buf)
+		logrus.SetLevel(logrus.WarnLevel)
+		t.Cleanup(func() {
+			logrus.SetOutput(origOut)
+			logrus.SetLevel(origLevel)
+		})
+
+		client := NewClient(binary, dir)
+		info, err := client.RuntimeProtocolInfo(context.Background())
+		if err != nil {
+			t.Fatalf("expected nil error on probe failure under override, got %v", err)
+		}
+		if info.Profile != ProtocolV3 {
+			t.Fatalf("Profile = %q, want %q", info.Profile, ProtocolV3)
+		}
+		if info.Version != "" {
+			t.Fatalf("Version = %q, want empty", info.Version)
+		}
+		if info.RunscSHA256 != wantSHA256 {
+			t.Fatalf("RunscSHA256 = %q, want %q", info.RunscSHA256, wantSHA256)
+		}
+		if info.VersionID != "release-20261012.0-akernel.11" {
+			t.Fatalf("VersionID = %q, want release-20261012.0-akernel.11", info.VersionID)
+		}
+		if info.ArchiveSHA512 != archiveDigest {
+			t.Fatalf("ArchiveSHA512 = %q, want %q", info.ArchiveSHA512, archiveDigest)
+		}
+		if !strings.Contains(buf.String(), "probe runsc version under protocol override") {
+			t.Fatalf("expected warning log on override probe failure, got %q", buf.String())
+		}
+	})
+
+	t.Run("override_version_probe_timeout_preserves_profile_and_identity", func(t *testing.T) {
+		t.Setenv(runscProtocolEnv, "")
+		origTimeout := protocolProbeTimeout
+		protocolProbeTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { protocolProbeTimeout = origTimeout })
+
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "runsc-timeout")
+		if err := os.WriteFile(binary, []byte("#!/bin/sh\nexec sleep 5\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, gvisorVersionFileName), []byte("release-20261222.0-akernel.1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		wantSHA256 := testFileSHA256(t, binary)
+
+		client := NewClientWithOptions(binary, dir, Options{ProtocolProfile: ProtocolV2})
+		info, err := client.RuntimeProtocolInfo(context.Background())
+		if err != nil {
+			t.Fatalf("expected nil error on probe timeout under override, got %v", err)
+		}
+		if info.Profile != ProtocolV2 {
+			t.Fatalf("Profile = %q, want %q", info.Profile, ProtocolV2)
+		}
+		if info.Version != "" {
+			t.Fatalf("Version = %q, want empty", info.Version)
+		}
+		if info.RunscSHA256 != wantSHA256 {
+			t.Fatalf("RunscSHA256 = %q, want %q", info.RunscSHA256, wantSHA256)
+		}
+		if info.VersionID != "release-20261222.0-akernel.1" {
+			t.Fatalf("VersionID = %q, want release-20261222.0-akernel.1", info.VersionID)
+		}
+	})
+}
+
+func TestAdjacentGVisorIdentityValidation(t *testing.T) {
 	t.Setenv(runscProtocolEnv, "")
-	dir := t.TempDir()
-	countFile := filepath.Join(dir, "calls")
-	slowBinary := filepath.Join(dir, "runsc-slow")
-	script := "#!/bin/sh\nprintf 'x' >> " + countFile + "\nexec sleep 5\n"
-	if err := os.WriteFile(slowBinary, []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
 
-	client := NewClientWithOptions(slowBinary, dir, Options{ProtocolProfile: ProtocolV1})
-	started := time.Now()
-	info, err := client.RuntimeProtocolInfo(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Profile != ProtocolV1 || info.Version != "" {
-		t.Fatalf("RuntimeProtocolInfo = %+v, want profile=v1 empty version", info)
-	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("override path blocked for %s", elapsed)
-	}
-	if _, statErr := os.Stat(countFile); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("override path should not fork uncached binary, stat err=%v", statErr)
-	}
+	t.Run("symlink_and_invalid_metadata_ignored", func(t *testing.T) {
+		dir := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside")
+		if err := os.WriteFile(outside, []byte("release-20261012.0-akernel.11\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		outsideSHA := filepath.Join(t.TempDir(), "outside-sha")
+		if err := os.WriteFile(outsideSHA, []byte(strings.Repeat("a", 128)+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
 
-	// When already cached, override reuses cached version without forking again.
-	cachedBinary := filepath.Join(dir, "runsc-cached")
-	cachedCount := filepath.Join(dir, "cached-calls")
-	cachedScript := "#!/bin/sh\nprintf 'x' >> " + cachedCount + "\nprintf 'runsc version release-20261222.0-akernel.1\\n'\n"
-	if err := os.WriteFile(cachedBinary, []byte(cachedScript), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := probeRunscBinary(context.Background(), cachedBinary); err != nil {
-		t.Fatal(err)
-	}
-	overridden := NewClientWithOptions(cachedBinary, dir, Options{ProtocolProfile: ProtocolV2})
-	info, err = overridden.RuntimeProtocolInfo(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Profile != ProtocolV2 || info.Version != "release-20261222.0-akernel.1" {
-		t.Fatalf("cached override info = %+v, want profile=v2 version=release-20261222.0-akernel.1", info)
-	}
-	calls, err := os.ReadFile(cachedCount)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 total fork (from initial probe only), got %d", len(calls))
-	}
+		versionPath := filepath.Join(dir, gvisorVersionFileName)
+		shaPath := filepath.Join(dir, gvisorArchiveSHA512FileName)
+
+		// Symlinks must be rejected.
+		if err := os.Symlink(outside, versionPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideSHA, shaPath); err != nil {
+			t.Fatal(err)
+		}
+		if got := readGVisorVersionID(versionPath); got != "" {
+			t.Fatalf("symlink version_id = %q, want empty", got)
+		}
+		if got := readGVisorArchiveSHA512(shaPath); got != "" {
+			t.Fatalf("symlink archive_sha512 = %q, want empty", got)
+		}
+		_ = os.Remove(versionPath)
+		_ = os.Remove(shaPath)
+
+		// Directory must be rejected.
+		if err := os.Mkdir(versionPath, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if got := readGVisorVersionID(versionPath); got != "" {
+			t.Fatalf("directory version_id = %q, want empty", got)
+		}
+		_ = os.Remove(versionPath)
+
+		// Invalid version_id contents (illegal chars, multiline, overlength, empty).
+		for _, content := range []string{
+			"",
+			"   \n",
+			"release 1\n",
+			"release-1;id\n",
+			"release-1/sub\n",
+			"release-1\nrelease-2\n",
+			strings.Repeat("a", 129) + "\n",
+			strings.Repeat("a", 300) + "\n",
+		} {
+			if err := os.WriteFile(versionPath, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if got := readGVisorVersionID(versionPath); got != "" {
+				t.Fatalf("invalid version_id(%q) = %q, want empty", content, got)
+			}
+		}
+
+		// Boundary 128-char valid version_id is accepted.
+		valid128 := strings.Repeat("a", 128)
+		if err := os.WriteFile(versionPath, []byte(valid128+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := readGVisorVersionID(versionPath); got != valid128 {
+			t.Fatalf("128-char version_id = %q, want %q", got, valid128)
+		}
+
+		// Invalid archive_sha512 contents.
+		for _, content := range []string{
+			"",
+			strings.Repeat("a", 127) + "\n",
+			strings.Repeat("a", 129) + "\n",
+			strings.Repeat("g", 128) + "\n",
+			strings.Repeat("a", 64) + "\n" + strings.Repeat("a", 64) + "\n",
+		} {
+			if err := os.WriteFile(shaPath, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if got := readGVisorArchiveSHA512(shaPath); got != "" {
+				t.Fatalf("invalid archive_sha512(%q) = %q, want empty", content, got)
+			}
+		}
+	})
+
+	t.Run("realpath_resolution_and_fresh_metadata_read", func(t *testing.T) {
+		realDir := t.TempDir()
+		linkDir := t.TempDir()
+		countFile := filepath.Join(realDir, "calls")
+		realBinary := filepath.Join(realDir, "runsc")
+		script := "#!/bin/sh\nprintf 'x' >> " + countFile + "\nprintf 'runsc version release-20261012.0-akernel.10-1-ga850a1b65ee4\\n'\n"
+		if err := os.WriteFile(realBinary, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		linkBinary := filepath.Join(linkDir, "runsc")
+		if err := os.Symlink(realBinary, linkBinary); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, gvisorVersionFileName), []byte("release-20261012.0-akernel.11\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Put a decoy file in linkDir; it must NOT be used.
+		if err := os.WriteFile(filepath.Join(linkDir, gvisorVersionFileName), []byte("wrong-link-dir\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		client := NewClient(linkBinary, t.TempDir())
+		info1, err := client.RuntimeProtocolInfo(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info1.VersionID != "release-20261012.0-akernel.11" {
+			t.Fatalf("VersionID = %q, want release-20261012.0-akernel.11", info1.VersionID)
+		}
+		if info1.RunscSHA256 != testFileSHA256(t, realBinary) {
+			t.Fatalf("RunscSHA256 mismatch")
+		}
+
+		// Update .gvisor-version without touching runsc binary: must refresh without re-forking.
+		if err := os.WriteFile(filepath.Join(realDir, gvisorVersionFileName), []byte("release-20261012.0-akernel.12+hotfix\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		info2, err := client.RuntimeProtocolInfo(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info2.VersionID != "release-20261012.0-akernel.12+hotfix" {
+			t.Fatalf("refreshed VersionID = %q, want release-20261012.0-akernel.12+hotfix", info2.VersionID)
+		}
+		calls, err := os.ReadFile(countFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 fork (cache hit for binary probe), got %d", len(calls))
+		}
+	})
 }
 
 func TestRunscCommandEnvStripsSidecarDir(t *testing.T) {

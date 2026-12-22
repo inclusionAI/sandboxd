@@ -51,14 +51,13 @@ const (
 	restoreEnvPath               = "/proc/gvisor/spec_environ"
 )
 
-type protocolInfoProvider interface {
-	RuntimeProtocolInfo(context.Context) (runscBinaryInfo, error)
-}
-
 type runtimeManifest struct {
 	SchemaVersion   int             `json:"schema_version"`
 	Runtime         string          `json:"runtime"`
+	VersionID       string          `json:"version_id,omitempty"`
 	RunscVersion    string          `json:"runsc_version"`
+	RunscSHA256     string          `json:"runsc_sha256,omitempty"`
+	ArchiveSHA512   string          `json:"archive_sha512,omitempty"`
 	ProtocolProfile ProtocolProfile `json:"protocol_profile"`
 	Arch            string          `json:"arch"`
 	CreatedAt       string          `json:"created_at"`
@@ -279,25 +278,29 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 			return errors.Join(err, removeManagedHostsFiles(config.Directory))
 		}
 	}
-	if err := r.writeRuntimeManifest(ctx, config.Directory); err != nil {
+	client, _ := r.runsc.(*Client)
+	if err := r.writeRuntimeManifest(ctx, client, config.Directory); err != nil {
 		logrus.WithError(err).WithField("checkpoint_dir", config.Directory).Warn("write checkpoint runtime manifest")
 	}
 	return nil
 }
 
-func (r *Handler) writeRuntimeManifest(ctx context.Context, directory string) error {
+func (r *Handler) writeRuntimeManifest(ctx context.Context, client *Client, directory string) error {
 	manifest := runtimeManifest{
 		SchemaVersion: runtimeManifestSchemaVersion,
 		Runtime:       config.RuntimeNameRunsc,
 		Arch:          runtime.GOARCH,
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
-	if provider, ok := r.runsc.(protocolInfoProvider); ok {
-		info, err := provider.RuntimeProtocolInfo(ctx)
+	if client != nil {
+		info, err := client.RuntimeProtocolInfo(ctx)
 		if err != nil {
 			logrus.WithError(err).Warn("detect runsc version for checkpoint runtime manifest")
 		} else {
+			manifest.VersionID = info.VersionID
 			manifest.RunscVersion = info.Version
+			manifest.RunscSHA256 = info.RunscSHA256
+			manifest.ArchiveSHA512 = info.ArchiveSHA512
 			manifest.ProtocolProfile = info.Profile
 		}
 	}

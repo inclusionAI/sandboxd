@@ -42,6 +42,9 @@ class InstallTest(unittest.TestCase):
         success=False,
         prefix="./",
         raw_members=None,
+        release_env=None,
+        release_arg=None,
+        uppercase_digest=False,
     ):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -61,10 +64,15 @@ class InstallTest(unittest.TestCase):
                     else:
                         output.addfile(extra)
             digest = hashlib.sha512(archive.read_bytes()).hexdigest()
-            result = subprocess.run(
-                ["bash", str(INSTALLER), str(archive), "0" * 128 if bad_hash else digest,
-                 str(destination)], capture_output=True, text=True,
-            )
+            arg_digest = "0" * 128 if bad_hash else (digest.upper() if uppercase_digest else digest)
+            cmd = ["bash", str(INSTALLER), str(archive), arg_digest, str(destination)]
+            if release_arg is not None:
+                cmd.append(release_arg)
+            env = dict(os.environ)
+            env.pop("GVISOR_RELEASE", None)
+            if release_env is not None:
+                env["GVISOR_RELEASE"] = release_env
+            result = subprocess.run(cmd, capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode == 0, success, result.stderr)
             if success:
                 for name in members:
@@ -73,11 +81,75 @@ class InstallTest(unittest.TestCase):
                         (destination / name).read_bytes(),
                         f"payload:{prefix}{name}\n".encode(),
                     )
+                sha_file = destination / ".gvisor-archive-sha512"
+                self.assertTrue(sha_file.is_file() and not sha_file.is_symlink())
+                self.assertEqual(sha_file.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(sha_file.read_text(), digest + "\n")
+                expected_release = release_arg if release_arg is not None else release_env
+                version_file = destination / ".gvisor-version"
+                if expected_release:
+                    self.assertTrue(version_file.is_file() and not version_file.is_symlink())
+                    self.assertEqual(version_file.stat().st_mode & 0o777, 0o644)
+                    self.assertEqual(version_file.read_text(), expected_release + "\n")
+                else:
+                    self.assertFalse(version_file.exists())
             else:
                 self.assertFalse(destination.exists())
 
     def test_complete_bundle_1012_seven_files(self):
-        self.check_archive(members=MEMBERS_1012, success=True)
+        self.check_archive(
+            members=MEMBERS_1012,
+            success=True,
+            release_env="release-20261012.0-akernel.11",
+            uppercase_digest=True,
+        )
+
+    def test_complete_bundle_with_positional_release_arg(self):
+        self.check_archive(
+            members=MEMBERS_1222,
+            success=True,
+            release_arg="release-20261222.0-akernel.1",
+        )
+
+    def test_invalid_release_rejected(self):
+        for bad in ("release 1", "release/1", "a" * 129):
+            with self.subTest(bad=bad):
+                self.check_archive(members=MEMBERS_1012, release_env=bad, success=False)
+
+    def test_reinstall_without_release_cleans_stale_version_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "gvisor.tar.bz2"
+            destination = root / "bin"
+            with tarfile.open(archive, "w:bz2") as output:
+                for name in MEMBERS_1012:
+                    info = tarfile.TarInfo("./" + name)
+                    data = f"payload:{name}\n".encode()
+                    info.size = len(data)
+                    output.addfile(info, io.BytesIO(data))
+            digest = hashlib.sha512(archive.read_bytes()).hexdigest()
+
+            env_with_release = dict(os.environ)
+            env_with_release["GVISOR_RELEASE"] = "release-20261012.0-akernel.11"
+            res1 = subprocess.run(
+                ["bash", str(INSTALLER), str(archive), digest, str(destination)],
+                capture_output=True, text=True, env=env_with_release,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual(
+                (destination / ".gvisor-version").read_text(),
+                "release-20261012.0-akernel.11\n",
+            )
+
+            env_no_release = dict(os.environ)
+            env_no_release.pop("GVISOR_RELEASE", None)
+            res2 = subprocess.run(
+                ["bash", str(INSTALLER), str(archive), digest, str(destination)],
+                capture_output=True, text=True, env=env_no_release,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertFalse((destination / ".gvisor-version").exists())
+            self.assertEqual((destination / ".gvisor-archive-sha512").read_text(), digest + "\n")
 
     def test_complete_bundle_1222_nine_files(self):
         self.check_archive(members=MEMBERS_1222, success=True)
@@ -312,19 +384,79 @@ class LocalBundleTest(unittest.TestCase):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(f"{src.name}:{name}")
                     path.chmod(0o755)
+            (src_1222 / ".gvisor-version").write_text("release-20261222.0-akernel.1\n")
+            (src_1222 / ".gvisor-archive-sha512").write_text("a" * 128 + "\n")
 
-            for src in (src_1222, src_1012):
-                result = subprocess.run(
-                    ["bash", "-ec", '. "$1"; copy_gvisor_bundle "$2" "$3"',
-                     "test", str(helper), str(src / "runsc"), str(destination)],
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
+            res1 = subprocess.run(
+                ["bash", "-ec", '. "$1"; copy_gvisor_bundle "$2" "$3"',
+                 "test", str(helper), str(src_1222 / "runsc"), str(destination)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual((destination / ".gvisor-version").read_text(), "release-20261222.0-akernel.1\n")
+            self.assertEqual((destination / ".gvisor-version").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((destination / ".gvisor-archive-sha512").read_text(), "a" * 128 + "\n")
+            self.assertEqual((destination / ".gvisor-archive-sha512").stat().st_mode & 0o777, 0o644)
+
+            res2 = subprocess.run(
+                ["bash", "-ec", '. "$1"; copy_gvisor_bundle "$2" "$3"',
+                 "test", str(helper), str(src_1012 / "runsc"), str(destination)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
 
             for name in MEMBERS_1012:
                 self.assertEqual((destination / name).read_text(), f"src-1012:{name}")
             self.assertFalse((destination / "gvisor-bin/runsc-netgofer").exists())
             self.assertFalse((destination / "gvisor-bin/gvisor-proc-umounter").exists())
+            self.assertFalse((destination / ".gvisor-version").exists())
+            self.assertFalse((destination / ".gvisor-archive-sha512").exists())
+
+    def test_copy_preserves_same_directory_identity_and_ignores_symlink_identity(self):
+        helper = INSTALLER.parent.parent / "test/e2e/gvisor-bundle.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            src = root / "src"
+            for name in MEMBERS_1012:
+                path = src / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+                path.chmod(0o755)
+            (src / ".gvisor-version").write_text("release-20261012.0-akernel.11\n")
+            (src / ".gvisor-archive-sha512").write_text("b" * 128 + "\n")
+
+            # Same-directory staging preserves identity files.
+            res_same = subprocess.run(
+                ["bash", "-ec", '. "$1"; copy_gvisor_bundle "$2" "$3"',
+                 "test", str(helper), str(src / "runsc"), str(src)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_same.returncode, 0, res_same.stderr)
+            self.assertEqual((src / ".gvisor-version").read_text(), "release-20261012.0-akernel.11\n")
+            self.assertEqual((src / ".gvisor-archive-sha512").read_text(), "b" * 128 + "\n")
+
+            # Symlink identity files in source are not copied and clear stale destination files.
+            dest = root / "dest"
+            res_copy = subprocess.run(
+                ["bash", "-ec", '. "$1"; copy_gvisor_bundle "$2" "$3"',
+                 "test", str(helper), str(src / "runsc"), str(dest)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_copy.returncode, 0, res_copy.stderr)
+            self.assertEqual((dest / ".gvisor-version").read_text(), "release-20261012.0-akernel.11\n")
+
+            outside = root / "outside"
+            outside.write_text("release-spoofed\n")
+            (src / ".gvisor-version").unlink()
+            os.symlink(outside, src / ".gvisor-version")
+            res_symlink = subprocess.run(
+                ["bash", "-ec", '. "$1"; copy_gvisor_bundle "$2" "$3"',
+                 "test", str(helper), str(src / "runsc"), str(dest)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_symlink.returncode, 0, res_symlink.stderr)
+            self.assertFalse((dest / ".gvisor-version").exists())
+            self.assertEqual((dest / ".gvisor-archive-sha512").read_text(), "b" * 128 + "\n")
 
 
 if __name__ == "__main__":

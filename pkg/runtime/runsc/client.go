@@ -433,11 +433,18 @@ func buildStartRootArg(profile ProtocolProfile, cid string) (any, error) {
 
 func (c *Client) logProtocolInfo(info runscBinaryInfo) {
 	c.protocolLogOnce.Do(func() {
-		logrus.WithFields(logrus.Fields{
+		fields := logrus.Fields{
 			"runsc_binary":     info.BinaryPath,
 			"runsc_version":    info.Version,
 			"protocol_profile": info.Profile,
-		}).Info("detected runsc protocol profile")
+		}
+		if info.VersionID != "" {
+			fields["version_id"] = info.VersionID
+		}
+		if info.RunscSHA256 != "" {
+			fields["runsc_sha256"] = info.RunscSHA256
+		}
+		logrus.WithFields(fields).Info("detected runsc protocol profile")
 	})
 }
 
@@ -461,8 +468,12 @@ func (c *Client) resolveProtocol(ctx context.Context) (ProtocolProfile, error) {
 	return info.Profile, nil
 }
 
-// RuntimeProtocolInfo returns the effective protocol profile and, when
-// auto-detected or already cached, the resolved binary path and version string.
+// RuntimeProtocolInfo returns the effective protocol profile together with the
+// resolved runsc binary identity (version string, SHA-256 digest, and optional
+// adjacent .gvisor-version / .gvisor-archive-sha512 metadata). Even when an
+// explicit protocol override is configured, it queries/populates the identity
+// cache while preserving the overridden profile and degrading gracefully if
+// `runsc --version` fails or times out.
 func (c *Client) RuntimeProtocolInfo(ctx context.Context) (runscBinaryInfo, error) {
 	profile, explicit, err := resolveProtocolOverride(c.Options.ProtocolProfile)
 	if err != nil {
@@ -473,17 +484,42 @@ func (c *Client) RuntimeProtocolInfo(ctx context.Context) (runscBinaryInfo, erro
 			BinaryPath: c.Binary,
 			Profile:    profile,
 		}
-		if cached, ok := cachedRunscBinaryInfo(c.Binary); ok {
-			info.BinaryPath = cached.BinaryPath
-			info.Version = cached.Version
+		realpath, key, resolveErr := resolveRunscBinary(c.Binary)
+		if resolveErr != nil {
+			logrus.WithError(resolveErr).WithFields(logrus.Fields{
+				"runsc_binary":     c.Binary,
+				"protocol_profile": profile,
+			}).Warn("resolve runsc binary for identity metadata under protocol override")
+			c.logProtocolInfo(info)
+			return info, nil
 		}
+		info.BinaryPath = realpath
+		probed, probeErr := probeRunscBinaryResolved(ctx, realpath, key, false)
+		if probeErr != nil {
+			logrus.WithError(probeErr).WithFields(logrus.Fields{
+				"runsc_binary":     realpath,
+				"protocol_profile": profile,
+			}).Warn("probe runsc version under protocol override; preserving override profile and binary identity")
+			sha256Hex, hashErr := cachedFileSHA256(realpath, key)
+			if hashErr != nil {
+				logrus.WithError(hashErr).WithField("runsc_binary", realpath).Warn("compute runsc sha256")
+			} else {
+				info.RunscSHA256 = sha256Hex
+			}
+		} else {
+			info.Version = probed.Version
+			info.RunscSHA256 = probed.RunscSHA256
+		}
+		info.VersionID, info.ArchiveSHA512 = readAdjacentGVisorIdentity(realpath)
 		c.logProtocolInfo(info)
 		return info, nil
 	}
+
 	info, err := probeRunscBinary(ctx, c.Binary)
 	if err != nil {
 		return runscBinaryInfo{}, err
 	}
+	info.VersionID, info.ArchiveSHA512 = readAdjacentGVisorIdentity(info.BinaryPath)
 	c.logProtocolInfo(info)
 	return info, nil
 }
