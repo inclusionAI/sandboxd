@@ -17,7 +17,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,6 +46,7 @@ const (
 
 type Config struct {
 	SelectiveEgressPort                uint16
+	BridgeControlPort                  uint16
 	TrustedLocalEndpoints              []string
 	BridgeName                         string
 	Backend                            string
@@ -251,16 +254,17 @@ const (
 )
 
 type Manager struct {
-	steering    *steering
-	closeMu     sync.Mutex
-	mu          sync.RWMutex
-	operations  map[string]*entryOperation
-	persistMu   sync.Mutex
-	durable     map[string]persistedEntry
-	qdiscMu     sync.Mutex
-	lifecycleMu contextlock.RWMutex
-	closed      bool
-	removals    map[string]*removal
+	steering      *steering
+	controlBridge int
+	closeMu       sync.Mutex
+	mu            sync.RWMutex
+	operations    map[string]*entryOperation
+	persistMu     sync.Mutex
+	durable       map[string]persistedEntry
+	qdiscMu       sync.Mutex
+	lifecycleMu   contextlock.RWMutex
+	closed        bool
+	removals      map[string]*removal
 
 	store         store.DbStore
 	bridgeIP      net.IP
@@ -305,7 +309,11 @@ func New(config Config) (*Manager, error) {
 	var endpoints []netip.AddrPort
 	if config.SelectiveEgressPort != 0 {
 		var err error
-		endpoints, err = localEndpoints(config.TrustedLocalEndpoints, config.SelectiveEgressPort)
+		trusted := config.TrustedLocalEndpoints
+		if config.BridgeControlPort != 0 {
+			trusted = append(slices.Clone(trusted), fmt.Sprintf("%s:%d", bridgeIP, config.BridgeControlPort))
+		}
+		endpoints, err = localEndpoints(trusted, config.SelectiveEgressPort)
 		if err != nil {
 			return nil, err
 		}
@@ -314,6 +322,9 @@ func New(config Config) (*Manager, error) {
 		if err := manager.disableSteering(config.BridgeName); err != nil {
 			return nil, err
 		}
+	}
+	if err := manager.configureControl(config.BridgeName, config.BridgeControlPort, config.SelectiveEgressPort); err != nil {
+		return nil, fmt.Errorf("initialize bridge control: %w", err)
 	}
 	switch backend {
 	case aclBackendIPTables:
@@ -372,7 +383,7 @@ func New(config Config) (*Manager, error) {
 		)
 	}
 	if config.SelectiveEgressPort != 0 {
-		manager.steering = &steering{useIPTables: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		manager.steering = &steering{bridgeOnly: manager.controlBridge != 0, useIPTables: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
 		if manager.iptables != nil {
 			manager.iptables.steering = manager.steering
 			manager.iptables.syncPort = manager.syncDeliveryPort
@@ -552,6 +563,19 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		}
 		m.sourceIndex[entry.IP] = sandboxID
 	}
+	if m.controlBridge != 0 {
+		var batch strings.Builder
+		batch.WriteString("flush set ip sd_control sources\n")
+		for ip := range m.sourceIndex {
+			fmt.Fprintf(&batch, "add element ip sd_control sources { %s }\n", ip)
+		}
+		m.mu.Unlock()
+		err := nft(batch.String())
+		m.mu.Lock()
+		if err != nil {
+			return fmt.Errorf("restore bridge control sources: %w", err)
+		}
+	}
 	if err := m.persistLocked(); err != nil {
 		return fmt.Errorf("persist restored network ACL state: %w", err)
 	}
@@ -570,6 +594,12 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 	link, err := netlink.LinkByName(binding.HostVeth)
 	if err != nil {
 		return fmt.Errorf("find host endpoint %s: %w", binding.HostVeth, err)
+	}
+	if m.controlBridge != 0 {
+		bridge, err := netlink.LinkByIndex(m.controlBridge)
+		if err != nil || link.Attrs().MasterIndex != m.controlBridge || !bridgeAddress(bridge, m.bridgeIP.String()) {
+			return fmt.Errorf("bridge control unavailable: %w", errord.ErrFailedPrecondition)
+		}
 	}
 	// Reserve all endpoint identities before crossing either the durable or kernel
 	// barrier. No index lock is held while a prior orphan is reclaimed.
@@ -635,6 +665,9 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 		}
 		if err == nil {
 			err = m.applyLocked(persistedEntry{}, entry, reconcileEndpoint)
+		}
+		if err == nil && m.controlBridge != 0 {
+			err = controlSource(entry.IP, false)
 		}
 		if err != nil {
 			return errors.Join(err, m.removeEntry(binding.SandboxID, entry))

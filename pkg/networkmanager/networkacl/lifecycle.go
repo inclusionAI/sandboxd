@@ -95,6 +95,11 @@ func (m *Manager) removeEntry(id string, entry persistedEntry) error {
 		}
 		m.mu.Unlock()
 	}
+	if m.controlBridge != 0 {
+		if err := controlSource(entry.IP, true); err != nil {
+			return fmt.Errorf("remove bridge control source: %w", err)
+		}
+	}
 	if err := m.cleanupKernel(entry); err != nil {
 		return fmt.Errorf("clean network ACL for %s: %w", id, err)
 	}

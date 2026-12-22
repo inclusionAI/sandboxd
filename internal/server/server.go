@@ -919,6 +919,9 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		return nil, fmt.Errorf("network configuration: %w", err)
 	}
 	cfg.NatBackend = natBackend
+	if cfg.BridgeControlPort != 0 && !cfg.EnableNetworkACL {
+		return nil, errors.New("bridge_control_port requires enable_network_acl")
+	}
 	if cfg.SelectiveEgressPort != 0 {
 		if !cfg.EnableNetworkACL {
 			return nil, errors.New("selective_egress_port requires enable_network_acl")
@@ -1184,6 +1187,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		s.aclMgr, err = networkacl.New(networkacl.Config{
 			TrustedLocalEndpoints:              s.trustedLocalEndpoints(),
 			SelectiveEgressPort:                cfg.SelectiveEgressPort,
+			BridgeControlPort:                  cfg.BridgeControlPort,
 			BridgeName:                         networkmanager.BridgeName,
 			Backend:                            cfg.NatBackend,
 			BridgeIP:                           interfaceMgr.BridgeIp,

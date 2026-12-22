@@ -34,6 +34,9 @@ enable_network_acl = false
 # trusted IP_TRANSPARENT listener in the bridge namespace. The iptables
 # backend uses TC flower, skbedit and mirred. Zero disables delivery.
 selective_egress_port = 0
+# Optional bridge-only runtime control. Requires network ACL and nftables.
+# Also directs selective delivery to the exact bridge IPv4 when enabled.
+bridge_control_port = 0
 # Bound in-flight UDP requests and TCP connections before allocating handler
 # goroutines or upstream sockets. A zero value uses these defaults.
 dns_proxy_concurrency_limit = 256

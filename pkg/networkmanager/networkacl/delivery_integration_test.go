@@ -882,3 +882,49 @@ func TestSelectiveCache(t *testing.T) {
 	require.NoError(t, m.objects.Policies.Delete(&index))
 	out(443, 2, drop)
 }
+
+func TestBridgeControl(t *testing.T) {
+	for _, backend := range []string{aclBackendBPFNAT, aclBackendIPTables} {
+		t.Run(backend, func(t *testing.T) {
+			topo := newACLConformanceTopology(t)
+			startACLHelperServer(t, "", "tcp-server", topo.gatewayIP.String()+":19003")
+			startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":19003")
+			listener, hits := transparentEchoAt(t, topo.gatewayIP.String()+":19004")
+			cfg := Config{Backend: backend, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, Store: store.NewMockStore(), BridgeControlPort: 19003}
+			binding := Binding{SandboxID: "control", IP: topo.sandboxIP, HostVeth: topo.sandboxHostVeth}
+			f := &aclConformanceFixture{topology: topo, binding: binding, config: cfg}
+			for _, port := range []uint16{0, 19004} {
+				cfg.SelectiveEgressPort = port
+				m, err := New(cfg)
+				require.NoError(t, err)
+				f.manager = m
+				f.assertTCP(t, topo.gatewayIP, 19003, false)
+				require.NoError(t, m.Register(binding, Policy{}))
+				f.assertTCP(t, topo.gatewayIP, 19003, true)
+				f.assertTCPFromRemote(t, topo.gatewayIP, 19003, false)
+				f.assertTCP(t, topo.remoteIP, 19003, true)
+				if port != 0 {
+					require.True(t, m.steering.probe())
+					f.assertTCP(t, topo.gatewayIP, 19004, false)
+					target := peerRule(actionAllow, directionEgress, 6, topo.remoteIP, 0, 0)
+					target.PeerPrefix, target.PeerPortFirst, target.PeerPortLast, target.Proxy = 32, 19004, 19004, true
+					require.NoError(t, m.SetPolicy(binding.SandboxID, Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny, Rules: []TrafficRule{target}}}))
+					f.assertTCP(t, topo.gatewayIP, 19003, true)
+					f.assertTCP(t, topo.gatewayIP, 19004, false)
+					f.assertTCP(t, topo.remoteIP, 19004, true)
+					require.Len(t, hits, 1)
+					require.Equal(t, topo.remoteIP.String()+":19004", <-hits)
+					require.NoError(t, listener.Close())
+					wildcard, _ := transparentEchoAt(t, "0.0.0.0:19004")
+					require.False(t, m.steering.probe())
+					require.NoError(t, wildcard.Close())
+				}
+				require.NoError(t, m.Remove(binding.SandboxID))
+				f.assertTCP(t, topo.gatewayIP, 19003, false)
+				require.NoError(t, m.Close())
+			}
+			require.NoError(t, CleanupDisabled(cfg.Store, cfg.BridgeName))
+			f.assertTCP(t, topo.gatewayIP, 19003, true)
+		})
+	}
+}
