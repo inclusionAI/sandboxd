@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"os"
 	"syscall"
@@ -66,11 +67,11 @@ func TestIPTablesSelectiveSteeringRecovery(t *testing.T) {
 	testSteeringRecovery(t, true)
 }
 
-func testSteeringRecovery(t *testing.T, broute bool) {
+func testSteeringRecovery(t *testing.T, useIPTables bool) {
 	topo := newACLConformanceTopology(t)
 	db := store.NewMockStore()
 	loop, _ := transparentEchoAt(t, "127.0.0.1:0")
-	s := &steering{broute: broute, db: db, bridge: topo.sandboxBridge, gateway: topo.gatewayIP.String(), port: uint16(loop.Addr().(*net.TCPAddr).Port)}
+	s := &steering{useIPTables: useIPTables, db: db, bridge: topo.sandboxBridge, gateway: topo.gatewayIP.String(), port: uint16(loop.Addr().(*net.TCPAddr).Port)}
 	require.NoError(t, s.install())
 	t.Cleanup(func() { _ = s.close() })
 	require.False(t, s.probe(), "loopback-only listener")
@@ -79,12 +80,15 @@ func testSteeringRecovery(t *testing.T, broute bool) {
 	s.port = uint16(ln.Addr().(*net.TCPAddr).Port)
 
 	// Simulate loss of the daemon between route setup and the nft commit.
-	require.NoError(t, nft("delete table ip sd_delivery\ndelete table bridge sd_delivery\n"))
-	foreign := &steering{broute: broute, db: store.NewMockStore(), bridge: s.bridge, gateway: s.gateway, port: s.port}
+	require.NoError(t, nft("delete table ip sd_delivery\n"))
+	foreign := &steering{useIPTables: useIPTables, db: store.NewMockStore(), bridge: s.bridge, gateway: s.gateway, port: s.port}
 	require.ErrorContains(t, foreign.install(), "already in use")
 	require.NoError(t, s.install())
+	tables, err := runNetworkTool("", "nft", "list", "tables")
+	require.NoError(t, err)
+	require.NotContains(t, tables, "table bridge sd_delivery")
 	require.True(t, s.probe())
-	require.NoError(t, nft("delete table bridge sd_delivery\ncreate table ip sd_unrelated\n"))
+	require.NoError(t, nft("create table ip sd_unrelated\n"))
 	t.Cleanup(func() { _ = nft("delete table ip sd_unrelated\n") })
 	// Restart after a drain with port zero, without calling the old Close.
 	m, err := New(Config{BridgeName: s.bridge, BridgeIP: topo.gatewayIP, Store: db, DisableProxy: true})
@@ -175,6 +179,68 @@ func testSelectiveLocalAndRestore(t *testing.T, backend string) {
 		f.assertTCP(t, topo.gatewayIP, 15272, true)
 		f.assertTCP(t, topo.peerSandboxIP, 19003, true)
 	})
+	t.Run("recover lost TC attachments", func(t *testing.T) {
+		active := policy(actionAllow, target)
+		require.NoError(t, m.Register(binding, active))
+		defer m.Remove(binding.SandboxID)
+		link, err := netlink.LinkByName(binding.HostVeth)
+		require.NoError(t, err)
+		filters := func() []netlink.Filter {
+			t.Helper()
+			list, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+			require.NoError(t, err)
+			return list
+		}
+		require.Len(t, filters(), 1)
+		// Hold the endpoint operation to make the fault window deterministic.
+		func() {
+			op, _, err := m.acquireOperation(binding.SandboxID, false)
+			require.NoError(t, err)
+			defer m.releaseOperation(binding.SandboxID, op)
+			require.NoError(t, netlink.FilterDel(filters()[0]))
+			if backend == aclBackendIPTables {
+				f.assertTCP(t, topo.remoteIP, 18080, false)
+				require.Empty(t, hits)
+			}
+		}()
+		require.Eventually(t, func() bool {
+			list, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+			return err == nil && len(list) == 1
+		}, 12*time.Second, 100*time.Millisecond)
+		f.assertTCP(t, topo.remoteIP, 18080, true)
+		require.Len(t, hits, 1)
+		<-hits
+		runACLCommand(t, "tc", "qdisc", "del", "dev", binding.HostVeth, "clsact")
+		require.NoError(t, m.SetPolicy(binding.SandboxID, active))
+		require.Len(t, filters(), 1)
+		f.assertTCP(t, topo.remoteIP, 18080, true)
+		require.Len(t, hits, 1)
+		<-hits
+		f.assertTCP(t, topo.remoteIP, 18081, true)
+		require.Empty(t, hits)
+	})
+	if backend == aclBackendIPTables {
+		t.Run("preserve foreign filters and borrowed clsact", func(t *testing.T) {
+			link, err := netlink.LinkByName(binding.HostVeth)
+			require.NoError(t, err)
+			created, err := ensureClsact(link)
+			require.NoError(t, err)
+			require.True(t, created)
+			defer runACLCommand(t, "tc", "qdisc", "del", "dev", binding.HostVeth, "clsact")
+			foreign := deliveryFlower(link.Attrs().Index, link.Attrs().MasterIndex, topo.peerSandboxIP, false)
+			require.NoError(t, netlink.FilterAdd(foreign))
+			active := policy(actionAllow, target)
+			require.ErrorContains(t, m.Register(binding, active), "in use")
+			require.NoError(t, netlink.FilterDel(foreign))
+			require.NoError(t, m.Register(binding, active))
+			require.NoError(t, m.SetPolicy(binding.SandboxID, policy(actionAllow, local)))
+			f.assertTCP(t, topo.peerSandboxIP, 19003, true)
+			require.NoError(t, m.Remove(binding.SandboxID))
+			list, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+			require.NoError(t, err)
+			require.Empty(t, list)
+		})
+	}
 	t.Run("restore retires TCP incarnation", func(t *testing.T) {
 		require.NoError(t, m.Register(binding, policy(actionAllow, target)))
 		if backend == aclBackendIPTables {
@@ -184,6 +250,10 @@ func testSelectiveLocalAndRestore(t *testing.T, backend string) {
 			f.restart(t)
 			f.assertTCP(t, topo.remoteIP, 18080, true)
 			require.Len(t, hits, 1)
+			require.NoError(t, f.manager.Remove(binding.SandboxID))
+			qdisc, err := runNetworkTool("", "tc", "qdisc", "show", "dev", binding.HostVeth)
+			require.NoError(t, err)
+			require.NotContains(t, qdisc, "clsact")
 			return
 		}
 		link, err := net.InterfaceByName(binding.HostVeth)
@@ -272,7 +342,7 @@ func testSelectiveDelivery(t *testing.T, backend string) {
 			require.NoError(t, m.Register(binding, p))
 			grant := persistedDomainGrant{RuleIndex: 1, Question: "api.test", IP: topo.remoteIP.String(), ExpiresAt: time.Now().Add(time.Minute).UnixNano()}
 			f.setDomainGrants(t, []persistedDomainGrant{grant})
-			// Fail after removing the selector and both nft bindings.
+			// Fail after removing the selector and the TC filter.
 			m.iptables.deleteConntrackForIP = func(net.IP) error {
 				m.iptables.deleteConntrackForIP = nil
 				return unix.EIO
@@ -282,15 +352,13 @@ func testSelectiveDelivery(t *testing.T, backend string) {
 			require.Len(t, hits, 1)
 			<-hits
 			require.NoError(t, m.Remove(binding.SandboxID))
-			for _, family := range []string{"bridge", "ip"} {
-				set, err := runNetworkTool("", "nft", "list", "set", family, "sd_delivery", "endpoints")
-				require.NoError(t, err)
-				require.NotContains(t, set, binding.HostVeth)
-			}
+			qdiscs, err := runNetworkTool("", "tc", "qdisc", "show", "dev", binding.HostVeth)
+			require.NoError(t, err)
+			require.NotContains(t, qdiscs, "clsact")
 			pre, err := m.iptables.client.List(mangleTable, "PREROUTING")
 			require.NoError(t, err)
 			for _, line := range pre {
-				require.NotContains(t, line, binding.HostVeth)
+				require.NotContains(t, line, binding.IP.String()+"/32")
 			}
 			reused := binding
 			reused.SandboxID = "reused"
@@ -708,6 +776,22 @@ func TestSelectiveCache(t *testing.T) {
 		t.Helper()
 		ret, _, err := m.objects.ManagedOut.Test(makeTCPPacketWithFlags(ip, peer, 31000, port, flags))
 		require.NoError(t, err)
+		if p.DNSEpoch != 0 && want != drop {
+			// DIRECT, PROXY and replies all enter L3 on the master. Check the
+			// selected path independently of the common redirect verdict.
+			require.Equal(t, redirect, ret)
+			key := connectionKey{Generation: p.TCPIncarnation, IfIndex: index, PeerIP: ipv4Value(peer), PeerPort: bits.ReverseBytes16(port), SandboxPort: bits.ReverseBytes16(31000), Protocol: 6}
+			var flow connectionValue
+			require.NoError(t, m.objects.Connections.Lookup(&key, &flow))
+			path := uint32(0x01000000)
+			if want == redirect {
+				path = 0x02000000
+			} else if flags == 18 {
+				path = 0x03000000
+			}
+			require.Equal(t, path, flow.Path)
+			return
+		}
 		require.Equal(t, want, ret)
 	}
 	out(443, 2, direct)
@@ -783,8 +867,8 @@ func TestSelectiveCache(t *testing.T) {
 	inFirst, inTail := tcpFragments(makeTCPPacketWithFlags(peer, ip, 443, 31000, 16))
 	check(m.objects.ManagedIn, inFirst, direct)
 	check(m.objects.ManagedIn, inTail, direct)
-	check(m.objects.ManagedOut, first, direct)
-	check(m.objects.ManagedOut, tail, direct)
+	check(m.objects.ManagedOut, first, redirect)
+	check(m.objects.ManagedOut, tail, redirect)
 	require.NoError(t, m.objects.Fragments.Lookup(&key, &saved))
 	require.Equal(t, uint32(0x03000000), saved.Path, "reply to an inbound flow")
 	p.Generation++

@@ -39,7 +39,7 @@ func (m *Manager) unchangedProxyPolicy(old persistedEntry, next Policy) (bool, e
 				return false, errord.ErrUnavailable
 			}
 		}
-		return true, nil
+		return true, m.syncDeliveryPort(old, true)
 	}
 	key := uint32(old.IfIndex)
 	var active policyV3Value
@@ -49,7 +49,7 @@ func (m *Manager) unchangedProxyPolicy(old persistedEntry, next Policy) (bool, e
 	if active.DNSEpoch == 0 || active.UpdateBarrier != 0 || active.Generation != old.Generation {
 		return false, errord.ErrUnavailable
 	}
-	return true, nil
+	return true, m.syncDeliveryPort(old, true)
 }
 
 // A revision can reorder or change the endpoint rules while clients still

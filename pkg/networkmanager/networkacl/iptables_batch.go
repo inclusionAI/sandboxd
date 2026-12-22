@@ -173,7 +173,7 @@ func (b *iptablesBackend) createBatch(ip net.IP, entry persistedEntry) error {
 	if err := b.stageDomainGrants(entry); err != nil {
 		return err
 	}
-	if err := b.syncDelivery(ip, entry); err != nil {
+	if err := b.syncDelivery(ip, persistedEntry{}, entry); err != nil {
 		return err
 	}
 	if err := b.deleteConntrack(ip); err != nil {
@@ -226,7 +226,7 @@ func (b *iptablesBackend) cleanupBatch(ip net.IP, entry persistedEntry) error {
 	if err := b.batch.v4.commit(barrier); err != nil {
 		return err
 	}
-	if err := b.syncDelivery(ip, persistedEntry{HostVeth: entry.HostVeth}); err != nil {
+	if err := b.syncDelivery(ip, entry, persistedEntry{}); err != nil {
 		return err
 	}
 	if err := b.deleteConntrack(ip); err != nil {

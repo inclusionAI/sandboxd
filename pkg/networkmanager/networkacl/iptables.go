@@ -78,6 +78,7 @@ var newACLIP6TablesClient = func() (iptablesClient, error) {
 
 type iptablesBackend struct {
 	steering             *steering
+	syncPort             func(persistedEntry, bool) error
 	batch                *filterBatch
 	client               iptablesClient
 	ipv6Client           iptablesClient
@@ -519,7 +520,7 @@ func (b *iptablesBackend) apply(old, next persistedEntry) error {
 		// All paths owned by this endpoint now hit a drop dispatcher. Remove
 		// state created before the hooks were complete, then atomically expose
 		// each direction's prepared generation.
-		if err := b.syncDelivery(ip, next); err != nil {
+		if err := b.syncDelivery(ip, old, next); err != nil {
 			return err
 		}
 		if err := b.deleteConntrack(ip); err != nil {
@@ -549,7 +550,7 @@ func (b *iptablesBackend) apply(old, next persistedEntry) error {
 	if err := b.replaceStable(stableIngress, dropBarrierChain); err != nil {
 		return err
 	}
-	if err := b.syncDelivery(ip, next); err != nil {
+	if err := b.syncDelivery(ip, old, next); err != nil {
 		return err
 	}
 	if err := b.replaceConnections(ip, old, next); err != nil {
@@ -623,7 +624,7 @@ func (b *iptablesBackend) rollback(old, attempted persistedEntry) error {
 	if err := b.installGeneration(oldIngress, old.Policy, directionIngress, old.Generation, ip); err != nil {
 		return fmt.Errorf("restore ingress network ACL generation: %w", err)
 	}
-	if err := b.syncDelivery(ip, old); err != nil {
+	if err := b.syncDelivery(ip, attempted, old); err != nil {
 		return err
 	}
 	if err := b.deleteConntrack(ip); err != nil {
@@ -1429,7 +1430,7 @@ func (b *iptablesBackend) cleanup(entry persistedEntry) error {
 	if egressErr != nil || ingressErr != nil {
 		return errors.Join(egressErr, ingressErr)
 	}
-	if err := b.syncDelivery(ip, persistedEntry{HostVeth: entry.HostVeth}); err != nil {
+	if err := b.syncDelivery(ip, entry, persistedEntry{}); err != nil {
 		return err
 	}
 	if err := b.deleteConntrack(ip); err != nil {

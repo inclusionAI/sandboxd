@@ -25,7 +25,7 @@ const (
 // Both filter dispatchers are on the drop barrier during the switch. Replace
 // the path selector as one transaction before releasing either dispatcher.
 // No generation-specific ipset may be retired while referenced here.
-func (b *iptablesBackend) syncDelivery(ip net.IP, entry persistedEntry) error {
+func (b *iptablesBackend) syncDelivery(ip net.IP, old, entry persistedEntry) error {
 	if b.steering == nil {
 		return nil
 	}
@@ -36,28 +36,38 @@ func (b *iptablesBackend) syncDelivery(ip net.IP, entry persistedEntry) error {
 		return err
 	}
 	enable := entry.Policy.RequiresProxy()
-	if !exists && !enable {
+	if !exists && !enable && !old.Policy.RequiresProxy() {
 		return nil
+	}
+	if !enable && old.IfIndex != 0 {
+		entry = old
 	}
 	if !linkName.MatchString(entry.HostVeth) {
 		return fmt.Errorf("invalid delivery port %q", entry.HostVeth)
 	}
 	var batch rulesBatch
-	hook := []string{"PREROUTING", "-i", entry.HostVeth, "-s", ip.String(), "-j", chain}
+	hook := []string{"PREROUTING", "-i", b.steering.bridge, "-s", ip.String(), "-j", chain}
 	if exists {
 		batch.add("-F", chain)
-		ok, err := b.client.Exists(mangleTable, hook[0], hook[1:]...)
-		if err != nil {
-			return err
-		}
-		if ok {
-			batch.add(append([]string{"-D"}, hook...)...)
+		// Remove the former port-based hook too on in-place upgrades.
+		legacy := []string{"PREROUTING", "-i", entry.HostVeth, "-s", ip.String(), "-j", chain}
+		for _, rule := range [][]string{hook, legacy} {
+			ok, err := b.client.Exists(mangleTable, rule[0], rule[1:]...)
+			if err != nil {
+				return err
+			}
+			if ok {
+				batch.add(append([]string{"-D"}, rule...)...)
+			}
 		}
 	}
 	if enable {
 		if !exists {
 			batch.add("-N", chain)
 		}
+		// A packet arriving through br_netfilter missed the TC redirect.
+		// Stop it before mangle can select a path through the bridge.
+		batch.add("-A", chain, "-m", "physdev", "--physdev-is-in", "-j", "DROP")
 		for _, rule := range deliveryRules(ip, entry) {
 			batch.add(append([]string{"-A", chain}, rule...)...)
 		}
@@ -65,23 +75,15 @@ func (b *iptablesBackend) syncDelivery(ip net.IP, entry persistedEntry) error {
 	} else if exists {
 		batch.add("-X", chain)
 	}
-	op := "destroy"
-	if enable {
-		op = "add"
-	}
-	endpoints := fmt.Sprintf("%[1]s element bridge sd_delivery endpoints { %[2]q . %[3]s }\n%[1]s element ip sd_delivery endpoints { %[2]q . %[3]s }\n", op, entry.HostVeth, ip)
 	if !enable {
-		if err := nft(endpoints); err != nil {
+		if err := b.syncPort(entry, false); err != nil || !exists {
 			return err
 		}
 	}
-	if err := b.batch.v4.commitTable(mangleTable, batch); err != nil {
+	if err := b.batch.v4.commitTable(mangleTable, batch); err != nil || !enable {
 		return err
 	}
-	if enable {
-		return nft(endpoints)
-	}
-	return nil
+	return b.syncPort(entry, true)
 }
 
 // Mangle chooses a route only. INPUT/FORWARD still authorize the original

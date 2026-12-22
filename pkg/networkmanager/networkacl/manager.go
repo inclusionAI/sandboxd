@@ -372,9 +372,10 @@ func New(config Config) (*Manager, error) {
 		)
 	}
 	if config.SelectiveEgressPort != 0 {
-		manager.steering = &steering{broute: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		manager.steering = &steering{useIPTables: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
 		if manager.iptables != nil {
 			manager.iptables.steering = manager.steering
+			manager.iptables.syncPort = manager.syncDeliveryPort
 		}
 		if err := manager.steering.install(); err != nil {
 			if manager.dns != nil {
@@ -383,7 +384,7 @@ func New(config Config) (*Manager, error) {
 			return nil, fmt.Errorf("initialize selective delivery: %w", err)
 		}
 		manager.steering.healthy.Store(manager.steering.probe())
-		manager.grantWG.Go(func() { manager.steering.monitor(manager.grantStop) })
+		manager.grantWG.Go(manager.monitorSteering)
 	}
 	manager.grantWG.Add(1)
 	go manager.sweepDomainGrants()
@@ -1180,12 +1181,12 @@ func (m *Manager) attachLocked(entry persistedEntry) error {
 		out, in = m.objects.ManagedOut, m.objects.ManagedIn
 	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle,
-		"sd_acl_out", out); err != nil {
+		"sd_acl_out", out, false); err != nil {
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
 	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_EGRESS, egressHandle,
-		"sd_acl_in", in); err != nil {
+		"sd_acl_in", in, false); err != nil {
 		_ = m.detachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle, "sd_acl_out")
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
@@ -1193,17 +1194,30 @@ func (m *Manager) attachLocked(entry persistedEntry) error {
 	return nil
 }
 
-func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint16, name string, program *ebpf.Program) error {
-	created, err := ensureClsact(link)
-	if err != nil {
+func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint16, name string, program *ebpf.Program, repair bool) error {
+	wantedHandle := netlink.MakeHandle(0, handle)
+	install := netlink.FilterReplace
+	if repair {
+		// Policy updates use pinned maps. Never replace a live program in
+		// the readiness loop, even if another owner races the check.
+		filters, err := netlink.FilterList(link, parent)
+		if err != nil {
+			return err
+		}
+		for _, f := range filters {
+			if f.Attrs().Priority != filterPriority || f.Attrs().Handle != wantedHandle {
+				continue
+			}
+			if bpf, ok := f.(*netlink.BpfFilter); ok && bpf.Name == name && bpf.DirectAction {
+				return nil
+			}
+			return fmt.Errorf("conflicting %s filter on %s", name, link.Attrs().Name)
+		}
+		install = netlink.FilterAdd
+	}
+	if _, err := m.ensureEndpointClsact(link); err != nil {
 		return err
 	}
-	if created {
-		m.qdiscMu.Lock()
-		m.ownedQdiscs[link.Attrs().Index] = struct{}{}
-		m.qdiscMu.Unlock()
-	}
-	wantedHandle := netlink.MakeHandle(0, handle)
 	filter := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: link.Attrs().Index,
@@ -1214,7 +1228,7 @@ func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint1
 		},
 		Fd: program.FD(), Name: name, DirectAction: true,
 	}
-	if err := netlink.FilterReplace(filter); err != nil {
+	if err := install(filter); err != nil {
 		return fmt.Errorf("attach %s to %s: %w", name, link.Attrs().Name, err)
 	}
 	return nil
@@ -1279,6 +1293,20 @@ func ensureClsact(link netlink.Link) (bool, error) {
 		return false, fmt.Errorf("add clsact to %s: %w", link.Attrs().Name, err)
 	}
 	return true, nil
+}
+
+func (m *Manager) ensureEndpointClsact(link netlink.Link) (bool, error) {
+	created, err := ensureClsact(link)
+	if err != nil {
+		return false, err
+	}
+	m.qdiscMu.Lock()
+	defer m.qdiscMu.Unlock()
+	if created {
+		m.ownedQdiscs[link.Attrs().Index] = struct{}{}
+	}
+	_, owned := m.ownedQdiscs[link.Attrs().Index]
+	return owned, nil
 }
 
 func (m *Manager) removeOwnedQdiscLocked(link netlink.Link) error {
