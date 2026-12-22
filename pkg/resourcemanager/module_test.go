@@ -137,6 +137,15 @@ func (s stubEphemeralStorageProvider) EphemeralStorageCapacity() (uint64, uint64
 	return s.capacity, s.allocatable, nil
 }
 
+type mutableEphemeralStorageProvider struct {
+	capacity    atomic.Uint64
+	allocatable atomic.Uint64
+}
+
+func (s *mutableEphemeralStorageProvider) EphemeralStorageCapacity() (uint64, uint64, error) {
+	return s.capacity.Load(), s.allocatable.Load(), nil
+}
+
 func (s stubXPUProvider) Resources() []xpumanager.Resource {
 	return s.resources
 }
@@ -252,15 +261,22 @@ func TestModuleServesAvailableResourceOverUnixSocket(t *testing.T) {
 		if _, ok := fields["storage"]; !ok {
 			return false
 		}
+		if _, ok := fields["storage_available"]; !ok {
+			return false
+		}
 		if _, ok := fields["ephemeral_storage"]; ok {
 			return false
 		}
 		if _, ok := fields["sandbox_mem_usage"]; !ok {
 			return false
 		}
+		if info.SandboxMemUsage == nil || info.Storage == nil || info.StorageAvailable == nil {
+			return false
+		}
 		return info.Cpu == 2 && info.Mem == 5<<30 &&
 			assert.Equal(t, uint64(2<<30), *info.SandboxMemUsage) &&
-			assert.Equal(t, uint64(150<<30), *info.Storage) &&
+			assert.Equal(t, uint64(200<<30), *info.Storage) &&
+			assert.Equal(t, uint64(150<<30), *info.StorageAvailable) &&
 			assert.Equal(t, []string{storageQuotaFeature}, info.Features) &&
 			assert.Equal(t, []xpumanager.Resource{{
 				Type:         "gpu",
@@ -303,6 +319,87 @@ func TestModuleServesAvailableResourceOverUnixSocket(t *testing.T) {
 
 	m.Stop()
 	assert.True(t, resourceManager.stopped.Load())
+}
+
+func TestModuleStorageCapacityDoesNotDoubleChargeLiveUsage(t *testing.T) {
+	// Storage keeps the scheduler capacity contract (logical total capacity) so
+	// schedulers subtracting active sandbox disk requests do not double-charge
+	// running instances as they write to the filestore. Live available space is
+	// published separately in storage_available.
+	m := &Module{
+		nodeResource:    &stubNodeResourceManager{cpu: 4000, mem: 8 << 30},
+		sockPath:        filepath.Join(t.TempDir(), "resource.sock"),
+		stopCh:          make(chan struct{}),
+		transientMemory: make(map[string]int64),
+		stalenessWindow: 30 * time.Second,
+	}
+	require.NoError(t, m.Start())
+	t.Cleanup(m.Stop)
+	require.Eventually(t, m.Healthy, time.Second, time.Millisecond)
+
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", m.sockPath)
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: time.Second}
+	readResource := func() (resourceInfo, map[string]json.RawMessage) {
+		t.Helper()
+		resp, err := client.Get("http://sandboxd/resource")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		var info resourceInfo
+		require.NoError(t, json.Unmarshal(body, &info))
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &fields))
+		return info, fields
+	}
+
+	before, beforeFields := readResource()
+	require.Nil(t, before.Storage)
+	require.Nil(t, before.StorageAvailable)
+	assert.NotContains(t, beforeFields, "storage")
+	assert.NotContains(t, beforeFields, "storage_available")
+	assert.Empty(t, before.Features)
+
+	storage := &mutableEphemeralStorageProvider{}
+	storage.capacity.Store(200 << 30)
+	storage.allocatable.Store(180 << 30)
+	m.SetEphemeralStorageProvider(storage)
+
+	initial, initialFields := readResource()
+	require.NotNil(t, initial.Storage)
+	require.NotNil(t, initial.StorageAvailable)
+	assert.Contains(t, initialFields, "storage")
+	assert.Contains(t, initialFields, "storage_available")
+	assert.NotContains(t, initialFields, "ephemeral_storage")
+	assert.Equal(t, uint64(200<<30), *initial.Storage)
+	assert.Equal(t, uint64(180<<30), *initial.StorageAvailable)
+	assert.Equal(t, []string{storageQuotaFeature}, initial.Features)
+
+	// Simulate live sandbox writes consuming filestore space: storage capacity
+	// stays pinned to 200 GiB while storage_available drops to 90 GiB.
+	storage.allocatable.Store(90 << 30)
+	m.refreshOnce()
+
+	afterWrites, _ := readResource()
+	require.NotNil(t, afterWrites.Storage)
+	require.NotNil(t, afterWrites.StorageAvailable)
+	assert.Equal(t, uint64(200<<30), *afterWrites.Storage,
+		"storage must keep logical capacity rather than subtracting live usage")
+	assert.Equal(t, uint64(90<<30), *afterWrites.StorageAvailable)
+
+	// Releasing disk space raises storage_available without disturbing storage.
+	storage.allocatable.Store(170 << 30)
+	m.refreshOnce()
+
+	afterRelease, _ := readResource()
+	require.NotNil(t, afterRelease.Storage)
+	require.NotNil(t, afterRelease.StorageAvailable)
+	assert.Equal(t, uint64(200<<30), *afterRelease.Storage)
+	assert.Equal(t, uint64(170<<30), *afterRelease.StorageAvailable)
 }
 
 func TestModuleBlockedSandboxMemoryKeepsCapacityFresh(t *testing.T) {

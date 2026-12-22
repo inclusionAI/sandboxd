@@ -86,13 +86,21 @@ type Module struct {
 // Sandbox memory is exposed as the separate SandboxMemUsage observation
 // field; consumers must explicitly adopt it for admission. The value is
 // omitted while no fresh sample exists.
+//
+// Storage follows the same capacity contract: it reports logical writable
+// storage capacity (scaled physical capacity from the filestore provider),
+// not live free space, so schedulers that subtract active sandbox disk
+// requests never double-charge running instances. Live logical available
+// bytes are exposed separately as StorageAvailable. Both fields are omitted
+// until the first successful ephemeral storage refresh.
 type resourceInfo struct {
-	Cpu             int64                 `json:"cpu"`
-	Mem             int64                 `json:"mem"`
-	SandboxMemUsage *uint64               `json:"sandbox_mem_usage,omitempty"`
-	Xpu             []xpumanager.Resource `json:"xpu"`
-	Storage         *uint64               `json:"storage,omitempty"`
-	Features        []string              `json:"features"`
+	Cpu              int64                 `json:"cpu"`
+	Mem              int64                 `json:"mem"`
+	SandboxMemUsage  *uint64               `json:"sandbox_mem_usage,omitempty"`
+	Xpu              []xpumanager.Resource `json:"xpu"`
+	Storage          *uint64               `json:"storage,omitempty"`
+	StorageAvailable *uint64               `json:"storage_available,omitempty"`
+	Features         []string              `json:"features"`
 }
 
 type xpuProvider interface {
@@ -188,9 +196,12 @@ func (m *Module) SetXPUProvider(provider xpuProvider) {
 }
 
 // SetEphemeralStorageProvider adds filestore writable-layer capacity and its
-// capability marker to /resource. The first refresh is synchronous so a
-// scheduler querying immediately after sandboxd startup sees a complete node
-// resource snapshot.
+// capability marker to /resource. Storage keeps the scheduler capacity contract
+// (logical total capacity, matching Cpu and Mem so consumers subtracting
+// running sandbox disk requests do not charge them twice), while live logical
+// available bytes are exposed separately as storage_available. The first
+// refresh is synchronous so a scheduler querying immediately after sandboxd
+// startup sees a complete node resource snapshot.
 func (m *Module) SetEphemeralStorageProvider(provider ephemeralStorageProvider) {
 	m.mu.Lock()
 	m.ephemeralStorage = provider
@@ -292,8 +303,10 @@ func (m *Module) start(refreshInterval time.Duration) error {
 			info.Xpu = m.xpu.Resources()
 		}
 		if m.ephemeralStorageReady {
-			storageBytes := m.ephemeralStorageAvailable
-			info.Storage = &storageBytes
+			capacityBytes := m.ephemeralStorageCapacity
+			availableBytes := m.ephemeralStorageAvailable
+			info.Storage = &capacityBytes
+			info.StorageAvailable = &availableBytes
 			info.Features = append(info.Features, storageQuotaFeature)
 		}
 		m.mu.RUnlock()
