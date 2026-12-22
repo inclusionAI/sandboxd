@@ -79,6 +79,12 @@ type SandboxService interface {
 // owns the label, and clears it durably before reporting success.
 const xpuStartPendingLabel = "sandbox.akernel.dev/xpu-start-pending"
 
+type volumeManager interface {
+	Stop() error
+	Healthy() bool
+	EphemeralStorageCapacity() (capacityBytes, allocatableBytes uint64, err error)
+}
+
 var _ SandboxService = &sandboxService{}
 
 // sandboxService implements SandboxService.
@@ -99,7 +105,7 @@ type sandboxService struct {
 	resourceMod  *resourcemanager.Module
 	imageMod     *imagemanager.Module
 	imageSvc     imageapi.Service
-	volumeMgr    *volumemanager.Module
+	volumeMgr    volumeManager
 	xpuMgr       *xpumanager.Manager
 
 	store store.DbStore
@@ -1067,16 +1073,17 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 
 	// VolumeManager comes up before runtime handlers. An ordinary directory is
 	// the default; a configured bounded filesystem must be established fully.
-	s.volumeMgr = volumemanager.NewModule(
+	volMgr := volumemanager.NewModule(
 		cfg.RuntimeConfig.FilestoreDir,
 		cfg.RuntimeConfig.FilestoreDirSize,
 		cfg.RuntimeConfig.FilestoreXFSEnabled,
 		cfg.RuntimeConfig.FilestoreOvercommitRatio,
 		cfg.RuntimeConfig.LoopDeviceDir,
 	)
-	if vErr := s.volumeMgr.Start(); vErr != nil {
+	if vErr := volMgr.Start(); vErr != nil {
 		return nil, fmt.Errorf("volumemanager: %w", vErr)
 	}
+	s.volumeMgr = volMgr
 	defer func() {
 		if retErr != nil {
 			if vErr := s.volumeMgr.Stop(); vErr != nil {
@@ -1089,7 +1096,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		return s.checkRuntimeAdmission(name) == nil
 	})
 	if nodeResMod != nil && cfg.RuntimeConfig.FilestoreDir != "" {
-		nodeResMod.SetEphemeralStorageProvider(s.volumeMgr)
+		nodeResMod.SetEphemeralStorageProvider(volMgr)
 	}
 
 	// Prepare resource modules directly. Each
@@ -1633,6 +1640,17 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			err := errors.New("writable layer storage manager is unavailable")
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(errord.ErrFailedPrecondition)
+		}
+		_, availableBytes, capErr := h.volumeMgr.EphemeralStorageCapacity()
+		if capErr != nil {
+			err := fmt.Errorf("check filestore available storage: %v", capErr)
+			return &runtime.StartResponse{Code: -1, Message: err.Error()},
+				errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrUnavailable))
+		}
+		if availableBytes == 0 {
+			err := errors.New("filestore has no available storage space")
+			return &runtime.StartResponse{Code: -1, Message: err.Error()},
+				errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrResourceExhausted))
 		}
 	}
 

@@ -56,6 +56,7 @@ type Module struct {
 	ephemeralStorageCapacity  uint64
 	ephemeralStorageAvailable uint64
 	ephemeralStorageReady     bool
+	ephemeralStorageEverReady bool
 	transientMemory           map[string]int64
 	memoryCeiling             int64
 	started                   bool
@@ -67,11 +68,16 @@ type Module struct {
 	// cgroup memory sampling fails, and availMem != 0 is not a valid success
 	// marker either (zero available memory is a legitimate published result).
 	lastMemSampleAt atomic.Int64
-	stalenessWindow time.Duration
-	listener        net.Listener
-	stopCh          chan struct{}
-	closeOnce       sync.Once
-	wg              sync.WaitGroup
+	// lastStorageSampleAt records the unix-nano of the most recent successful
+	// ephemeral-storage sample. Zero means no sample yet. It is deliberately
+	// separate from lastRefresh: CPU and memory refreshes can keep succeeding
+	// while filestore statfs fails.
+	lastStorageSampleAt atomic.Int64
+	stalenessWindow     time.Duration
+	listener            net.Listener
+	stopCh              chan struct{}
+	closeOnce           sync.Once
+	wg                  sync.WaitGroup
 
 	collectorShutdown func(context.Context) error
 	collector         *Collector
@@ -91,8 +97,15 @@ type Module struct {
 // storage capacity (scaled physical capacity from the filestore provider),
 // not live free space, so schedulers that subtract active sandbox disk
 // requests never double-charge running instances. Live logical available
-// bytes are exposed separately as StorageAvailable. Both fields are omitted
-// until the first successful ephemeral storage refresh.
+// bytes are exposed separately as StorageAvailable.
+//
+// Both fields are omitted until the first successful ephemeral storage
+// refresh. When a fresh sample observes zero available space on the filestore,
+// Storage is clamped to 0 while StorageAvailable remains an explicit 0 so
+// consumers reading only Storage stop scheduling new disk requests even when
+// disk pressure monitoring is disabled. When storage refreshes fail past the
+// staleness window, Storage fails closed to 0 and StorageAvailable is omitted
+// until a fresh sample succeeds.
 type resourceInfo struct {
 	Cpu              int64                 `json:"cpu"`
 	Mem              int64                 `json:"mem"`
@@ -205,6 +218,13 @@ func (m *Module) SetXPUProvider(provider xpuProvider) {
 func (m *Module) SetEphemeralStorageProvider(provider ephemeralStorageProvider) {
 	m.mu.Lock()
 	m.ephemeralStorage = provider
+	if provider == nil {
+		m.ephemeralStorageCapacity = 0
+		m.ephemeralStorageAvailable = 0
+		m.ephemeralStorageReady = false
+		m.ephemeralStorageEverReady = false
+		m.lastStorageSampleAt.Store(0)
+	}
 	m.mu.Unlock()
 	m.refreshEphemeralStorage()
 }
@@ -302,11 +322,20 @@ func (m *Module) start(refreshInterval time.Duration) error {
 		if m.xpu != nil {
 			info.Xpu = m.xpu.Resources()
 		}
-		if m.ephemeralStorageReady {
-			capacityBytes := m.ephemeralStorageCapacity
+		storageFresh := m.ephemeralStorageReady &&
+			freshSample(now, m.lastStorageSampleAt.Load(), m.stalenessLimitLocked())
+		if storageFresh {
 			availableBytes := m.ephemeralStorageAvailable
+			capacityBytes := m.ephemeralStorageCapacity
+			if availableBytes == 0 {
+				capacityBytes = 0
+			}
 			info.Storage = &capacityBytes
 			info.StorageAvailable = &availableBytes
+			info.Features = append(info.Features, storageQuotaFeature)
+		} else if m.ephemeralStorageEverReady {
+			zero := uint64(0)
+			info.Storage = &zero
 			info.Features = append(info.Features, storageQuotaFeature)
 		}
 		m.mu.RUnlock()
@@ -596,18 +625,33 @@ func (m *Module) refreshEphemeralStorage() {
 		return
 	}
 	capacity, allocatable, err := provider.EphemeralStorageCapacity()
-	if err != nil {
-		logrus.Errorf("resourcemanager: ephemeral storage refresh failed: %v", err)
+	m.recordEphemeralStorageSample(capacity, allocatable, err, time.Now())
+}
+
+func (m *Module) recordEphemeralStorageSample(capacity, allocatable uint64, err error, at time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err == nil {
+		m.ephemeralStorageCapacity = capacity
+		m.ephemeralStorageAvailable = allocatable
+		m.ephemeralStorageReady = true
+		m.ephemeralStorageEverReady = true
+		m.lastStorageSampleAt.Store(at.UnixNano())
+		logrus.Debugf(
+			"resourcemanager: ephemeral storage capacity=%d bytes allocatable=%d bytes",
+			capacity,
+			allocatable,
+		)
 		return
 	}
-	m.mu.Lock()
-	m.ephemeralStorageCapacity = capacity
-	m.ephemeralStorageAvailable = allocatable
-	m.ephemeralStorageReady = true
-	m.mu.Unlock()
-	logrus.Debugf(
-		"resourcemanager: ephemeral storage capacity=%d bytes allocatable=%d bytes",
-		capacity,
-		allocatable,
+	if freshSample(at, m.lastStorageSampleAt.Load(), m.stalenessLimitLocked()) {
+		logrus.Warnf("resourcemanager: ephemeral storage refresh failed; keep last sample: %v", err)
+		return
+	}
+	m.ephemeralStorageReady = false
+	m.lastStorageSampleAt.Store(0)
+	logrus.Warnf(
+		"resourcemanager: ephemeral storage sample missing or stale; publishing zero capacity and dropping storage_available: %v",
+		err,
 	)
 }

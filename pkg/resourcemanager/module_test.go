@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -138,12 +139,24 @@ func (s stubEphemeralStorageProvider) EphemeralStorageCapacity() (uint64, uint64
 }
 
 type mutableEphemeralStorageProvider struct {
-	capacity    atomic.Uint64
-	allocatable atomic.Uint64
+	mu          sync.Mutex
+	capacity    uint64
+	allocatable uint64
+	err         error
+}
+
+func (s *mutableEphemeralStorageProvider) set(capacity, allocatable uint64, err error) {
+	s.mu.Lock()
+	s.capacity = capacity
+	s.allocatable = allocatable
+	s.err = err
+	s.mu.Unlock()
 }
 
 func (s *mutableEphemeralStorageProvider) EphemeralStorageCapacity() (uint64, uint64, error) {
-	return s.capacity.Load(), s.allocatable.Load(), nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.capacity, s.allocatable, s.err
 }
 
 func (s stubXPUProvider) Resources() []xpumanager.Resource {
@@ -364,9 +377,24 @@ func TestModuleStorageCapacityDoesNotDoubleChargeLiveUsage(t *testing.T) {
 	assert.NotContains(t, beforeFields, "storage_available")
 	assert.Empty(t, before.Features)
 
+	// Simulate adxlet's reservation ledger with disk pressure monitoring
+	// disabled: it reads only resourceInfo.Storage and admits a request when
+	// reserved + request <= storage.
+	admitsStorageRequest := func(info resourceInfo, reserved, request uint64) bool {
+		if info.Storage == nil || *info.Storage < reserved {
+			return false
+		}
+		return *info.Storage-reserved >= request
+	}
+
+	const (
+		logicalCapacity = uint64(200 << 30)
+		reservedBytes   = uint64(120 << 30)
+		requestBytes    = uint64(4 << 30)
+	)
+
 	storage := &mutableEphemeralStorageProvider{}
-	storage.capacity.Store(200 << 30)
-	storage.allocatable.Store(180 << 30)
+	storage.set(logicalCapacity, 180<<30, nil)
 	m.SetEphemeralStorageProvider(storage)
 
 	initial, initialFields := readResource()
@@ -375,31 +403,233 @@ func TestModuleStorageCapacityDoesNotDoubleChargeLiveUsage(t *testing.T) {
 	assert.Contains(t, initialFields, "storage")
 	assert.Contains(t, initialFields, "storage_available")
 	assert.NotContains(t, initialFields, "ephemeral_storage")
-	assert.Equal(t, uint64(200<<30), *initial.Storage)
+	assert.Equal(t, logicalCapacity, *initial.Storage)
 	assert.Equal(t, uint64(180<<30), *initial.StorageAvailable)
 	assert.Equal(t, []string{storageQuotaFeature}, initial.Features)
 
-	// Simulate live sandbox writes consuming filestore space: storage capacity
-	// stays pinned to 200 GiB while storage_available drops to 90 GiB.
-	storage.allocatable.Store(90 << 30)
+	// Step 1 (90 GiB available): live sandbox writes consume filestore space,
+	// yet storage stays pinned to 200 GiB so the 120 GiB reservation ledger
+	// keeps 80 GiB spare budget and admits a 4 GiB request.
+	storage.set(logicalCapacity, 90<<30, nil)
 	m.refreshOnce()
 
 	afterWrites, _ := readResource()
 	require.NotNil(t, afterWrites.Storage)
 	require.NotNil(t, afterWrites.StorageAvailable)
-	assert.Equal(t, uint64(200<<30), *afterWrites.Storage,
+	assert.Equal(t, logicalCapacity, *afterWrites.Storage,
 		"storage must keep logical capacity rather than subtracting live usage")
 	assert.Equal(t, uint64(90<<30), *afterWrites.StorageAvailable)
+	assert.True(t, admitsStorageRequest(afterWrites, reservedBytes, requestBytes),
+		"4 GiB request must pass admission with 90 GiB free and 80 GiB spare logical budget")
 
-	// Releasing disk space raises storage_available without disturbing storage.
-	storage.allocatable.Store(170 << 30)
+	// Step 2 (0 GiB available): filestore is physically full even though 80 GiB
+	// of logical budget remains. Storage must clamp to 0 while preserving an
+	// explicit 0 in storage_available so consumers reading only storage block
+	// the 4 GiB request even with disk pressure monitoring disabled.
+	storage.set(logicalCapacity, 0, nil)
+	m.refreshOnce()
+
+	fullDisk, fullDiskFields := readResource()
+	require.NotNil(t, fullDisk.Storage)
+	require.NotNil(t, fullDisk.StorageAvailable)
+	assert.Contains(t, fullDiskFields, "storage")
+	assert.Contains(t, fullDiskFields, "storage_available")
+	assert.Zero(t, *fullDisk.Storage,
+		"full filestore must advertise zero storage to stop disk admission")
+	assert.Zero(t, *fullDisk.StorageAvailable,
+		"fresh full-disk sample must preserve an explicit zero storage_available")
+	assert.False(t, admitsStorageRequest(fullDisk, reservedBytes, requestBytes),
+		"4 GiB request must be blocked when filestore has zero free space")
+
+	// Step 3 (170 GiB available): freeing disk space restores logical capacity
+	// and resumes disk admission without disturbing the capacity contract.
+	storage.set(logicalCapacity, 170<<30, nil)
 	m.refreshOnce()
 
 	afterRelease, _ := readResource()
 	require.NotNil(t, afterRelease.Storage)
 	require.NotNil(t, afterRelease.StorageAvailable)
-	assert.Equal(t, uint64(200<<30), *afterRelease.Storage)
+	assert.Equal(t, logicalCapacity, *afterRelease.Storage)
 	assert.Equal(t, uint64(170<<30), *afterRelease.StorageAvailable)
+	assert.True(t, admitsStorageRequest(afterRelease, reservedBytes, requestBytes),
+		"4 GiB request must pass admission again after filestore space is freed")
+}
+
+func TestModuleExpiresStaleStorageAvailableIndependently(t *testing.T) {
+	// CPU and memory refreshes continue succeeding while filestore statfs fails
+	// past stalenessWindow. storage_available must disappear once stale,
+	// storage must fail closed to 0, and a fresh zero-byte full-disk sample
+	// must bring storage_available back with explicit value 0.
+	const expiry = 80 * time.Millisecond
+	m := &Module{
+		nodeResource:    &stubNodeResourceManager{cpu: 2500, mem: 5 << 30},
+		sockPath:        filepath.Join(t.TempDir(), "resource.sock"),
+		stopCh:          make(chan struct{}),
+		transientMemory: make(map[string]int64),
+		stalenessWindow: expiry,
+	}
+	storage := &mutableEphemeralStorageProvider{}
+	storage.set(200<<30, 150<<30, nil)
+	m.SetEphemeralStorageProvider(storage)
+
+	require.NoError(t, m.start(15*time.Millisecond))
+	t.Cleanup(m.Stop)
+	require.Eventually(t, m.Healthy, time.Second, 5*time.Millisecond)
+
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", m.sockPath)
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: time.Second}
+	readResource := func() (resourceInfo, map[string]json.RawMessage) {
+		t.Helper()
+		resp, err := client.Get("http://sandboxd/resource")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		var info resourceInfo
+		require.NoError(t, json.Unmarshal(body, &info))
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &fields))
+		return info, fields
+	}
+
+	initial, initialFields := readResource()
+	require.NotNil(t, initial.Storage)
+	require.NotNil(t, initial.StorageAvailable)
+	assert.Contains(t, initialFields, "storage")
+	assert.Contains(t, initialFields, "storage_available")
+	assert.Equal(t, uint64(200<<30), *initial.Storage)
+	assert.Equal(t, uint64(150<<30), *initial.StorageAvailable)
+	assert.Equal(t, int64(2), initial.Cpu)
+	assert.Equal(t, int64(5<<30), initial.Mem)
+
+	// Return repeated storage errors while CPU/memory keep refreshing cleanly.
+	failedAt := time.Now()
+	storage.set(0, 0, errors.New("statfs failed"))
+
+	require.Eventually(t, func() bool {
+		if m.lastRefresh.Load() <= failedAt.Add(expiry).UnixNano() {
+			return false
+		}
+		info, fields := readResource()
+		_, hasAvailable := fields["storage_available"]
+		return !hasAvailable && info.StorageAvailable == nil
+	}, 2*time.Second, 10*time.Millisecond,
+		"stale storage_available must expire independently while CPU/memory stay healthy")
+
+	stale, staleFields := readResource()
+	assert.NotContains(t, staleFields, "storage_available")
+	assert.Nil(t, stale.StorageAvailable)
+	assert.Contains(t, staleFields, "storage")
+	require.NotNil(t, stale.Storage)
+	assert.Zero(t, *stale.Storage, "stale storage must fail closed to zero")
+	assert.Equal(t, []string{storageQuotaFeature}, stale.Features)
+	assert.Equal(t, int64(2), stale.Cpu)
+	assert.Equal(t, int64(5<<30), stale.Mem)
+	assert.True(t, m.Healthy(), "stale storage must not fail node CPU/memory health")
+
+	// Recover with a fresh zero-byte full-disk sample: storage_available must
+	// reappear with explicit value 0 while storage remains 0.
+	storage.set(200<<30, 0, nil)
+	require.Eventually(t, func() bool {
+		info, fields := readResource()
+		_, hasAvailable := fields["storage_available"]
+		return hasAvailable && info.StorageAvailable != nil
+	}, 2*time.Second, 10*time.Millisecond,
+		"fresh zero-byte recovery must restore storage_available")
+
+	recoveredFull, recoveredFullFields := readResource()
+	assert.Contains(t, recoveredFullFields, "storage_available")
+	require.NotNil(t, recoveredFull.StorageAvailable)
+	assert.Zero(t, *recoveredFull.StorageAvailable)
+	assert.Contains(t, recoveredFullFields, "storage")
+	require.NotNil(t, recoveredFull.Storage)
+	assert.Zero(t, *recoveredFull.Storage)
+
+	// Recover with freed space: both logical capacity and live free bytes return.
+	storage.set(200<<30, 170<<30, nil)
+	require.Eventually(t, func() bool {
+		info, _ := readResource()
+		return info.Storage != nil && *info.Storage == 200<<30 &&
+			info.StorageAvailable != nil && *info.StorageAvailable == 170<<30
+	}, 2*time.Second, 10*time.Millisecond,
+		"freed space must restore logical capacity and storage_available")
+}
+
+func TestEphemeralStorageTransientFailureKeepsFreshSample(t *testing.T) {
+	m := &Module{
+		nodeResource:    &stubNodeResourceManager{cpu: 4000, mem: 8 << 30},
+		sockPath:        filepath.Join(t.TempDir(), "resource.sock"),
+		stopCh:          make(chan struct{}),
+		transientMemory: make(map[string]int64),
+		stalenessWindow: 30 * time.Second,
+	}
+	require.NoError(t, m.Start())
+	t.Cleanup(m.Stop)
+	require.Eventually(t, m.Healthy, time.Second, time.Millisecond)
+
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", m.sockPath)
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: time.Second}
+	readResource := func() (resourceInfo, map[string]json.RawMessage) {
+		t.Helper()
+		resp, err := client.Get("http://sandboxd/resource")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		var info resourceInfo
+		require.NoError(t, json.Unmarshal(body, &info))
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &fields))
+		return info, fields
+	}
+
+	// First-sample failure must omit both storage fields while keeping Healthy.
+	storage := &mutableEphemeralStorageProvider{}
+	storage.set(0, 0, errors.New("initial statfs error"))
+	m.SetEphemeralStorageProvider(storage)
+
+	firstFail, firstFailFields := readResource()
+	assert.Nil(t, firstFail.Storage)
+	assert.Nil(t, firstFail.StorageAvailable)
+	assert.NotContains(t, firstFailFields, "storage")
+	assert.NotContains(t, firstFailFields, "storage_available")
+	assert.Empty(t, firstFail.Features)
+	assert.True(t, m.Healthy())
+
+	// Successful sample publishes both fields and records lastStorageSampleAt.
+	storage.set(200<<30, 120<<30, nil)
+	m.refreshOnce()
+	sampleAt := m.lastStorageSampleAt.Load()
+	require.NotZero(t, sampleAt)
+
+	// Transient error inside the freshness window keeps the previous sample
+	// without advancing lastStorageSampleAt.
+	storage.set(0, 0, errors.New("transient statfs error"))
+	m.refreshOnce()
+	assert.Equal(t, sampleAt, m.lastStorageSampleAt.Load(),
+		"failing refresh must not extend storage sample freshness")
+	duringTransient, _ := readResource()
+	require.NotNil(t, duringTransient.Storage)
+	require.NotNil(t, duringTransient.StorageAvailable)
+	assert.Equal(t, uint64(200<<30), *duringTransient.Storage)
+	assert.Equal(t, uint64(120<<30), *duringTransient.StorageAvailable)
+
+	// Even without an intervening refresh, aging lastStorageSampleAt past the
+	// staleness window drops storage_available and zeroes storage on /resource.
+	m.lastStorageSampleAt.Store(time.Now().Add(-31 * time.Second).UnixNano())
+	aged, agedFields := readResource()
+	assert.NotContains(t, agedFields, "storage_available")
+	assert.Nil(t, aged.StorageAvailable)
+	require.NotNil(t, aged.Storage)
+	assert.Zero(t, *aged.Storage)
 }
 
 func TestModuleBlockedSandboxMemoryKeepsCapacityFresh(t *testing.T) {

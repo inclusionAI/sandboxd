@@ -710,6 +710,106 @@ func TestStartDoesNotApplyWritableLayerAdmission(t *testing.T) {
 	assert.ErrorContains(t, err, "runtime handler \"runsc\" is not supported")
 }
 
+type stubVolumeManager struct {
+	mu          sync.Mutex
+	capacity    uint64
+	allocatable uint64
+	err         error
+}
+
+func (s *stubVolumeManager) Stop() error   { return nil }
+func (s *stubVolumeManager) Healthy() bool { return true }
+
+func (s *stubVolumeManager) set(capacity, allocatable uint64, err error) {
+	s.mu.Lock()
+	s.capacity = capacity
+	s.allocatable = allocatable
+	s.err = err
+	s.mu.Unlock()
+}
+
+func (s *stubVolumeManager) EphemeralStorageCapacity() (uint64, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.capacity, s.allocatable, s.err
+}
+
+type validatingFakeRuntimeHandler struct {
+	*svc.FakeRuntimeHandler
+	validateCalls atomic.Int32
+	validateErr   error
+}
+
+func (h *validatingFakeRuntimeHandler) ValidateStartRequest(*runtime.StartRequest) error {
+	h.validateCalls.Add(1)
+	return h.validateErr
+}
+
+func TestStartBlocksWritableLayerWhenFilestoreFullAndResumes(t *testing.T) {
+	const (
+		logicalCapacity = uint64(200 << 30)
+		requestBytes    = uint64(4 << 30)
+	)
+	stopAfterAdmission := errors.New("reached runtime request validation")
+
+	for _, runtimeName := range []string{
+		config.RuntimeNameRunsc,
+		config.RuntimeNameFirecracker,
+	} {
+		t.Run(runtimeName, func(t *testing.T) {
+			handler := &validatingFakeRuntimeHandler{
+				FakeRuntimeHandler: svc.NewFakeRuntimeHandler(),
+				validateErr:        stopAfterAdmission,
+			}
+			s := newTestService(t, map[string]svc.Handler{
+				runtimeName: handler,
+			})
+			vol := &stubVolumeManager{}
+			s.volumeMgr = vol
+			s.config.FilestoreDir = t.TempDir()
+
+			req := func() *runtime.StartRequest {
+				return &runtime.StartRequest{
+					Runtime:                 runtimeName,
+					Rootfs:                  &runtime.RootfsConfig{},
+					WritableLayerLimitBytes: requestBytes,
+				}
+			}
+
+			// Step 1 (90 GiB free, 200 GiB logical capacity): passes storage
+			// admission and reaches runtime validation.
+			vol.set(logicalCapacity, 90<<30, nil)
+			_, err := s.Start(context.Background(), req())
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.ErrorContains(t, err, stopAfterAdmission.Error())
+			require.Equal(t, int32(1), handler.validateCalls.Load())
+
+			// Step 2 (0 GiB free, 200 GiB logical capacity): blocked at the
+			// Start admission boundary before reaching runtime validation.
+			vol.set(logicalCapacity, 0, nil)
+			resp, err := s.Start(context.Background(), req())
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+			require.Contains(t, resp.Message, "filestore has no available storage space")
+			require.Equal(t, int32(1), handler.validateCalls.Load())
+
+			// Filestore statfs errors also fail closed before runtime validation.
+			vol.set(0, 0, errors.New("statfs failed"))
+			resp, err = s.Start(context.Background(), req())
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Contains(t, resp.Message, "check filestore available storage")
+			require.Equal(t, int32(1), handler.validateCalls.Load())
+
+			// Step 3 (170 GiB free, 200 GiB logical capacity): storage admission
+			// resumes after space is freed.
+			vol.set(logicalCapacity, 170<<30, nil)
+			_, err = s.Start(context.Background(), req())
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.ErrorContains(t, err, stopAfterAdmission.Error())
+			require.Equal(t, int32(2), handler.validateCalls.Load())
+		})
+	}
+}
+
 func TestList_ById_NotFound(t *testing.T) {
 	s := newTestService(t, map[string]svc.Handler{
 		"runsc": svc.NewFakeRuntimeHandler(),
