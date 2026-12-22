@@ -10,6 +10,7 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager/networkacl"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
@@ -162,7 +163,7 @@ func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, r
 		}
 	}
 	for _, current := range h.sandboxManager.List() {
-		if current == nil || current.Metadata == nil || current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
+		if current == nil || current.Metadata == nil {
 			continue
 		}
 		id := current.Metadata.ID
@@ -186,6 +187,12 @@ func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, r
 			}
 			return nil, nil, err
 		}
+		if current.Metadata.RuntimeHandler == config.RuntimeNameRunc && h.aclMgr != nil {
+			// A crash can interrupt either half of a resolver/policy switch.
+			if _, err := h.syncRuncResolver(id, h.aclMgr.HasPolicy(id)); err != nil {
+				return nil, nil, fmt.Errorf("restore runc DNS for %s: %w", id, err)
+			}
+		}
 		active[id] = binding
 	}
 	return active, retained, nil
@@ -204,8 +211,22 @@ func (h *sandboxService) aclBinding(id string) (networkacl.Binding, error) {
 	if err != nil {
 		return networkacl.Binding{}, fmt.Errorf("decode network resource for sandbox %s: %w", id, err)
 	}
-	if network.Interface == nil || network.Interface.Name == "" {
+	return networkBinding(id, network)
+}
+
+func networkBinding(id string, network *networkmanager.NetResource) (networkacl.Binding, error) {
+	if network == nil || network.Interface == nil || network.Interface.Name == "" {
 		return networkacl.Binding{}, fmt.Errorf("sandbox %s network endpoint is missing", id)
 	}
-	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: network.Interface.Name}, nil
+	host := network.Interface.Name
+	if network.Lifecycle == networkmanager.InterfaceLifecycleEphemeral {
+		// The allocated peer moves into runc's namespace. Only its paired
+		// host link is visible to TC and the bridge netfilter hooks.
+		hv, peer := util.IpToVeth(network.Ip.String())
+		if network.Ip.To4() == nil || network.EndpointType != networkmanager.EndpointTypeVeth || host != peer {
+			return networkacl.Binding{}, fmt.Errorf("sandbox %s has inconsistent veth metadata", id)
+		}
+		host = hv
+	}
+	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: host}, nil
 }
