@@ -469,12 +469,47 @@ func TestHostPathCrashRecovery(t *testing.T) {
 	require.NoError(t, os.Mkdir(unrelated, 0700))
 	require.NoError(t, manager.Restore(nil))
 	require.DirExists(t, unrelated)
-	require.NoDirExists(t, stage)
+	_, err = hostPathMountID(unix.AT_FDCWD, dir, unix.STATX_MNT_ID_UNIQUE)
+	unique := err == nil
+	if unique {
+		require.NoDirExists(t, stage)
+	} else {
+		require.ErrorIs(t, err, unix.EOPNOTSUPP)
+		require.FileExists(t, stage+"/probe")
+	}
 	require.NoDirExists(t, empty)
 	for _, source := range []string{"/runtime", "/data"} {
 		data, err := os.ReadFile(dir + source + "/probe")
 		require.NoError(t, err)
 		require.Equal(t, "keep", string(data))
+	}
+
+	// Put an idle replacement at a path whose recorded ID matches it. This
+	// models both ordinary ID reuse and a unique ID from another boot.
+	for _, tc := range []struct {
+		name   string
+		mask   int
+		suffix string
+	}{
+		{"recycled-id", unix.STATX_MNT_ID, ""},
+		{"different-boot", unix.STATX_MNT_ID_UNIQUE, ".00000000-0000-0000-0000-000000000000"},
+	} {
+		if tc.mask == unix.STATX_MNT_ID_UNIQUE && !unique {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			other := dir + "/other"
+			require.NoError(t, unix.Mount(dir+"/data", other, "", unix.MS_BIND, ""))
+			defer unix.Unmount(other, unix.MNT_DETACH)
+			id, err := hostPathMountID(unix.AT_FDCWD, other, tc.mask)
+			require.NoError(t, err)
+			replacement := filepath.Join(manager.hostPathStageDir, fmt.Sprintf("bind-%d%s-123", id, tc.suffix))
+			require.NoError(t, os.Mkdir(replacement, 0700))
+			require.NoError(t, unix.Mount(other, replacement, "", unix.MS_MOVE, ""))
+			defer unix.Unmount(replacement, unix.MNT_DETACH)
+			require.NoError(t, manager.Restore(nil))
+			require.FileExists(t, replacement+"/probe", "a mount ID alone is not proof of ownership")
+		})
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -70,7 +71,7 @@ func validateHostPathIntent(m *runtime.Mount) error {
 // Match the opened directory, not just a path prefix or the device of an
 // ancestor. A different bind of the same filesystem can expose unrelated data.
 func verifyHostPathRoot(fd int, root config.HostPathRoot) error {
-	id, err := hostPathMountID(fd, "")
+	id, err := hostPathMountID(fd, "", unix.STATX_MNT_ID)
 	if err != nil {
 		return err
 	}
@@ -249,9 +250,8 @@ func (p *preparedFS) prepareHostPath(runtimeClass string, mounts ...*runtime.Mou
 	return nil
 }
 
-// Name the stage with its kernel mount ID *before* attaching the bind.
-// A crash before move_mount leaves at most an empty directory. A crash
-// afterwards leaves enough information to distinguish a replacement mount.
+// Record the detached mount's identity before move_mount. A crash before
+// attachment leaves at most an empty directory.
 func (p *preparedFS) stageHostPath(fd int, m *runtime.Mount, recursive bool) error {
 	flags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
 	if recursive {
@@ -262,7 +262,7 @@ func (p *preparedFS) stageHostPath(fd int, m *runtime.Mount, recursive bool) err
 		return fmt.Errorf("clone HostPath bind: %w", err)
 	}
 	defer unix.Close(tree)
-	id, err := hostPathMountID(tree, "")
+	key, err := hostPathStageKey(tree, "")
 	if err != nil {
 		return err
 	}
@@ -274,7 +274,7 @@ func (p *preparedFS) stageHostPath(fd int, m *runtime.Mount, recursive bool) err
 		return err
 	}
 	// IDs can be reused between a concurrent unmount and rmdir.
-	stage, err := os.MkdirTemp(dir, fmt.Sprintf("bind-%d-", id))
+	stage, err := os.MkdirTemp(dir, "bind-"+key+"-")
 	if err != nil {
 		return err
 	}
@@ -298,16 +298,40 @@ func checkHostPathStageDir(dir string) error {
 	return nil
 }
 
-func hostPathMountID(fd int, path string) (uint64, error) {
+func hostPathMountID(fd int, path string, mask int) (uint64, error) {
 	var st unix.Statx_t
-	if err := unix.Statx(fd, path, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st); err != nil {
+	if err := unix.Statx(fd, path, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, mask, &st); err != nil {
 		return 0, err
 	}
-	if st.Mask&unix.STATX_MNT_ID == 0 {
-		return 0, errors.New("HostPath mount ID unavailable")
+	if st.Mask&uint32(mask) == 0 {
+		return 0, unix.EOPNOTSUPP
 	}
 	return st.Mnt_id, nil
 }
+
+// Linux 6.8 added mount IDs that are unique for the lifetime of a boot.
+// Ordinary IDs are recyclable. Keep them for live cleanup on older kernels,
+// but never trust them across a worker restart.
+func hostPathStageKey(fd int, path string) (string, error) {
+	id, err := hostPathMountID(fd, path, unix.STATX_MNT_ID_UNIQUE)
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		id, err = hostPathMountID(fd, path, unix.STATX_MNT_ID)
+		return strconv.FormatUint(id, 10), err
+	}
+	if err != nil {
+		return "", err
+	}
+	boot, err := readHostBootID()
+	if err != nil {
+		return "", err
+	}
+	if boot == "" {
+		return "", errors.New("host boot identity is empty")
+	}
+	return fmt.Sprintf("%d.%s", id, boot), nil
+}
+
+var hostPathStageName = regexp.MustCompile(`^bind-([0-9]+(\.[0-9a-f-]{36})?)-[0-9]+$`)
 
 // Never sweep /run or descend into staged data. Only detach a matching,
 // idle bind in the worker's own staging directory. Keep busy or replaced
@@ -336,19 +360,21 @@ func (m *fsManager) recoverHostPathStages() {
 }
 
 func removeHostPathStage(path string, flags int) {
-	value, suffix, ok := strings.Cut(strings.TrimPrefix(filepath.Base(path), "bind-"), "-")
-	expected, err := strconv.ParseUint(value, 10, 64)
-	if err != nil || !ok || suffix == "" {
+	match := hostPathStageName.FindStringSubmatch(filepath.Base(path))
+	if match == nil {
 		return
 	}
-	if _, err := strconv.ParseUint(suffix, 10, 64); err != nil {
-		return
+	if flags == 0 {
+		if unix.Rmdir(path) == nil {
+			return
+		}
+		if match[2] == "" {
+			logrus.Warnf("keep HostPath stage without a unique mount ID: %s", path)
+			return
+		}
 	}
-	if flags == 0 && unix.Rmdir(path) == nil {
-		return
-	}
-	id, err := hostPathMountID(unix.AT_FDCWD, path)
-	if err != nil || id != expected {
+	key, err := hostPathStageKey(unix.AT_FDCWD, path)
+	if err != nil || key != match[1] {
 		logrus.Warnf("skip unverified HostPath stage %s", path)
 		return
 	}

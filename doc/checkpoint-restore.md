@@ -2,7 +2,7 @@
 
 ## External HostPath directories
 
-Start with a checkpoint applies the same [HostPath root and creation policy](runtime.md#hostpath-directory-creation) as a fresh start. Resubmit the original external bind and creation intent. The temporary bind used during setup is private to that attempt. Directory creation cannot recover lost contents or satisfy a runtime's requirement for the original open files. Keep the backing storage available for every dependent checkpoint.
+Start with a checkpoint applies the same [HostPath root and creation policy](runtime.md#hostpath-directory-creation) as a fresh start. Resubmit the original external bind and creation intent. The temporary bind used during setup is private to that attempt. After a worker crash, automatic unmount requires an idle bind with a matching boot ID and unique mount ID. Inspect retained stages on older kernels before cleaning them up. Directory creation cannot recover lost contents or satisfy a runtime's requirement for the original open files. Keep the backing storage available for every dependent checkpoint.
 
 ## Experimental runtime image collections
 
