@@ -616,7 +616,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 			runtimes = append(runtimes, info)
 			continue
 		}
-		info.SelectiveEgressV1 = runtimeClass == config.RuntimeNameRunsc && !h.runscACLRecoveryPending.Load() && h.aclMgr.SelectiveReady()
+		info.SelectiveEgressV1 = h.selectiveReady(runtimeClass)
 		if _, ok := handler.(svc.CheckpointHandler); ok {
 			info.SupportsCheckpointRestore = true
 		}
@@ -1282,6 +1282,17 @@ func (h *sandboxService) Delete(ctx context.Context, request *runtime.DeleteRequ
 	return response, err
 }
 
+func (h *sandboxService) selectiveReady(runtimeName string) bool {
+	switch runtimeName {
+	case config.RuntimeNameRunsc:
+		return !h.runscACLRecoveryPending.Load() && h.aclMgr.SelectiveReady()
+	case config.RuntimeNameRunc:
+		return h.aclMgr.SelectiveReady()
+	default:
+		return false
+	}
+}
+
 func (h *sandboxService) SetNetworkPolicy(
 	ctx context.Context,
 	request *runtime.SetNetworkPolicyRequest,
@@ -1310,11 +1321,11 @@ func (h *sandboxService) SetNetworkPolicy(
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
-	if policy.RequiresProxy() && (current.Metadata == nil || current.Metadata.RuntimeHandler != config.RuntimeNameRunsc) {
-		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "PROXY delivery requires runsc")
-	}
 	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunsc && h.runscACLRecoveryPending.Load() {
 		return nil, errord.ToGRPCf(errord.ErrUnavailable, "runsc network ACL recovery is incomplete")
+	}
+	if policy.RequiresProxy() && (current.Metadata == nil || !h.selectiveReady(current.Metadata.RuntimeHandler)) {
+		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "selective egress unavailable for this runtime")
 	}
 	if current.Status == nil || current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPC(fmt.Errorf("sandbox %s is not running: %w", request.SandboxID, errord.ErrFailedPrecondition))
@@ -1494,8 +1505,8 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		wrapped := errord.ToGRPC(fmt.Errorf("invalid network policy: %v: %w", err, errord.ErrInvalidArgument))
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, wrapped
 	}
-	if networkPolicy.RequiresProxy() && (startReq.Runtime != config.RuntimeNameRunsc || !h.aclMgr.SelectiveReady()) {
-		err := errors.New("selective_egress_v1 requires runsc and a ready node proxy")
+	if networkPolicy.RequiresProxy() && !h.selectiveReady(startReq.Runtime) {
+		err := errors.New("selective_egress_v1 requires a supported runtime and a ready node proxy")
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
 	}
 	if !networkPolicy.Empty() && h.aclMgr == nil {

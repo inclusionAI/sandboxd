@@ -141,7 +141,7 @@ per-sandbox policy. v1 supports exact IP addresses, not CIDRs or port ranges.
 
 ## Selective delivery (schema v2, opt-in)
 
-For runsc with IPv4, choose `nat_backend = "bpfnat"` or `nat_backend = "iptables"` and set `enable_network_acl = true` and `selective_egress_port = 15080` in the network plugin. Zero disables delivery. The node requires nftables (including bridge and IPv4 TPROXY), iproute2 with `ss --inet-sockopt`, and a trusted, separately deployed TCP listener on `0.0.0.0:15080` with `IP_TRANSPARENT` in the bridge namespace. Protect that listener from ordinary host and remote access. Reserve mark bits 24–26, routing table 31901, priorities 10901–10902 and both `sd_delivery` tables. Drain before changing the port, replacing the bridge or rolling back to an older daemon.
+For runsc or runc with IPv4, choose `nat_backend = "bpfnat"` or `nat_backend = "iptables"` and set `enable_network_acl = true` and `selective_egress_port = 15080` in the network plugin. Zero disables delivery. The node requires nftables (including bridge and IPv4 TPROXY), iproute2 with `ss --inet-sockopt`, and a trusted, separately deployed TCP listener on `0.0.0.0:15080` with `IP_TRANSPARENT` in the bridge namespace. Protect that listener from ordinary host and remote access. Reserve mark bits 24–26, routing table 31901, priorities 10901–10902 and both `sd_delivery` tables. Drain before changing the port, replacing the bridge or rolling back to an older daemon.
 
 At manager startup sandboxd installs two nftables tables and policy routes once per node network namespace. Unmarked legacy traffic is left alone. Drain and disable delivery before changing NAT backends.
 
@@ -160,7 +160,7 @@ The node checks the transparent listener, bridge, rules and routing at startup a
 
 Use the existing schema v2. Without PROXY, the existing defaults, stateless mode, DNS-only policies and ordinary replacement semantics are unchanged. No per-sandbox enrollment is needed.
 
-Before sending PROXY in either `StartRequest.network_policy` or `SetNetworkPolicy`, call `ListAvailableRuntimes({})` on the target daemon and require `selective_egress_v1 = true` on its `runsc` entry. Refresh discovery on reconnect or node change. An older daemon may silently ignore the new field and interpret the rule as an ordinary ALLOW. If the capability is absent or false, do not send the policy or strip delivery. The new daemon rejects unsupported PROXY requests with `FAILED_PRECONDITION`. Removing the last PROXY remains possible if the listener is unavailable. Use a distinct sandbox ID for each run.
+Before sending PROXY in either `StartRequest.network_policy` or `SetNetworkPolicy`, call `ListAvailableRuntimes({})` on the target daemon and require `selective_egress_v1 = true` on the requested runtime entry. Refresh discovery on reconnect or node change. An older daemon may silently ignore the new field and interpret the rule as an ordinary ALLOW. If the capability is absent or false, do not send the policy or strip delivery. The new daemon rejects unsupported PROXY requests with `FAILED_PRECONDITION`. Removing the last PROXY remains possible if the listener is unavailable. Use a distinct sandbox ID for each run.
 
 Example network policy (protobuf text format):
 

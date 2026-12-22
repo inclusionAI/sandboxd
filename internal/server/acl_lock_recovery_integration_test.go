@@ -201,7 +201,7 @@ func TestIntegrationACLRecoveryRejectsProxyOnKata(t *testing.T) {
 	startPublishedACLSandbox(t, f, id)
 	_, err := f.service.sandboxManager.RuntimeInventory(config.RuntimeNameRunsc, time.Second)
 	require.NoError(t, err)
-	// A valid V2 extension must not enroll a running Kata sandbox in runsc delivery.
+	// A valid V2 extension must not enroll a running Kata sandbox in selective delivery.
 	deny := runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_DENY
 	proxy := &runtime.NetworkPolicy{SchemaVersion: 2, Traffic: &runtime.TrafficPolicy{
 		IngressDefaultAction: deny, EgressDefaultAction: deny,
@@ -215,7 +215,7 @@ func TestIntegrationACLRecoveryRejectsProxyOnKata(t *testing.T) {
 	}}
 	_, err = f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id, NetworkPolicy: proxy})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.Contains(t, err.Error(), "requires runsc")
+	require.Contains(t, err.Error(), "selective egress unavailable")
 	// The original unconditional replacement API remains available.
 	response, err := f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id})
 	require.NoError(t, err)

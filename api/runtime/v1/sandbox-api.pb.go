@@ -3008,7 +3008,7 @@ type RuntimeInfo struct {
 	CheckpointHandoffPath string `protobuf:"bytes,3,opt,name=checkpoint_handoff_path,json=checkpointHandoffPath,proto3" json:"checkpoint_handoff_path,omitempty"`
 	// RestoreEnvPath exposes the target OCI process environment after restore.
 	RestoreEnvPath string `protobuf:"bytes,4,opt,name=restore_env_path,json=restoreEnvPath,proto3" json:"restore_env_path,omitempty"`
-	// True when runsc can admit PROXY delivery on this node.
+	// True when this runtime can admit PROXY delivery on this node.
 	SelectiveEgressV1 bool `protobuf:"varint,6,opt,name=selective_egress_v1,json=selectiveEgressV1,proto3" json:"selective_egress_v1,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

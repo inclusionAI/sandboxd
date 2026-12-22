@@ -527,7 +527,7 @@ message RuntimeInfo {
   string checkpoint_handoff_path = 3;
   // RestoreEnvPath exposes the target OCI process environment after restore.
   string restore_env_path = 4;
-  // True when runsc can admit PROXY delivery on this node.
+  // True when this runtime can admit PROXY delivery on this node.
   bool selective_egress_v1 = 6;
 }
 
