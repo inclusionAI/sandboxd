@@ -16,6 +16,7 @@ package runsc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -47,18 +49,25 @@ const (
 
 	runscProtocolEnv                  = "SANDBOXD_RUNSC_PROTOCOL"
 	gvisorSidecarBinariesDirEnvPrefix = "GVISOR_SIDECAR_BINARIES_DIR="
-	protocolProbeTimeout              = 3 * time.Second
 )
 
 var (
+	protocolProbeTimeout    = 3 * time.Second
 	runscReleaseDatePattern = regexp.MustCompile(`release-(\d{8})\.(\d+)`)
 	protocolCache           sync.Map // protocolCacheKey -> runscBinaryInfo
 )
 
+// protocolCacheKey identifies the resolved runsc binary on disk. Wrapper
+// scripts that delegate to a mutable target binary do not change their own
+// stat metadata; such setups should set SANDBOXD_RUNSC_PROTOCOL or restart
+// sandboxd when the underlying binary changes.
 type protocolCacheKey struct {
 	realpath string
 	size     int64
 	mtime    int64
+	dev      uint64
+	ino      uint64
+	ctime    int64
 }
 
 type runscBinaryInfo struct {
@@ -71,6 +80,9 @@ type runscBinaryInfo struct {
 // removed so runsc resolves sidecars from its adjacent gvisor-bin/ directory
 // instead of tripping sidecar release enforcement on a stale host setting.
 func runscCommandEnv(base []string) []string {
+	if base == nil {
+		base = os.Environ()
+	}
 	env := make([]string, 0, len(base))
 	for _, entry := range base {
 		if strings.HasPrefix(entry, gvisorSidecarBinariesDirEnvPrefix) {
@@ -104,16 +116,6 @@ func resolveProtocolOverride(override ProtocolProfile) (ProtocolProfile, bool, e
 	return parseProtocolOverride(os.Getenv(runscProtocolEnv))
 }
 
-// detectProtocol resolves the uRPC wire protocol for binary, honoring an
-// explicit override or SANDBOXD_RUNSC_PROTOCOL before probing `binary --version`.
-func detectProtocol(ctx context.Context, binary string, override ProtocolProfile) (ProtocolProfile, error) {
-	info, err := detectProtocolInfo(ctx, binary, override)
-	if err != nil {
-		return "", err
-	}
-	return info.Profile, nil
-}
-
 func detectProtocolInfo(ctx context.Context, binary string, override ProtocolProfile) (runscBinaryInfo, error) {
 	profile, explicit, err := resolveProtocolOverride(override)
 	if err != nil {
@@ -128,35 +130,59 @@ func detectProtocolInfo(ctx context.Context, binary string, override ProtocolPro
 	return probeRunscBinary(ctx, binary)
 }
 
-func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, error) {
+func resolveRunscBinary(binary string) (string, protocolCacheKey, error) {
 	if binary == "" {
-		return runscBinaryInfo{}, fmt.Errorf("runsc binary path is empty")
+		return "", protocolCacheKey{}, fmt.Errorf("runsc binary path is empty")
 	}
 	resolved := binary
 	if !strings.ContainsRune(binary, filepath.Separator) {
 		lookedUp, err := exec.LookPath(binary)
 		if err != nil {
-			return runscBinaryInfo{}, fmt.Errorf("locate runsc binary %q: %w", binary, err)
+			return "", protocolCacheKey{}, fmt.Errorf("locate runsc binary %q: %w", binary, err)
 		}
 		resolved = lookedUp
 	}
 	realpath, err := filepath.EvalSymlinks(resolved)
 	if err != nil {
-		return runscBinaryInfo{}, fmt.Errorf("resolve runsc binary %q: %w", resolved, err)
+		return "", protocolCacheKey{}, fmt.Errorf("resolve runsc binary %q: %w", resolved, err)
 	}
 	realpath, err = filepath.Abs(realpath)
 	if err != nil {
-		return runscBinaryInfo{}, fmt.Errorf("resolve absolute runsc binary %q: %w", realpath, err)
+		return "", protocolCacheKey{}, fmt.Errorf("resolve absolute runsc binary %q: %w", realpath, err)
 	}
 	stat, err := os.Stat(realpath)
 	if err != nil {
-		return runscBinaryInfo{}, fmt.Errorf("stat runsc binary %q: %w", realpath, err)
+		return "", protocolCacheKey{}, fmt.Errorf("stat runsc binary %q: %w", realpath, err)
 	}
-
 	key := protocolCacheKey{
 		realpath: realpath,
 		size:     stat.Size(),
 		mtime:    stat.ModTime().UnixNano(),
+	}
+	if st, ok := stat.Sys().(*syscall.Stat_t); ok && st != nil {
+		key.dev = uint64(st.Dev)
+		key.ino = st.Ino
+		key.ctime = st.Ctim.Nano()
+	}
+	return realpath, key, nil
+}
+
+func cachedRunscBinaryInfo(binary string) (runscBinaryInfo, bool) {
+	_, key, err := resolveRunscBinary(binary)
+	if err != nil {
+		return runscBinaryInfo{}, false
+	}
+	cached, ok := protocolCache.Load(key)
+	if !ok {
+		return runscBinaryInfo{}, false
+	}
+	return cached.(runscBinaryInfo), true
+}
+
+func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, error) {
+	realpath, key, err := resolveRunscBinary(binary)
+	if err != nil {
+		return runscBinaryInfo{}, err
 	}
 	if cached, ok := protocolCache.Load(key); ok {
 		return cached.(runscBinaryInfo), nil
@@ -167,13 +193,19 @@ func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, erro
 	cmd := exec.CommandContext(probeCtx, realpath, "--version")
 	cmd.Env = runscCommandEnv(os.Environ())
 	cmd.WaitDelay = time.Second
-	output, err := cmd.CombinedOutput()
+	output, err := cmd.Output()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return runscBinaryInfo{}, ctxErr
 		}
-		if detail := outputSnippet(output); detail != "" {
-			return runscBinaryInfo{}, fmt.Errorf("probe runsc version %s: %w: %s", realpath, err, detail)
+		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+			return runscBinaryInfo{}, fmt.Errorf("probe runsc version %s timed out after %s: %w", realpath, protocolProbeTimeout, probeCtx.Err())
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if detail := outputSnippet(exitErr.Stderr); detail != "" {
+				return runscBinaryInfo{}, fmt.Errorf("probe runsc version %s: %w: %s", realpath, err, detail)
+			}
 		}
 		return runscBinaryInfo{}, fmt.Errorf("probe runsc version %s: %w", realpath, err)
 	}
@@ -184,7 +216,7 @@ func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, erro
 			"runsc_binary":     realpath,
 			"runsc_version":    version,
 			"protocol_profile": profile,
-		}).Warn("unable to parse gVisor release date from runsc --version; defaulting to latest protocol profile")
+		}).Warn("unable to parse gVisor release date from runsc --version; defaulting to latest protocol profile (set SANDBOXD_RUNSC_PROTOCOL=v1|v2|v3 to override)")
 	}
 
 	info := runscBinaryInfo{
@@ -197,20 +229,30 @@ func probeRunscBinary(ctx context.Context, binary string) (runscBinaryInfo, erro
 }
 
 func parseRunscVersionOutput(output string) (version string, profile ProtocolProfile, matched bool) {
-	var firstLine string
+	var firstNonEmpty string
+	var versionLine string
 	for _, line := range strings.Split(output, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			firstLine = trimmed
+		if trimmed == "" {
+			continue
+		}
+		if firstNonEmpty == "" {
+			firstNonEmpty = trimmed
+		}
+		if strings.HasPrefix(trimmed, "runsc version ") {
+			versionLine = trimmed
 			break
 		}
 	}
-	version = firstLine
-	if rest, ok := strings.CutPrefix(firstLine, "runsc version "); ok {
+	if versionLine == "" {
+		versionLine = firstNonEmpty
+	}
+	version = versionLine
+	if rest, ok := strings.CutPrefix(versionLine, "runsc version "); ok {
 		version = strings.TrimSpace(rest)
 	}
 
-	match := runscReleaseDatePattern.FindStringSubmatch(firstLine)
+	match := runscReleaseDatePattern.FindStringSubmatch(versionLine)
 	if match == nil {
 		return version, ProtocolV3, false
 	}

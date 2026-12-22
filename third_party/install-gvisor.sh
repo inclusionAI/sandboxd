@@ -4,6 +4,7 @@
 
 # Install a verified complete gVisor archive into a binary directory.
 set -euo pipefail
+export LC_ALL=C
 
 if [[ $# != 3 || ! $2 =~ ^[[:xdigit:]]{128}$ ]]; then
     echo "usage: $0 ARCHIVE SHA512 BIN_DIRECTORY" >&2
@@ -16,42 +17,52 @@ printf '%s  %s\n' "$digest" "$archive" | sha512sum --check --status
 
 # Accept only the controlled release layout: top-level runsc and
 # containerd-shim-runsc-v1 plus regular helper binaries directly under
-# gvisor-bin/. Reject duplicates, links, special files, hidden files, nested
-# subdirectories, and unexpected paths before extracting anything.
-tar -tvjf "$archive" | awk '
-    {
-        t = substr($1, 1, 1)
-        if (t != "-" && t != "d") {
-            bad = 1
-            exit
-        }
-        if (t == "d") {
-            if (NF != 6 || ($6 != "." && $6 != "./" && $6 != "gvisor-bin" && $6 != "./gvisor-bin" && $6 != "gvisor-bin/" && $6 != "./gvisor-bin/")) {
-                bad = 1
-                exit
-            }
-        } else if ($NF == "." || $NF == "./" || $NF == "gvisor-bin" || $NF == "./gvisor-bin") {
-            bad = 1
-            exit
-        }
-    }
-    END { exit bad }
-'
+# gvisor-bin/. Pair tar -tvjf entry type flags 1-to-1 with tar -tjf member
+# paths so validation does not depend on GNU vs BSD tar column counts or
+# whitespace in owner/group names. Reject duplicates, links, special files,
+# hidden files, leading dashes, nested subdirectories, and unexpected paths
+# before extracting anything.
+types=()
+while IFS= read -r line; do
+    types+=("${line:0:1}")
+done < <(tar -tvjf "$archive")
+
+raw_members=()
+while IFS= read -r raw_member; do
+    raw_members+=("$raw_member")
+done < <(tar -tjf "$archive")
+
+if [[ ${#types[@]} -ne ${#raw_members[@]} ]]; then
+    echo "gVisor archive listing mismatch between verbose and plain tar output" >&2
+    exit 1
+fi
+if [[ ${#raw_members[@]} -eq 0 ]]; then
+    echo "empty gVisor archive" >&2
+    exit 1
+fi
 
 members=()
 has_runsc=0
 has_shim=0
 has_sentry=0
-while IFS= read -r raw_member; do
-    case "$raw_member" in
-        .|./|gvisor-bin|./gvisor-bin|gvisor-bin/|./gvisor-bin/)
-            continue
-            ;;
-        */)
-            echo "unexpected archive directory: $raw_member" >&2
-            exit 1
-            ;;
-    esac
+for ((i = 0; i < ${#raw_members[@]}; i++)); do
+    entry_type="${types[$i]}"
+    raw_member="${raw_members[$i]}"
+    if [[ "$entry_type" == "d" ]]; then
+        case "$raw_member" in
+            .|./|gvisor-bin|./gvisor-bin|gvisor-bin/|./gvisor-bin/)
+                continue
+                ;;
+            *)
+                echo "unexpected archive directory: $raw_member" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    if [[ "$entry_type" != "-" ]]; then
+        echo "unsupported gVisor archive member type ($entry_type): $raw_member" >&2
+        exit 1
+    fi
     member="${raw_member#./}"
     case "$member" in
         runsc)
@@ -62,7 +73,7 @@ while IFS= read -r raw_member; do
             ;;
         gvisor-bin/*)
             helper="${member#gvisor-bin/}"
-            if [[ ! "$helper" =~ ^[A-Za-z0-9._-]+$ || "$helper" == .* || "$helper" == *..* ]]; then
+            if [[ ! "$helper" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$helper" == *..* ]]; then
                 echo "unexpected gVisor archive member: $raw_member" >&2
                 exit 1
             fi
@@ -76,14 +87,14 @@ while IFS= read -r raw_member; do
             ;;
     esac
     members+=("$member")
-done < <(tar -tjf "$archive")
+done
 
 if [[ ${#members[@]} -eq 0 ]]; then
     echo "empty gVisor archive" >&2
     exit 1
 fi
-sorted_members="$(printf '%s\n' "${members[@]}" | LC_ALL=C sort)"
-unique_members="$(printf '%s\n' "$sorted_members" | LC_ALL=C sort -u)"
+sorted_members="$(printf '%s\n' "${members[@]}" | sort)"
+unique_members="$(printf '%s\n' "$sorted_members" | sort -u)"
 if [[ "$sorted_members" != "$unique_members" ]]; then
     echo "duplicate gVisor archive member" >&2
     exit 1
@@ -96,7 +107,7 @@ fi
 mkdir -p "$destination"
 destination="$(realpath "$destination")"
 stage="$(mktemp -d "$destination/.gvisor-install.XXXXXX")"
-trap 'rm -rf -- "$stage"' EXIT
+trap 'chmod -R u+rwx -- "$stage" 2>/dev/null || true; rm -rf -- "$stage"' EXIT
 tar -xjf "$archive" --no-same-owner --no-same-permissions -C "$stage"
 mkdir -p "$destination/gvisor-bin"
 while IFS= read -r member; do

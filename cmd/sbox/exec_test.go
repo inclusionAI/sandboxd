@@ -94,6 +94,16 @@ func TestRunscExecCommandStripsSidecarBinariesDir(t *testing.T) {
 		}
 	}
 	assert.True(t, sawPreserved, "unrelated env vars must be preserved")
+
+	// Passing nil must inherit process environment rather than clearing it.
+	var sawFromNil bool
+	for _, entry := range runscCommandEnv(nil) {
+		assert.False(t, strings.HasPrefix(entry, gvisorSidecarBinariesDirEnvPrefix))
+		if entry == "SBOX_TEST_PRESERVE=yes" {
+			sawFromNil = true
+		}
+	}
+	assert.True(t, sawFromNil, "runscCommandEnv(nil) must inherit process environment")
 }
 
 func TestParseRuncExecUser(t *testing.T) {
