@@ -1,0 +1,250 @@
+// Copyright (c) 2026 Ant Group Corporation.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server
+
+import (
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/config"
+	"github.com/moby/sys/mountinfo"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+)
+
+func hostBind(path string, create bool) *runtime.Mount {
+	return &runtime.Mount{Type: "bind", Target: "/logs", Options: []string{"ro", "rbind"},
+		Source: &runtime.Mount_HostPath{HostPath: path}, CreateIfMissing: create}
+}
+
+func TestHostPathIntent(t *testing.T) {
+	for _, path := range []string{"", "/", "relative", "//foo", "/foo/.", "/foo/../bar", "/foo//bar", "/foo/", "/foo\x00"} {
+		require.Error(t, validateHostPathIntent(hostBind(path, true)), path)
+	}
+	m := hostBind("/data/leaf", true)
+	require.NoError(t, validateHostPathIntent(m))
+	m.Type = "tmpfs"
+	require.Error(t, validateHostPathIntent(m))
+	m.Type = "bind"
+	m.Source = &runtime.Mount_ImageUrl{ImageUrl: "image"}
+	require.Error(t, validateHostPathIntent(m))
+	m.Source = &runtime.Mount_S3Config{S3Config: &runtime.S3Config{}}
+	require.Error(t, validateHostPathIntent(m))
+	m = hostBind("/data/leaf", false)
+	m.CreateOptions = &runtime.HostPathCreateOptions{}
+	require.Error(t, validateHostPathIntent(m))
+	m.CreateIfMissing = true
+	for _, opts := range []*runtime.HostPathCreateOptions{{Uid: ^uint32(0)}, {Gid: ^uint32(0)}, {Mode: 01000}} {
+		m.CreateOptions = opts
+		require.Error(t, validateHostPathIntent(m))
+	}
+}
+
+func TestHostPathRootPolicy(t *testing.T) {
+	r := config.HostPathRoot{Path: "/data", Source: "/dev/test", FSType: "ext4"}
+	require.NoError(t, validateHostPathRoots(nil))
+	require.NoError(t, validateHostPathRoots([]config.HostPathRoot{r}))
+	require.True(t, underRoot("/data/a", r.Path))
+	require.False(t, underRoot("/data-backup/a", r.Path))
+	for _, bad := range []config.HostPathRoot{{}, {Path: "/", Source: "x", FSType: "xfs"}, {Path: "/data"}, {Path: "/data/../other", Source: "x", FSType: "xfs"}, {Path: "/other", Source: "x", FSType: "xfs", FSRoot: "relative"}, r, {Path: "/data/sub", Source: "x", FSType: "xfs"}} {
+		require.Error(t, validateHostPathRoots([]config.HostPathRoot{r, bad}))
+	}
+}
+
+func TestMissingHostPathMountNeverCreates(t *testing.T) {
+	parent := t.TempDir()
+	root := config.HostPathRoot{Path: filepath.Join(parent, "missing"), Source: "tmpfs", FSType: "tmpfs"}
+	manager := newFSManager(nil)
+	manager.hostPathRoots = []config.HostPathRoot{root}
+	prepared := &preparedFS{manager: manager}
+	for _, p := range []string{root.Path, root.Path + "/leaf", root.Path + "/../other", root.Path + "/sub/leaf"} {
+		require.Error(t, prepared.prepareHostPath("runsc", hostBind(p, true)))
+	}
+	require.NoDirExists(t, root.Path)
+	require.NoDirExists(t, filepath.Join(parent, "other"))
+	require.NoError(t, os.Mkdir(root.Path, 0755))
+	require.Error(t, prepared.prepareHostPath("runsc", hostBind(root.Path+"/leaf", true)))
+	require.NoDirExists(t, root.Path+"/leaf")
+}
+
+func TestHostPathLeafOnly(t *testing.T) {
+	parent := t.TempDir()
+	path := filepath.Join(parent, "leaf")
+	m := hostBind(path+"/child", true)
+	_, err := openHostDirectory(m, nil)
+	require.Error(t, err)
+	require.NoDirExists(t, path)
+	fd, err := openHostDirectory(hostBind(path, true), nil)
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(fd))
+	require.DirExists(t, path)
+	require.NoError(t, os.Symlink("leaf", parent+"/link"))
+	for _, p := range []string{parent + "/link", parent + "/link/child"} {
+		_, err := openHostDirectory(hostBind(p, true), nil)
+		require.Error(t, err)
+	}
+	require.NoDirExists(t, path+"/child")
+}
+
+// /dev/shm is an existing mount on Linux, so ordinary tests exercise real mount
+// identity and concurrent mkdir without requiring mount privileges.
+func hostPathTestRoot(t *testing.T) (config.HostPathRoot, string) {
+	t.Helper()
+	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter("/dev/shm"))
+	require.NoError(t, err)
+	if len(mounts) != 1 {
+		t.Skip("requires a mounted /dev/shm")
+	}
+	dir, err := os.MkdirTemp("/dev/shm", "sandboxd-hostpath-test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	mount := mounts[0]
+	return config.HostPathRoot{Path: mount.Mountpoint, Source: mount.Source, FSType: mount.FSType, FSRoot: mount.Root}, dir
+}
+
+func TestHostPathChecksMountAndEveryComponent(t *testing.T) {
+	root, dir := hostPathTestRoot(t)
+	path := dir + "/demo/run"
+	for _, field := range []string{"source", "type", "root"} {
+		bad := root
+		switch field {
+		case "source":
+			bad.Source = "wrong"
+		case "type":
+			bad.FSType = "wrong"
+		case "root":
+			bad.FSRoot = "/wrong"
+		}
+		_, err := openHostDirectory(hostBind(path, true), &bad)
+		require.Error(t, err)
+	}
+	_, err := openHostDirectory(hostBind(path, false), &root)
+	require.Error(t, err)
+	require.NoDirExists(t, dir+"/demo")
+	require.NoError(t, os.Symlink(dir, dir+"/link"))
+	require.NoError(t, os.WriteFile(dir+"/file", []byte("data"), 0600))
+	for _, bad := range []string{"link", "link/child", "file", "file/child"} {
+		for _, create := range []bool{false, true} {
+			_, err := openHostDirectory(hostBind(dir+"/"+bad, create), &root)
+			require.Error(t, err, bad)
+		}
+	}
+	require.NoDirExists(t, dir+"/child")
+}
+
+func TestHostPathConcurrentFirstUseAndRetry(t *testing.T) {
+	root, dir := hostPathTestRoot(t)
+	leaf := dir + "/service/job/logs"
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m := hostBind(leaf, true)
+			m.CreateOptions = &runtime.HostPathCreateOptions{Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()), Mode: 0750 + uint32(i%2)}
+			<-start
+			fd, err := openHostDirectory(m, &root)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer unix.Close(fd)
+			var st unix.Stat_t
+			if err := unix.Fstat(fd, &st); err != nil || st.Mode&0777 < 0750 || st.Mode&0777 > 0751 {
+				t.Errorf("uninitialized directory: %o, %v", st.Mode, err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	info, err := os.Stat(filepath.Dir(leaf))
+	require.NoError(t, err)
+	require.Zero(t, info.Mode().Perm() & ^os.FileMode(0755))
+	entries, err := os.ReadDir(filepath.Dir(leaf))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.NoError(t, os.WriteFile(leaf+"/data", []byte("keep"), 0600))
+	var before, after unix.Stat_t
+	require.NoError(t, unix.Stat(leaf, &before))
+	m := hostBind(leaf, true)
+	m.CreateOptions = &runtime.HostPathCreateOptions{Uid: 10001, Gid: 10002, Mode: 0700}
+	fd, err := openHostDirectory(m, &root)
+	require.NoError(t, err)
+	require.NoError(t, unix.Fstat(fd, &after))
+	require.NoError(t, unix.Close(fd))
+	require.Equal(t, before.Ino, after.Ino)
+	require.Equal(t, before.Mode, after.Mode)
+	require.Equal(t, before.Uid, after.Uid)
+	require.Equal(t, before.Gid, after.Gid)
+	data, err := os.ReadFile(leaf + "/data")
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(data))
+}
+
+func TestHostPathStaging(t *testing.T) {
+	if os.Getenv("SANDBOXD_RUN_HOSTPATH_INTEGRATION") != "1" {
+		t.Skip("requires CAP_SYS_ADMIN in a private mount namespace")
+	}
+	root, dir := hostPathTestRoot(t)
+	manager := newFSManager(nil)
+	manager.hostPathRoots = []config.HostPathRoot{root}
+	prepared := &preparedFS{manager: manager}
+	defer prepared.Rollback()
+	leaf := dir + "/demo/run"
+	m := hostBind(leaf, true)
+	m.Options = append(m.Options, "disable_file_handle_sharing", "disable_file_handle_sharing")
+	require.NoError(t, prepared.prepareHostPath("runsc", m))
+	stage := m.GetHostPath()
+	require.NotEqual(t, leaf, stage)
+	require.Equal(t, []string{"ro", "rbind", "disable_file_handle_sharing"}, m.Options)
+	require.NoError(t, os.WriteFile(leaf+"/probe", []byte("ready"), 0600))
+	require.NoError(t, os.Rename(leaf, leaf+"-original"))
+	require.NoError(t, os.Symlink(dir, leaf))
+	data, err := os.ReadFile(stage + "/probe")
+	require.NoError(t, err)
+	require.Equal(t, "ready", string(data))
+	prepared.Rollback()
+	require.NoDirExists(t, stage)
+	require.FileExists(t, leaf+"-original/probe")
+
+	other := dir + "/other"
+	require.NoError(t, os.Mkdir(other, 0755))
+	// Even a bind of the same device must not let the walk cross a mount.
+	require.NoError(t, unix.Mount(leaf+"-original", other, "", unix.MS_BIND, ""))
+	defer func() { require.NoError(t, unix.Unmount(other, unix.MNT_DETACH)) }()
+	for _, create := range []bool{false, true} {
+		require.ErrorIs(t, prepared.prepareHostPath("runsc", hostBind(other+"/child", create)), unix.EXDEV)
+	}
+	require.NoDirExists(t, leaf+"-original/child")
+}
+
+func TestHostPathLegacyLeafOptions(t *testing.T) {
+	leaf := t.TempDir() + "/leaf"
+	m := hostBind(leaf, true)
+	m.CreateOptions = &runtime.HostPathCreateOptions{Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()), Mode: 0750}
+	for _, mode := range []uint32{0750, 0700} {
+		m.CreateOptions.Mode = mode
+		fd, err := openHostDirectory(m, nil)
+		require.NoError(t, err)
+		require.NoError(t, unix.Close(fd))
+		info, err := os.Stat(leaf)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0750), info.Mode().Perm())
+	}
+}

@@ -606,7 +606,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 	sort.Strings(runtimeClasses)
 	runtimes := make([]*runtime.RuntimeInfo, 0, len(runtimeClasses))
 	for _, runtimeClass := range runtimeClasses {
-		info := &runtime.RuntimeInfo{RuntimeClass: runtimeClass}
+		info := &runtime.RuntimeInfo{RuntimeClass: runtimeClass, SupportsHostPathCreation: true}
 		handler, ok := h.serviceHandler.Get(runtimeClass)
 		if !ok {
 			logrus.Debugf(
@@ -878,6 +878,9 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
 		return nil, err
 	}
+	if err := validateHostPathRoots(cfg.HostPathRoots); err != nil {
+		return nil, err
+	}
 	configureDinD(&cfg)
 	for name, profile := range cfg.ManagedRuntimeProfiles {
 		if profile.PullTimeout <= 0 {
@@ -1064,6 +1067,8 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		xpuMgr:                            xpuMgr,
 		rebootGate:                        gate,
 	}
+
+	s.fsMgr.hostPathRoots = cfg.HostPathRoots
 
 	// VolumeManager comes up before runtime handlers. An ordinary directory is
 	// the default; a configured bounded filesystem must be established fully.
@@ -1475,6 +1480,11 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	}
 	mountDestinations := make([]string, len(startReq.Mounts))
 	for i, mount := range startReq.Mounts {
+		if mount != nil {
+			if err := validateHostPathIntent(mount); err != nil {
+				return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+			}
+		}
 		mountDestinations[i] = mount.GetTarget()
 	}
 	if err := svc.ValidateMountDestinations(mountDestinations); err != nil {
@@ -1806,6 +1816,9 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	fsResult := <-fsCh
 	resourceResult := <-resourceCh
 	preparedFilesystem = fsResult.fs
+	if preparedFilesystem != nil {
+		defer preparedFilesystem.releaseHostPaths()
+	}
 	preparedResources = resourceResult.resources
 	if fsResult.err != nil || resourceResult.err != nil {
 		err := errors.Join(fsResult.err, resourceResult.err)

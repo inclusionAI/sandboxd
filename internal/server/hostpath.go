@@ -1,0 +1,251 @@
+// Copyright (c) 2026 Ant Group Corporation.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode"
+
+	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
+	"github.com/moby/sys/mountinfo"
+	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
+)
+
+func cleanAbsolute(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path && strings.IndexFunc(path, unicode.IsControl) < 0
+}
+
+func underRoot(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+"/")
+}
+
+func validateHostPathRoots(roots []config.HostPathRoot) error {
+	for i, root := range roots {
+		if !cleanAbsolute(root.Path) || root.Path == "/" || root.Source == "" || root.FSType == "" ||
+			(root.FSRoot != "" && !cleanAbsolute(root.FSRoot)) {
+			return fmt.Errorf("invalid host_path_roots[%d]: require normalized path, mount source and fs_type", i)
+		}
+		for _, other := range roots[:i] {
+			if underRoot(root.Path, other.Path) || underRoot(other.Path, root.Path) {
+				return fmt.Errorf("overlapping HostPath roots %q and %q", root.Path, other.Path)
+			}
+		}
+	}
+	return nil
+}
+
+func validateHostPathIntent(m *runtime.Mount) error {
+	if m.CreateOptions != nil && (!m.CreateIfMissing || m.CreateOptions.Uid == math.MaxUint32 ||
+		m.CreateOptions.Gid == math.MaxUint32 || m.CreateOptions.Mode > 0777) {
+		return fmt.Errorf("invalid HostPath create_options: %w", errord.ErrInvalidArgument)
+	}
+	if m.CreateIfMissing && (m.Type != "bind" || !cleanAbsolute(m.GetHostPath()) || m.GetHostPath() == "/") {
+		return fmt.Errorf("create_if_missing requires an absolute HostPath bind directory: %w", errord.ErrInvalidArgument)
+	}
+	return nil
+}
+
+// Match the opened directory, not just a path prefix or the device of an
+// ancestor. A different bind of the same filesystem can expose unrelated data.
+func verifyHostPathRoot(fd int, root config.HostPathRoot) error {
+	var st unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &st); err != nil {
+		return err
+	}
+	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(root.Path))
+	if err != nil {
+		return err
+	}
+	if root.FSRoot == "" {
+		root.FSRoot = "/"
+	}
+	if len(mounts) != 1 || st.Mask&unix.STATX_MNT_ID == 0 || uint64(mounts[0].ID) != st.Mnt_id ||
+		mounts[0].Source != root.Source || mounts[0].FSType != root.FSType || mounts[0].Root != root.FSRoot {
+		return fmt.Errorf("HostPath root %q does not match the configured backing mount", root.Path)
+	}
+	return nil
+}
+
+const directoryFlags = unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+
+// Under an opted-in root publish a fully initialized leaf in one step.
+// Keep legacy leaf-only mounts usable on filesystems without RENAME_NOREPLACE.
+// In both cases only the mkdir winner may apply the requested attributes.
+func createHostPathLeaf(parent int, name string, opts *runtime.HostPathCreateOptions, atomic bool) (retErr error) {
+	child := name
+	if atomic {
+		tmp, err := os.MkdirTemp(fmt.Sprintf("/proc/self/fd/%d", parent), ".sandboxd-")
+		if err != nil {
+			return err
+		}
+		child = filepath.Base(tmp)
+		defer func() {
+			if retErr != nil {
+				_ = unix.Unlinkat(parent, child, unix.AT_REMOVEDIR)
+			}
+		}()
+	} else if err := unix.Mkdirat(parent, child, 0700); err != nil {
+		return err
+	}
+	fd, err := unix.Openat2(parent, child, &unix.OpenHow{
+		Flags: directoryFlags | unix.O_RDONLY, Resolve: unix.RESOLVE_NO_XDEV | unix.RESOLVE_BENEATH,
+	})
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if err := unix.Fchown(fd, int(opts.Uid), int(opts.Gid)); err != nil {
+		return err
+	}
+	if err := unix.Fchmod(fd, opts.Mode); err != nil {
+		return err
+	}
+	if atomic {
+		return unix.Renameat2(parent, child, parent, name, unix.RENAME_NOREPLACE)
+	}
+	return nil
+}
+
+// openHostDirectory returns the pinned source. With no policy the parent
+// must already exist. For a configured root, every step stays on its mount.
+func openHostDirectory(m *runtime.Mount, root *config.HostPathRoot) (int, error) {
+	path := m.GetHostPath()
+	base, relative := filepath.Split(path)
+	if root != nil {
+		base, relative = root.Path, strings.TrimPrefix(strings.TrimPrefix(path, root.Path), "/")
+	}
+	how := &unix.OpenHow{Flags: directoryFlags | unix.O_PATH, Resolve: unix.RESOLVE_NO_SYMLINKS}
+	fd, err := unix.Openat2(unix.AT_FDCWD, base, how)
+	if err != nil {
+		return -1, err
+	}
+	if root != nil {
+		if err := verifyHostPathRoot(fd, *root); err != nil {
+			unix.Close(fd)
+			return -1, err
+		}
+		how.Resolve |= unix.RESOLVE_NO_XDEV | unix.RESOLVE_BENEATH
+	}
+	if relative == "" {
+		return fd, nil
+	}
+	parts := strings.Split(relative, "/")
+	for i, part := range parts {
+		next, err := unix.Openat2(fd, part, how)
+		if errors.Is(err, unix.ENOENT) && m.CreateIfMissing {
+			if i == len(parts)-1 && m.CreateOptions != nil {
+				err = createHostPathLeaf(fd, part, m.CreateOptions, root != nil)
+			} else {
+				err = unix.Mkdirat(fd, part, 0755)
+			}
+			if err == nil || errors.Is(err, unix.EEXIST) {
+				next, err = unix.Openat2(fd, part, how)
+			}
+		}
+		unix.Close(fd)
+		if err != nil {
+			return -1, fmt.Errorf("directory component %q: %w", part, err)
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// A bind from the descriptor pins the verified leaf across the runtime's
+// subsequent path lookup. Never clone submounts of a verified root.
+func (p *preparedFS) prepareHostPath(runtimeClass string, m *runtime.Mount) error {
+	path := m.GetHostPath()
+	var root *config.HostPathRoot
+	for _, r := range p.manager.hostPathRoots {
+		if underRoot(path, r.Path) || underRoot(filepath.Clean(path), r.Path) {
+			if !cleanAbsolute(path) || m.Type != "bind" {
+				return fmt.Errorf("expected a normalized directory bind: %w", errord.ErrInvalidArgument)
+			}
+			root = &r
+			break
+		}
+	}
+	if root == nil && !m.CreateIfMissing {
+		return nil
+	}
+	fd, err := openHostDirectory(m, root)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if runtimeClass == config.RuntimeNameRunsc && m.CreateIfMissing {
+		if err := normalizeRunscHostOptions(fd, m); err != nil {
+			return err
+		}
+	}
+	stage, err := os.MkdirTemp("/run", "sandboxd-hostpath-")
+	if err != nil {
+		return err
+	}
+	flags := uintptr(unix.MS_BIND)
+	if root == nil && slices.Contains(m.Options, "rbind") {
+		flags |= unix.MS_REC
+	}
+	if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", fd), stage, "", flags, ""); err != nil {
+		os.Remove(stage)
+		return err
+	}
+	p.hostPaths = append(p.hostPaths, stage)
+	m.Source = &runtime.Mount_HostPath{HostPath: stage}
+	return nil
+}
+
+// runsc appends this option itself on NFS and FUSE. Preserve one effective
+// copy on start and restore, even when the caller couldn't stat the source.
+func normalizeRunscHostOptions(fd int, m *runtime.Mount) error {
+	const option = "disable_file_handle_sharing"
+	if !slices.Contains(m.Options, option) {
+		return nil
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		return err
+	}
+	if fs.Type == unix.AUTOFS_SUPER_MAGIC {
+		return errors.New("unresolved autofs HostPath")
+	}
+	m.Options = slices.DeleteFunc(m.Options, func(s string) bool { return s == option })
+	if fs.Type != unix.NFS_SUPER_MAGIC && fs.Type != unix.FUSE_SUPER_MAGIC {
+		m.Options = append(m.Options, option)
+	}
+	return nil
+}
+
+func (p *preparedFS) releaseHostPaths() {
+	for _, stage := range p.hostPaths {
+		if err := unix.Unmount(stage, unix.MNT_DETACH); err != nil {
+			logrus.WithError(err).Warnf("detach HostPath staging mount %s", stage)
+			continue
+		}
+		if err := os.Remove(stage); err != nil {
+			logrus.WithError(err).Warnf("remove HostPath staging directory %s", stage)
+		}
+	}
+	p.hostPaths = nil
+}

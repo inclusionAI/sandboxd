@@ -33,9 +33,10 @@ import (
 )
 
 type fsManager struct {
-	rootfs *langrtmanager.LangRTManager
-	s3     *s3MountManager
-	oci    *ociMountManager
+	hostPathRoots []config.HostPathRoot
+	rootfs        *langrtmanager.LangRTManager
+	s3            *s3MountManager
+	oci           *ociMountManager
 
 	mu              sync.Mutex
 	sandboxRootfs   map[string]*langrtmanager.LanguageRuntime
@@ -47,12 +48,13 @@ type fsManager struct {
 }
 
 type preparedFS struct {
-	manager *fsManager
-	rootfs  *langrtmanager.LanguageRuntime
-	source  *runtime.RootfsConfig
-	mounts  []*runtime.Mount
-	s3      []*runtime.S3Config
-	oci     []string
+	hostPaths []string
+	manager   *fsManager
+	rootfs    *langrtmanager.LanguageRuntime
+	source    *runtime.RootfsConfig
+	mounts    []*runtime.Mount
+	s3        []*runtime.S3Config
+	oci       []string
 }
 
 type sandboxFSState struct {
@@ -137,6 +139,9 @@ func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) 
 		}
 		switch src := mount.GetSource().(type) {
 		case *runtime.Mount_HostPath:
+			if err := prepared.prepareHostPath(request.Runtime, mount); err != nil {
+				return nil, fmt.Errorf("prepare HostPath for %q: %w", mount.Target, err)
+			}
 		case *runtime.Mount_S3Config:
 			if err := requireReadOnlyMount(mount); err != nil {
 				return nil, fmt.Errorf("invalid S3 mount: %w", err)
@@ -468,6 +473,7 @@ func (p *preparedFS) Rollback() {
 	if p == nil {
 		return
 	}
+	p.releaseHostPaths()
 	if p.rootfs != nil {
 		p.rootfs.DecRef()
 		p.rootfs = nil
