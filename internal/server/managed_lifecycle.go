@@ -172,7 +172,7 @@ func (h *sandboxService) collectionImages(id string, checkpoint bool) (map[strin
 		case checkpoint && mounted:
 			images[chain] = api.DinDMount{Source: image.Source, Backend: image.Backend}
 		case checkpoint:
-			images[chain] = api.DinDMount{Source: image.Source, Tag: image.Tag}
+			images[chain] = api.DinDMount{Source: image.Source, Tag: image.Tag, Referrers: image.Referrers}
 		case !mounted:
 			delete(images, chain)
 		}

@@ -202,7 +202,7 @@ func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, 
 		filepath.Clean(repo) != repo) {
 		return nil, "", errNoCollection
 	}
-	convert := host == profile.Registry && !slices.Contains(dockerHubAuthorities, registry.Name())
+	convert := profile.DinD && host == profile.Registry && !slices.Contains(dockerHubAuthorities, registry.Name())
 	return h.imageMod.DinDMetadata(ctx, owner, ref, blob, convert)
 }
 

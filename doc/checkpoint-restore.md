@@ -628,8 +628,7 @@ not restrict the registries reachable through this service.
 
 Only tags on the configured private registry qualify for Nydus sibling
 lookup. Use immutable tags and trusted conversion outputs. The first
-pull can use the original OCI digest while conversion runs. Other
-registries and cold digest-only pulls use OCI.
+pull can use the original OCI digest while conversion runs. Other registries use OCI. For digest pulls in the configured private registry, an explicit [trusted repository list](oci-cache.md#optional-asynchronous-nydus-conversion) enables OCI Referrers discovery. Older checkpoints and unlisted repositories keep the OCI default.
 
 ### Checkpoint and restore of extra images
 
@@ -637,7 +636,7 @@ Finish Docker pulls before checkpointing. Sandboxd takes the collection lock thr
 
 When containerd reuses a layer prefix it can skip Prepare for an entire image. Restore registers that source without taking a mount reference. The first use prepares it on demand. For an eligible private image the saved tag allows the usual Nydus probe, which checks the source digest before selecting a sibling. If the tag moved or was deleted, the original source digest is used. Registry failures still follow the configured fallback policy.
 
-For an interrupted bind, the checkpoint records the pinned backend only if the export is mounted. Otherwise it keeps the source and any conversion tag for retry. Pending state stays local to the node.
+For an interrupted bind, the checkpoint records the pinned backend only if the export is mounted. Otherwise it keeps the source and the conversion tag or digest lookup flag for retry. An unprepared digest is checked against the restoring node’s current list of trusted repositories. Pending state stays local to the node.
 
 Each restore checks current tenant access and profile compatibility. After restore admission, ID reservation and target validation, sandboxd creates a fresh collection and binds the saved backends at their original chain paths before resuming runsc. Missing metadata or an unavailable backend fails restore. No tag lookup, conversion or OCI fallback is attempted for saved mounts. Docker and the snapshotter read the new collection credentials from the read-only mount. Do not start Docker again. Checkpoints with version 1 of `extra_images.json` remain readable. Older `managed-runtime.json` checkpoints require the original version and node state because they refer to node-local collections. Recovery and capture reject legacy `plan.json` collections. Drain old managed sandboxes and checkpoints before upgrading.
 

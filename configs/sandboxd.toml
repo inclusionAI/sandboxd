@@ -167,6 +167,12 @@ cgroup_memory_limit = "0"
 # Immutable source tags are required when conversion is enabled.
 # Publish each new image version under a new tag.
 enabled = false
+# Select v2 for a durable entry supporting digest conversions. The default
+# v1 route is tag-only. Discovery also works with submissions disabled.
+# buildkit_api_version = "v2"
+# Only trust repositories with controlled writers. A subject alone does
+# not prove who built a referrer. No digest lookups are enabled by default.
+# digest_referrer_repositories = ["registry.example.org/team/app"]
 # buildkit_endpoint = "https://buildctl.example.com"
 # buildkit_token_file = "/etc/sandboxd/buildkit/token"
 

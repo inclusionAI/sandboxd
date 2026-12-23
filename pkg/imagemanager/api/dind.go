@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
@@ -17,10 +20,11 @@ import (
 // A pending mount has a durable backend but may have been interrupted
 // before or after the bind. Only a successful bind can clear Pending.
 type DinDMount struct {
-	Source  string `json:"source"`
-	Backend string `json:"backend,omitempty"`
-	Tag     string `json:"tag,omitempty"`
-	Pending bool   `json:"pending,omitempty"`
+	Source    string `json:"source"`
+	Backend   string `json:"backend,omitempty"`
+	Tag       string `json:"tag,omitempty"`
+	Pending   bool   `json:"pending,omitempty"`
+	Referrers bool   `json:"referrers,omitempty"`
 }
 
 func dindBucket(owner string) []byte { return []byte("dind/" + owner) }
@@ -53,7 +57,7 @@ func (w *HttpWorker) saveDinD(owner, chain string, r DinDMount) error {
 	})
 }
 
-func (w *HttpWorker) RegisterDinD(ctx context.Context, owner, chain, source, tag string) error {
+func (w *HttpWorker) RegisterDinD(ctx context.Context, owner, chain, source, tag string, referrers bool) error {
 	unlock, err := w.dindOperations.Acquire(ctx, owner+"/"+chain)
 	if err != nil {
 		return err
@@ -64,7 +68,30 @@ func (w *HttpWorker) RegisterDinD(ctx context.Context, owner, chain, source, tag
 	if err != nil || r.Backend != "" || r.Source != "" && tag == "" {
 		return err
 	}
-	return w.saveDinD(owner, chain, DinDMount{Source: source, Tag: tag})
+	if referrers {
+		repo, _, _ := strings.Cut(source, "@")
+		referrers = tag == "" && slices.Contains(w.referrerRepositories, repo)
+	}
+	return w.saveDinD(owner, chain, DinDMount{Source: source, Tag: tag, Referrers: referrers})
+}
+
+// An empty tag alone does not authorize a lookup. It can also mean
+// Docker Hub, a managed build or an older checkpoint.
+func (w *HttpWorker) dindBackend(ctx context.Context, r DinDMount, source name.Digest) (string, error) {
+	if !r.Referrers || r.Tag != "" || w.nydusClient == nil || !slices.Contains(w.referrerRepositories, source.Context().Name()) {
+		return w.managedPullBackend(ctx, r.Tag, source)
+	}
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	backend, err := w.nydusClient.FindReferrer(probe, source)
+	if err != nil || backend != "" {
+		return backend, err
+	}
+	if err := probe.Err(); err != nil {
+		return "", err
+	}
+	w.conversion.EnqueueDigest(source)
+	return source.Name(), nil
 }
 
 func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, fallback bool, bind func(string) error) error {
@@ -82,7 +109,7 @@ func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, fallb
 		if err != nil {
 			return fmt.Errorf("unresolved image chain %s", chain)
 		}
-		r.Backend, err = w.managedPullBackend(ctx, r.Tag, source)
+		r.Backend, err = w.dindBackend(ctx, r, source)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -104,6 +131,8 @@ func (w *HttpWorker) PrepareDinD(ctx context.Context, owner, chain string, fallb
 	if err := bind(r.Backend); err != nil {
 		return err
 	}
+	logrus.Debugf("DinD mounted owner=%s chain=%s source=%s backend=%s", owner, chain, r.Source, r.Backend)
+	r.Referrers = false
 	r.Tag = ""
 	r.Pending = false
 	return w.saveDinD(owner, chain, r)
@@ -161,13 +190,14 @@ func (w *HttpWorker) RestoreDinD(owner, chain string, image DinDMount) error {
 				return err
 			}
 		}
-		return w.saveDinD(owner, chain, DinDMount{Source: image.Source, Tag: image.Tag})
+		return w.saveDinD(owner, chain, DinDMount{Source: image.Source, Tag: image.Tag, Referrers: image.Referrers})
 	}
 	backend, err := name.NewDigest(image.Backend, name.StrictValidation)
 	if err != nil || backend.Context() != src.Context() {
 		return fmt.Errorf("invalid image backend for %s", chain)
 	}
 	image.Tag = ""
+	image.Referrers = false
 	image.Pending = true
 	return w.saveDinD(owner, chain, image)
 }
