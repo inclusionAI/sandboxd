@@ -139,7 +139,7 @@ func (c *catalog) expose(slot, dest string) (imageRef, error) {
 		return zero, err
 	}
 	dir := c.hidden(slot)
-	a, err := prepareAutomaticImage(filepath.Join(dir, checkpointImageName))
+	a, err := openAutomaticImage(filepath.Join(dir, checkpointImageName), false)
 	if err != nil {
 		return zero, err
 	}
@@ -170,15 +170,20 @@ func (c *catalog) expose(slot, dest string) (imageRef, error) {
 		return zero, err
 	}
 	defer os.RemoveAll(tmp)
+	stage, err := os.Open(tmp)
+	if err != nil {
+		return zero, err
+	}
+	defer stage.Close()
 	for _, f := range a.files {
-		if err := unix.Linkat(a.dir, f.Name(), unix.AT_FDCWD, filepath.Join(tmp, f.Name()), 0); err != nil {
+		if err := unix.Linkat(a.dir, f.Name(), int(stage.Fd()), f.Name(), 0); err != nil {
 			return zero, err
 		}
 	}
-	if err := os.Link(marker, filepath.Join(tmp, refFile)); err != nil {
+	if err := unix.Linkat(a.dir, refFile, int(stage.Fd()), refFile, 0); err != nil {
 		return zero, err
 	}
-	if err := fsyncDir(tmp); err != nil {
+	if err := stage.Sync(); err != nil {
 		return zero, err
 	}
 	if err := os.Rename(tmp, filepath.Join(dest, "runsc")); err != nil {

@@ -24,9 +24,10 @@ type copyCandidate struct {
 	DirFD                    int
 }
 type copyProvider struct {
-	Version    int
-	Candidates []copyCandidate
-	files      []*os.File
+	Version     int
+	VerifyDirFD int
+	Candidates  []copyCandidate
+	files       []*os.File
 }
 
 func (p *copyProvider) close() { closeFiles(p.files) }
@@ -49,25 +50,27 @@ func (c *catalog) candidates(o owner, p *copyProvider) error {
 			return err
 		}
 		defer unix.Close(fd)
-		a, err := prepareAutomaticImage(filepath.Join(dir, checkpointImageName))
-		if err != nil {
-			return err
-		}
-		defer a.close()
-		actual, err := describe(slot, a)
-		if err != nil {
-			return err
-		}
+		var actual imageRef
 		if reader == nil {
 			// The runtime may have switched to this head before an interrupted
 			// online save returned. Only the Sentry can resolve that ambiguity.
-			reader = &actual
-		} else {
-			var saved imageRef
-			if err := readMember(a.dir, refFile, &saved); err != nil {
+			a, err := openAutomaticImage(filepath.Join(dir, checkpointImageName), false)
+			if err != nil {
 				return err
 			}
-			if !sameImage(saved, actual) || reader.Digest != actual.Digest || reader.Generation != actual.Generation {
+			defer a.close()
+			actual, err = describe(slot, a)
+			if err != nil {
+				return err
+			}
+			reader = &actual
+		} else {
+			// The publisher needs one member. The runsc CLI reopens that member
+			// and verifies the manifest against the live Sentry before capture.
+			if err := readMember(fd, refFile, &actual); err != nil {
+				return err
+			}
+			if actual.Slot != slot || actual.Generation != reader.Generation || actual.Digest != reader.Digest {
 				return errors.New("retained image changed")
 			}
 		}
@@ -78,7 +81,15 @@ func (c *catalog) candidates(o owner, p *copyProvider) error {
 			}
 			b.Role, b.Reader, b.Copier = "filestore-0", *reader.Root, *actual.Root
 		}
-		dup, err := unix.FcntlInt(uintptr(a.dir), unix.F_DUPFD_CLOEXEC, 3)
+		st, err := checkpointFileStat(fd, b.Role)
+		if err != nil {
+			return err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Ino != b.Copier.Ino || st.Size != b.Copier.Size || st.Size != b.Reader.Size {
+			return errors.New("retained copy source changed")
+		}
+		b.Copier.Dev = uint64(st.Dev)
+		dup, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return err
 		}
@@ -197,6 +208,13 @@ func (c *Client) publishRetained(ctx context.Context, id, dest string, online bo
 		if err := store.candidates(previous, &p); err != nil {
 			return err
 		}
+		r := store.roots
+		ro, err := openCheckpointSubdir(r.ro, &r.roDev, filepath.Join(r.ro, imageStore, slot))
+		if err != nil {
+			return err
+		}
+		p.VerifyDirFD = 3 + len(p.files)
+		p.files = append(p.files, os.NewFile(uintptr(ro), "verification"))
 		spec, err := json.Marshal(p)
 		if err != nil {
 			return err

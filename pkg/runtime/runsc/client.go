@@ -770,6 +770,12 @@ func (a *automaticImage) close() {
 }
 
 func prepareAutomaticImage(imagePath string) (*automaticImage, error) {
+	return openAutomaticImage(imagePath, true)
+}
+
+// Publication needs only descriptor identities and the manifest. Read-ahead
+// through a writable view can cause data reads and background rewrites.
+func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 	dir := filepath.Dir(imagePath)
 	if err := rejectIncomplete(dir); err != nil {
 		return nil, err
@@ -796,6 +802,9 @@ func prepareAutomaticImage(imagePath string) (*automaticImage, error) {
 			return nil, fmt.Errorf("invalid checkpoint file %s", name)
 		}
 		a.info = append(a.info, st)
+		if !warm {
+			continue
+		}
 		// Warm only metadata and the two fingerprint blocks. Ignore
 		// advisory errors and leave the pages stream entirely demand driven.
 		if i < 3 && st.Size() > 0 {

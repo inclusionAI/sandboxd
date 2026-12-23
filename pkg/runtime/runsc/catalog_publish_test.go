@@ -4,10 +4,11 @@
 package runsc
 
 import (
-	"github.com/stretchr/testify/require"
 	"os"
 	"path/filepath"
 	"testing"
+
+ "github.com/stretchr/testify/require"
 )
 
 func TestRetainedCandidatesAfterHeadAdvance(t *testing.T) {
