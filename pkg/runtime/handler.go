@@ -53,6 +53,12 @@ type OrphanGenerationReconciler interface {
 	ReconcileOrphanGenerations(ctx context.Context, activeIDs map[string]bool) error
 }
 
+// CheckpointPublisher keeps the runtime lock through the server's durability barrier.
+type CheckpointPublisher interface {
+	CheckpointState(id string) (incremental, pending bool, err error)
+	PublishCheckpoint(context.Context, CheckpointConfig, bool, func(context.Context, string) error) error
+}
+
 // CheckpointRestoreCapabilities describes the optional application-facing
 // handoff interface exposed inside a restored sandbox. Empty paths mean the
 // runtime supports transparent checkpoint/restore without application help.

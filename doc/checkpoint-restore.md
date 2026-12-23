@@ -655,3 +655,26 @@ Managed profile Registry transport is operator-owned and keyed by the complete R
 ## Initial process identity
 
 Runtime snapshots preserve process credentials during checkpoint and restore. `StartRequest.process_user` configures the target OCI bundle user: fresh starts use it to launch a process, while restore resumes credentials from the runtime snapshot. Callers supply compatible target OCI configuration; runsc validates its User against the checkpoint spec. Omitting the field retains the configured base user. `SandboxStatus.process_user` reports that bundle configuration rather than observing credentials inside the resumed snapshot. Callers own business-identity and shared-storage configuration. See [initial process UID/GID](process-user.md) for fresh-start defaults and filesystem preparation.
+
+### Interrupted incremental publication
+
+A stopping incremental capture saves its sandbox ID, local image and frozen directory names, required RAM parent and auxiliary files under the local filestore before freeze. A failed publication returns `CHECKPOINT_PUBLISH_PENDING`. Keep the local volume, bundle, runtime state and all pending material. Delete is blocked before network cleanup. Retry Checkpoint with the same ID, a new empty directory and `leave_running=false`. The daemon confirms that runsc reports the source stopped, asks runsc to finish a receipted capture if necessary, then composes and synchronizes the output before advancing the local head. Missing completion evidence requires operator investigation. A successful retry immediately permits Delete. Losing the local disk, failure inside guest save, and losing the RPC reply after commit require caller-side reconciliation.
+
+To deliberately abandon an unrecoverable stopped capture, stop concurrent requests, inspect `pending.json` and confirm the ID and Frozen fields. Run the following as the daemon administrator with the absolute filestore directory and those exact values. Discard is irreversible. Follow it with normal Delete. If sandbox metadata is missing, restart the daemon after discard so startup recovery can retire the stopped orphan and release the ID.
+
+```sh
+state="$FILESTORE_DIR/.generations/$(printf %s "$ID" | sha256sum | cut -d' ' -f1)"
+(
+  flock -xn 3 || exit 1
+  cd "$state" || exit 1
+  python3 - "$ID" "$FROZEN" <<'PY'
+import json, os, sys
+with open("pending.json") as f:
+    p = json.load(f)
+if [p["ID"], p["Frozen"]] != sys.argv[1:]:
+    raise SystemExit("capture changed")
+os.unlink("pending.json")
+os.fsync(3)
+PY
+) 3<"$state"
+```

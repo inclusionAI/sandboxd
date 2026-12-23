@@ -827,6 +827,21 @@ func decodeWaitStatus(raw *uint32) (int, error) {
 // Delete delegates to runsc delete because that path is upstream's host-side
 // cleanup boundary and calls Container.Destroy() internally.
 func (c *Client) Delete(ctx context.Context, id string, force bool) error {
+	active, err := c.hasGenerationState(id)
+	if err != nil {
+		return err
+	} else if active {
+		lock, err := lockGeneration(c.generationState(id))
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if pending, err := pendingCapture(c.generationState(id)); err != nil {
+			return err
+		} else if pending {
+			return errors.New("CHECKPOINT_PUBLISH_PENDING")
+		}
+	}
 	pending, _ := c.startupWaits.Load(id)
 	args := append(c.globalArgs(), "delete")
 	if force {
@@ -849,6 +864,9 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 	}
 	if pending != nil && c.startupWaits.CompareAndDelete(id, pending) {
 		pending.(*rpcClient).Close()
+	}
+	if active {
+		return c.removeLockedGeneration(id)
 	}
 	return nil
 }

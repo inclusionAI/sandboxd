@@ -7,11 +7,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/config"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -155,4 +158,80 @@ func TestStoppedCheckpointRetainsOnlyImage(t *testing.T) {
 			require.Equal(t, "sealed", string(data))
 		})
 	}
+}
+
+type pendingOrphanTestHandler struct {
+	*checkpointTestHandler
+	orphanID string
+	states   []*svc.State
+	pending  atomic.Bool
+	deleted  []string
+}
+
+func (h *pendingOrphanTestHandler) List(context.Context) ([]*svc.State, error) {
+	return h.states, nil
+}
+
+func (h *pendingOrphanTestHandler) Delete(_ context.Context, id string) error {
+	h.deleted = append(h.deleted, id)
+	return nil
+}
+
+func (h *pendingOrphanTestHandler) CheckpointState(id string) (bool, bool, error) {
+	if id != h.orphanID {
+		return false, false, nil
+	}
+	return true, h.pending.Load(), nil
+}
+
+func (h *pendingOrphanTestHandler) PublishCheckpoint(context.Context, svc.CheckpointConfig, bool, func(context.Context, string) error) error {
+	return nil
+}
+
+func TestPendingOrphanBlocksDeleteUntilDiscardAndRestart(t *testing.T) {
+	const orphanID = "sbox-pending-orphan"
+	handler := &pendingOrphanTestHandler{
+		checkpointTestHandler: newCheckpointTestHandler(),
+		orphanID:              orphanID,
+		states:                []*svc.State{{ID: orphanID, Status: svc.SandboxStatusExited, InitProcessPid: -1}},
+	}
+	handler.pending.Store(true)
+
+	service := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: handler})
+	// Ordinary unknown ID remains idempotent.
+	_, err := service.Delete(t.Context(), &runtime.DeleteRequest{ID: "sbox-ordinary-unknown"})
+	require.NoError(t, err)
+
+	// No published metadata, but the pending capture still owns this ID.
+	_, err = service.Delete(t.Context(), &runtime.DeleteRequest{ID: orphanID})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
+	require.Empty(t, handler.deleted)
+	_, err = service.sandboxManager.ReserveID(orphanID)
+	require.Error(t, err, "ID must stay reserved while pending orphan exists")
+
+	// After discard the next startup retires the orphan through normal recovery.
+	service.sandboxManager.Stop()
+	handler.pending.Store(false)
+	mgr, err := sandbox.NewManager(service.config.RootDir, service.serviceHandler, make(chan bool, 1), nil, 10)
+	require.NoError(t, err)
+	defer mgr.Stop()
+	require.Equal(t, []string{orphanID}, handler.deleted)
+	reserved, err := mgr.ReserveID(orphanID)
+	require.NoError(t, err)
+	require.Equal(t, orphanID, reserved)
+}
+
+func TestRunscPendingWithoutRuntimeStateBlocksReuse(t *testing.T) {
+	const id = "sbox-pending-only"
+	handler := &pendingOrphanTestHandler{checkpointTestHandler: newCheckpointTestHandler(), orphanID: id}
+	handler.pending.Store(true)
+	service := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: handler})
+	defer service.sandboxManager.Stop()
+	_, err := service.Start(t.Context(), &runtime.StartRequest{
+		SandboxID: id, Runtime: config.RuntimeNameRunsc, Network: "none",
+		Rootfs: &runtime.RootfsConfig{Type: runtime.RootfsSrcType_LOCAL, Source: &runtime.RootfsConfig_Path{Path: t.TempDir()}},
+	})
+	require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
+	require.Empty(t, handler.deleted)
 }

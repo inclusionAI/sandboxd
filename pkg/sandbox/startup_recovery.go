@@ -104,6 +104,14 @@ func (m *Manager) reconcileStoppedRunscStates(ctx context.Context, handler svc.H
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if publisher, ok := handler.(svc.CheckpointPublisher); ok {
+			_, pending, err := publisher.CheckpointState(state.ID)
+			if pending || err != nil {
+				activeIDs[state.ID] = true
+				m.idGenerator.Reserve(state.ID)
+				continue
+			}
+		}
 		if err := handler.Delete(ctx, state.ID); err != nil {
 			return fmt.Errorf("delete stopped orphan runsc sandbox %s: %w", state.ID, err)
 		}

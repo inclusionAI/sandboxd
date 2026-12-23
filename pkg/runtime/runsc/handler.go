@@ -73,6 +73,10 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if cfg.RuntimeConfig.FilestoreDir == "" {
 		return nil, fmt.Errorf("runsc requires plugin.runtime.filestore_dir")
 	}
+	filestoreDir, err := filepath.Abs(cfg.RuntimeConfig.FilestoreDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve plugin.runtime.filestore_dir: %w", err)
+	}
 	platform, err := config.NormalizeRunscPlatform(cfg.RuntimeConfig.Runsc.Platform)
 	if err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
@@ -103,7 +107,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		runsc: NewClientWithOptions(bin, runscRoot, Options{
 			ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
 			Platform:           platform,
-			FilestoreDir:       cfg.RuntimeConfig.FilestoreDir,
+			FilestoreDir:       filestoreDir,
 			OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
 			DebugLogPath:       runscLogPath,
 			IgnoreCgroups:      cfg.DisableCgroup,
@@ -113,7 +117,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		}),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
-		filestoreDir:           cfg.RuntimeConfig.FilestoreDir,
+		filestoreDir:           filestoreDir,
 		sandboxRoot:            filepath.Join(root, "containers"),
 		mountEROFS:             mountEROFS,
 	}, nil

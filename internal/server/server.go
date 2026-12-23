@@ -439,6 +439,20 @@ func (h *sandboxService) deleteAttemptTimeout() time.Duration {
 	return 30 * time.Second
 }
 
+// A stopped runsc sandbox can retain a publication even if its metadata is missing.
+func (h *sandboxService) checkPendingCheckpoint(runtimeName, id string) error {
+	handler, _ := h.serviceHandler.Get(runtimeName)
+	publisher, ok := handler.(svc.CheckpointPublisher)
+	if !ok {
+		return nil
+	}
+	_, pending, err := publisher.CheckpointState(id)
+	if pending {
+		return errord.ToGRPCf(errord.ErrFailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: %s", id)
+	}
+	return err
+}
+
 // deleteSandbox coalesces concurrent delete requests for the same sandbox.
 // Cleanup runs independently from the initiating caller's cancellation so a
 // timed-out RPC cannot leave a partially deleted sandbox for another caller to
@@ -458,7 +472,7 @@ func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID str
 		var err error
 		expected, err = h.sandboxManager.Get(sandboxID)
 		if errors.Is(err, errord.ErrNotFound) {
-			return nil
+			return h.checkPendingCheckpoint(config.RuntimeNameRunsc, sandboxID)
 		}
 		if err != nil {
 			return err
@@ -491,6 +505,9 @@ func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID str
 			}
 			if reaper && (current != expected || current.Metadata.Labels[xpuStartPendingLabel] != "true") {
 				return true, nil
+			}
+			if err := h.checkPendingCheckpoint(current.Metadata.RuntimeHandler, sandboxID); err != nil {
+				return false, err
 			}
 			if h.networkMgr != nil {
 				h.networkMgr.cleanupDnatRules(sandboxID)
@@ -1695,6 +1712,13 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			Code:    -1,
 			Message: fmt.Sprintf("failed to reserve sandbox id: %v", err),
 		}, errord.ToGRPC(err)
+	}
+	// A pending capture can outlive both the bundle and native inventory.
+	if startReq.SandboxID != "" && startReq.Runtime == config.RuntimeNameRunsc {
+		if err := h.checkPendingCheckpoint(startReq.Runtime, sandboxID); err != nil {
+			h.sandboxManager.ReleaseID(sandboxID)
+			return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+		}
 	}
 	startReq.SandboxID = sandboxID
 	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, checkpointDir); err != nil {
