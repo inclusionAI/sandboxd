@@ -106,7 +106,8 @@ struct policy_v3_value {
     /* Nonzero only for selective policies. */
     __u32 dns_epoch;
     __u32 bridge_ifindex;
-    __u8 reserved[4];
+    __u8 has_domain_rules;
+    __u8 reserved[3];
     __u64 tcp_incarnation;
     struct policy_v3_rule rules[MAX_POLICY_RULES];
 };
@@ -692,8 +693,8 @@ static __always_inline bool related_icmp(void *l4, void *data_end, struct policy
     if (peer_blocked(policy, ifindex, peer_ip))
         return false;
     key = connection_key(policy, ifindex, peer_ip, peer_port, sandbox_port, inner->protocol);
-    __u64 epoch = policy->dns_enabled ? peer_epoch(policy, ifindex, peer_ip) : 0;
-    if (policy->dns_enabled && !epoch)
+    __u64 epoch = policy->has_domain_rules ? peer_epoch(policy, ifindex, peer_ip) : 0;
+    if (policy->has_domain_rules && !epoch)
         return false;
     return connection_allowed(&key, now, 0, allowed_until, epoch);
 }
@@ -879,7 +880,7 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
     bool selective = policy->dns_epoch && protocol == PROTOCOL_TCP;
     __u32 fragment_path = selective ? PATH_DIRECT : 0;
     __u64 epoch = selective ? policy->dns_epoch : 0;
-    if (policy->traffic_enabled && policy->dns_enabled && !selective &&
+    if (policy->has_domain_rules && !selective &&
         (policy->mode == POLICY_STATEFUL ||
          (fragment & (IPV4_MORE_FRAGMENTS | IPV4_FRAGMENT_OFFSET_MASK)))) {
         epoch = peer_epoch(policy, ifindex, peer_ip);

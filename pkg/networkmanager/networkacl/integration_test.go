@@ -618,6 +618,37 @@ func TestIntegrationExpiredDomainGrantDeletesDataplaneKey(t *testing.T) {
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
+func TestIntegrationDNSQueryFilterKeepsOrdinaryState(t *testing.T) {
+	require.NoError(t, ensureBPFFS())
+	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1)}
+	require.NoError(t, m.loadBPF())
+	defer m.objects.close()
+	ip, peer := net.IPv4(10, 88, 0, 2), net.IPv4(192, 0, 2, 40)
+	active, err := compileBPFPolicy(persistedEntry{
+		IP: ip.String(), Generation: 5, Policy: Policy{
+			SchemaVersion: networkPolicySchemaV2, DNS: &DNSPolicy{DefaultAction: actionAllow},
+			Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint8(1), active.DNSEnabled)
+	require.NoError(t, m.objects.Policies.Put(uint32(1), active))
+	defer m.objects.Policies.Delete(uint32(1))
+	defer m.deleteDynamicStateLocked(1, active.Generation, 0)
+
+	syn := makeTCPPacketWithFlags(ip, peer, 32212, 8080, 2)
+	reply := makeTCPPacketWithFlags(peer, ip, 8080, 32212, 16)
+	ret, _, err := m.objects.EgressProgram.Test(syn)
+	require.NoError(t, err)
+	require.Zero(t, ret)
+	ret, _, err = m.objects.IngressProgram.Test(reply)
+	require.NoError(t, err)
+	require.Zero(t, ret)
+	key := domainPolicyKey{Generation: active.Generation, IfIndex: 1, PeerIP: ipv4Value(peer)}
+	var epoch uint64
+	require.ErrorIs(t, m.objects.PeerEpochs.Lookup(key, &epoch), ebpf.ErrKeyNotExist)
+}
+
 func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	_ = os.RemoveAll(pinRoot)
@@ -631,7 +662,7 @@ func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	router := net.ParseIP("192.0.2.1").To4()
 	active := policyV3Value{
 		Generation: 5, SandboxIP: ipv4Value(sandbox), Mode: policyModeStateful,
-		TrafficEnabled: 1, DNSEnabled: 1, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny,
+		TrafficEnabled: 1, DNSEnabled: 1, HasDomainRules: 1, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny,
 	}
 	require.NoError(t, manager.objects.Policies.Put(uint32(1), active))
 	before := persistedEntry{IfIndex: 1, Generation: active.Generation, Policy: Policy{

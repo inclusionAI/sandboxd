@@ -171,7 +171,8 @@ type policyV3Value struct {
 	UpdateBarrier        uint8
 	DNSEpoch             uint32
 	BridgeIfIndex        uint32
-	Reserved             [4]uint8
+	HasDomainRules       uint8
+	Reserved             [3]uint8
 	TCPIncarnation       uint64
 	Rules                [maxCompiledRules]policyV3Rule
 }
@@ -964,6 +965,7 @@ func compileBPFPolicy(entry persistedEntry) (policyV3Value, error) {
 		value.Mode = entry.Policy.Traffic.Mode
 		for _, rule := range entry.Policy.Traffic.Rules {
 			if rule.PeerDomain != "" {
+				value.HasDomainRules = 1
 				continue
 			}
 			if value.RuleCount == maxCompiledRules {
