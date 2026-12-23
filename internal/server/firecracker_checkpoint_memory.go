@@ -80,11 +80,13 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 	if !config.IsFirecrackerFamily(runtimeName) {
 		return operation()
 	}
-	releaseSlot, err := h.acquireFirecrackerCheckpointMemorySlot(ctx)
-	if err != nil {
-		return err
+	if !isCheckpoint {
+		releaseSlot, err := h.acquireFirecrackerCheckpointMemorySlot(ctx)
+		if err != nil {
+			return err
+		}
+		defer releaseSlot()
 	}
-	defer releaseSlot()
 
 	// On cgroup v2 the paused VMM is moved to an unbounded sibling cgroup only
 	// while Firecracker writes the snapshot, so checkpoint needs no limit change.

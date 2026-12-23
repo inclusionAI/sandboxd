@@ -197,6 +197,7 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 		cmd.Dir = args.BundleDir
 	}
 	cmd.Env = os.Environ()
+	cmd.WaitDelay = time.Second
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -481,6 +482,9 @@ func (c *Client) Checkpoint(
 	}
 	args = append(args, "--image-path", imageDir, id)
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	// A surviving grandchild may inherit stdout/stderr after the CLI is killed.
+	// Bound pipe draining so cancellation does not pin captureDeleteLocks.
+	cmd.WaitDelay = time.Second
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

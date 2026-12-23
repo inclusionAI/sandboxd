@@ -115,6 +115,7 @@ type sandboxService struct {
 	runtimeDeleteTimeout              time.Duration
 	aclRecoveryMu                     contextlock.RWMutex
 	aclStartingOwners                 sync.Map // string -> struct{}; mutations share aclRecoveryMu
+	captureDeleteLocks                keyedlock.Locks
 	aclSandboxLocks                   keyedlock.Locks
 	runscACLRecoveryPending           atomic.Bool
 	checkpointMu                      sync.Mutex
@@ -446,16 +447,23 @@ func (h *sandboxService) deleteSandbox(ctx context.Context, sandboxID string) er
 	return h.deleteSandboxAttempt(ctx, sandboxID, nil)
 }
 
-// deleteSandboxAttempt binds deferred cleanup to the object seen by the reaper.
-// Teardown singleflight owns the identity check and all cleanup side effects;
-// the manager keeps the ID reserved until teardown has fully retired it.
+// Coalesce teardown only within the generation observed by the caller.
+// ReserveID prevents Start/Restore from reusing the ID until Delete retires it.
 func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID string, expected *sandbox.Sandbox) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Cover both runtime attempts and synchronous host cleanup. An operation
-	// that ignores cancellation keeps its singleflight ownership until it really
-	// returns; timing out a waiter must never launch a second cleanup worker.
+	reaper := expected != nil
+	if !reaper {
+		var err error
+		expected, err = h.sandboxManager.Get(sandboxID)
+		if errors.Is(err, errord.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 	budget := 2 * h.deleteAttemptTimeout()
 	waitCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -463,33 +471,36 @@ func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID str
 		if err := waitCtx.Err(); err != nil {
 			return err
 		}
-		resultCh := h.deleteGroup.DoChan(sandboxID, func() (interface{}, error) {
+		resultCh := h.deleteGroup.DoChan(fmt.Sprintf("%s/%d", sandboxID, expected.Generation()), func() (interface{}, error) {
 			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), budget)
 			defer cancelCleanup()
-
-			if expected != nil {
-				current, err := h.sandboxManager.Get(sandboxID)
-				if errors.Is(err, errord.ErrNotFound) {
-					return true, nil
-				}
-				if err != nil {
-					return false, err
-				}
-				if current != expected || current.Metadata.Labels[xpuStartPendingLabel] != "true" {
-					return true, nil
-				}
+			release, err := h.captureDeleteLocks.Acquire(cleanupCtx, sandboxID)
+			if err != nil {
+				return false, err
+			}
+			defer release()
+			current, err := h.sandboxManager.Get(sandboxID)
+			if errors.Is(err, errord.ErrNotFound) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if current.Generation() != expected.Generation() {
+				return false, nil
+			}
+			if reaper && (current != expected || current.Metadata.Labels[xpuStartPendingLabel] != "true") {
+				return true, nil
 			}
 			if h.networkMgr != nil {
 				h.networkMgr.cleanupDnatRules(sandboxID)
 			}
 			return false, h.deleteSandboxRuntime(cleanupCtx, sandboxID)
 		})
-
 		select {
 		case result := <-resultCh:
-			// An ordinary Delete may have joined a stale reaper pass. Retry
-			// instead of reporting that the replacement was deleted.
-			if expected == nil && result.Val == true && result.Err == nil {
+			// An ordinary Delete may have joined a skipped reaper pass.
+			if !reaper && result.Val == true && result.Err == nil {
 				continue
 			}
 			return result.Err
