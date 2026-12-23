@@ -40,12 +40,7 @@ func publishFixture(t *testing.T, c *catalog, id, dest, gen string) imageRef {
 	t.Helper()
 	_, slot, err := c.reserve(id, false)
 	require.NoError(t, err)
-	dir := filepath.Join(c.hidden(slot), "runsc")
-	require.NoError(t, os.MkdirAll(dir, 0700))
-	for _, file := range []string{checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(gen), 0600))
-	}
-	require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), map[string]any{"generation": gen, "pages_bytes": len(gen), "root": map[string]string{"file": "filestore-0"}}))
+	writeCompletedFixture(t, c, slot, gen)
 	require.NoError(t, os.Mkdir(dest, 0700))
 	ref, err := c.expose(slot, dest)
 	require.NoError(t, err)
@@ -137,4 +132,14 @@ func TestCatalogRejectsSubstitutedMember(t *testing.T) {
 	defer in.close()
 	require.Error(t, c.acquire("B", in))
 	require.NoFileExists(t, c.ownerPath("B"))
+}
+
+func writeCompletedFixture(t *testing.T, c *catalog, slot, gen string) {
+	t.Helper()
+	dir := filepath.Join(c.hidden(slot), "runsc")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	for _, file := range []string{checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(gen), 0600))
+	}
+	require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), map[string]any{"generation": gen, "pages_bytes": len(gen), "root": map[string]string{"file": "filestore-0"}}))
 }

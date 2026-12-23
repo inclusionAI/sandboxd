@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
- "github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRetainedCandidatesAfterHeadAdvance(t *testing.T) {
@@ -78,4 +78,37 @@ func TestRetainedPaths(t *testing.T) {
 	_, err := retainedMounts(store.roots.rw, store.roots.ro, store.control, []string{"--checkpoint-pin-dir=/tmp/pin"})
 	require.Error(t, err)
 	require.Error(t, validateExtraArgs([]string{"--copy-sources={}"}))
+}
+
+// A stopping CLI can finish the private rename and drop its intent before
+// sandboxd receives success. GC and retries must not require a live Sentry.
+func TestRetainedStoppedReplyLost(t *testing.T) {
+	c := testCatalog(t)
+	_, slot, err := c.reserve("stopped", true)
+	require.NoError(t, err)
+	writeCompletedFixture(t, c, slot, "G2")
+	restarted := *c
+	root := t.TempDir()
+	// No executable is installed. Re-entering capture would fail this test.
+	client := NewClientWithOptions(filepath.Join(root, "missing-runsc"), root, Options{AutomaticCheckpoints: true, catalog: &restarted})
+	require.NoError(t, writeRecord(client.stateFilePath("stopped"), map[string]any{"sandbox": map[string]string{"controlSocketPath": "unused", "checkpointRecovery": filepath.Join(root, "finished")}}))
+	require.ErrorContains(t, client.Delete(t.Context(), "stopped", true), "CHECKPOINT_PUBLISH_PENDING")
+	n, err := c.collect()
+	require.NoError(t, err)
+	require.Zero(t, n)
+	dest := filepath.Join(c.roots.rw, "retry")
+	require.NoError(t, os.Mkdir(dest, 0700))
+	require.NoError(t, client.Checkpoint(t.Context(), "stopped", dest, false, false))
+	var ref imageRef
+	require.NoError(t, readRecord(filepath.Join(dest, "runsc", refFile), &ref))
+	require.Equal(t, slot, ref.Slot)
+	require.Equal(t, "G2", ref.Generation)
+	pending, err := restarted.stopping("stopped")
+	require.NoError(t, err)
+	require.False(t, pending)
+	require.NoError(t, restarted.release("stopped"))
+	require.NoError(t, os.RemoveAll(dest))
+	n, err = c.collect()
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 }
