@@ -63,6 +63,7 @@ type Client struct {
 }
 
 type Options struct {
+	catalog               *catalog
 	IncrementalFilestores bool
 	AutomaticCheckpoints  bool
 	LazyDemandOnly        bool
@@ -294,7 +295,7 @@ func validateExtraArgs(args []string) error {
 			return fmt.Errorf("invalid extra_args entry %q: use --name=value (including booleans)", arg)
 		}
 		switch name {
-		case "--checkpoint-mode", "--memory-dirty-tracking", "--filestore-lazy-restore", "--restore-page-prefetch", "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
+		case "--copy-sources", "--checkpoint-mode", "--memory-dirty-tracking", "--filestore-lazy-restore", "--restore-page-prefetch", "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
 			return fmt.Errorf("extra_args cannot override sandboxd-managed flag %s", name)
 		}
 	}
@@ -540,6 +541,9 @@ func (c *Client) Checkpoint(
 			"--filestore-snapshot-dir="+filepath.Join(imageDir, filestoreDirectoryName),
 		)
 	}
+	if c.Options.catalog != nil {
+		return c.publishRetained(ctx, id, imageDir, leaveRunning, args)
+	}
 	args = append(args, "--image-path", imageDir, id)
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
 	// A surviving grandchild may inherit stdout/stderr after the CLI is killed.
@@ -637,7 +641,14 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 			}
 			defer in.close()
 		}
-		if err := in.retain(state.Sandbox.CheckpointPins); err != nil {
+		if store := c.Options.catalog; store != nil {
+			if state.Sandbox.CheckpointPins != "" {
+				return errors.New("retained restore cannot use checkpoint pins")
+			}
+			if err := store.acquire(args.ID, in); err != nil {
+				return err
+			}
+		} else if err := in.retain(state.Sandbox.CheckpointPins); err != nil {
 			return err
 		}
 		files, havePagesFile = in.files, true
@@ -1022,6 +1033,11 @@ func decodeWaitStatus(raw *uint32) (int, error) {
 // Delete delegates to runsc delete because that path is upstream's host-side
 // cleanup boundary and calls Container.Destroy() internally.
 func (c *Client) Delete(ctx context.Context, id string, force bool) error {
+	if store := c.Options.catalog; store != nil {
+		if err := store.beginDelete(id); err != nil {
+			return err
+		}
+	}
 	active, err := c.hasGenerationState(id)
 	if err != nil {
 		return err
@@ -1059,6 +1075,9 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 	}
 	if pending != nil && c.startupWaits.CompareAndDelete(id, pending) {
 		pending.(*rpcClient).Close()
+	}
+	if c.Options.catalog != nil {
+		return c.Options.catalog.release(id)
 	}
 	if active {
 		return c.removeLockedGeneration(id)

@@ -120,7 +120,7 @@ The example assumes trusted immutable images. The private directory is operator-
 
 The adapter supplies the normal OCI bundle, TAP and managed host files. On restore it opens the commit marker, state and page files, then the optional root filestore against one pinned directory, and donates the descriptors to the runtime. Runsc validates the image, tracks the immutable origin and promotes its own incremental head. The published runtime image is under `runsc/`. Transfer the entire checkpoint directory, including daemon-owned files. Restore into a new instance before deleting the source. Deletion means unlinking files, never changing their contents.
 
-Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. Leave `memory_dirty_tracking`, `checkpoint_rw_root` and `checkpoint_ro_root` unset. The automatic policy enables tracking internally. Multiple managed file-backed tmpfs mounts and separate read/write aliases currently require other modes. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
+Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. Leave `memory_dirty_tracking` unset. The automatic policy enables tracking internally. Omit both roots for a single view. Multiple managed file-backed tmpfs mounts require other modes. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
 
 ## Incremental runsc checkpoints
 
@@ -722,7 +722,30 @@ Managed profile Registry transport is operator-owned and keyed by the complete R
 
 Runtime snapshots preserve process credentials during checkpoint and restore. `StartRequest.process_user` configures the target OCI bundle user: fresh starts use it to launch a process, while restore resumes credentials from the runtime snapshot. Callers supply compatible target OCI configuration; runsc validates its User against the checkpoint spec. Omitting the field retains the configured base user. `SandboxStatus.process_user` reports that bundle configuration rather than observing credentials inside the resumed snapshot. Callers own business-identity and shared-storage configuration. See [initial process UID/GID](process-user.md) for fresh-start defaults and filesystem preparation.
 
-### Retained automatic checkpoints
+## Retained automatic checkpoints
+
+For dual-view automatic mode use these settings with a matching runsc supporting `checkpoint --copy-sources`. Set `checkpoint_sync.sync_output = true` on the runtime. Remove the single-view pin option from extra_args.
+
+```toml
+[plugin.runtime.runsc]
+platform = "systrap"
+checkpoint_mode = "auto"
+checkpoint_rw_root = "/shared"
+checkpoint_ro_root = "/read"
+checkpoint_reference_root = "/catalog"
+background_restore = true
+lazy_demand_only = true
+restore_map_unit = 65536
+extra_args = ["--restore-parent-pages=immutable"]
+```
+
+The public request path is under /shared. Use two independent clients for one immutable namespace. Disable access-time updates and use coherent metadata and directory lookups, including link counts. The read client must be genuinely read-only with no background uploads or compaction. A bind alias of a writable client is insufficient. Startup validates both namespace markers and read-only enforcement without creating a data probe. Keep all runtime state, writable layers, local captures, retry receipts, logs and caches on node-local storage. The only shared runtime mutations outside publication and explicit cleanup are small reference transactions on the separate control volume.
+
+Start resolves the input through /read before checking server metadata. The runtime retains original read descriptors. When publishing, sandboxd opens read-only directory descriptors in /shared for the original root and the candidate RAM generations. Runsc matches the actual head, manifest digest and file identities and opens the copy sources relative to those descriptors. Retain both mounts across node daemon restarts and pending retries. Replacing a mount can invalidate saved identities. A missing marker or substituted resource rejects the operation. Unmanaged single-view images cannot be imported through this mode. Drain old instances before switching modes.
+
+If a stopping save loses its reply, retry into an empty public directory on the same node. A completed private image can be relinked without recapturing the stopped sandbox. Keep the node runtime root and control records if a failure occurs. Teardown records deletion intent first. On restart the same node finishes reference release only for a deleting owner with no remaining native runsc state. Other uncertain records are retained for reconciliation.
+
+### Operator lifecycle
 
 For an operator-managed pair of mounts, provision one trusted, durable POSIX control directory on a separate filesystem accessible to every participating node. It must support coherent flock across nodes, atomic rename, file and directory fsync. A private local directory per host is unsafe. Use one control directory per data namespace. Keep the catalog and immutable data directories inaccessible to tenants. Do not clone a live node's runtime identity or restore the control volume separately from the data.
 

@@ -1548,6 +1548,18 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	checkpointDir := ""
 	var err error
 	if startReq.CheckpointInfo != nil {
+		name := startReq.Runtime
+		if name == "" {
+			name = config.RuntimeNameRunsc
+		}
+		if handler, ok := h.serviceHandler.Get(name); ok {
+			if mapper, ok := handler.(interface{ RestoreSource(string) (string, error) }); ok {
+				startReq.CheckpointInfo.CheckpointDir, err = mapper.RestoreSource(startReq.CheckpointInfo.CheckpointDir)
+				if err != nil {
+					return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPCf(errord.ErrInvalidArgument, "restore input: %v", err)
+				}
+			}
+		}
 		checkpointDir, err = validateCheckpointInputDirectory(
 			startReq.CheckpointInfo.CheckpointDir,
 		)

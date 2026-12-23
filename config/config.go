@@ -243,11 +243,12 @@ type RuntimeConfig struct {
 
 // RunscConfig contains options passed to the gVisor runsc adapter.
 type RunscConfig struct {
-	CheckpointRWRoot    string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
-	CheckpointRORoot    string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
-	MemoryDirtyTracking bool   `toml:"memory_dirty_tracking" json:"memoryDirtyTracking"`
-	LazyDemandOnly      bool   `toml:"lazy_demand_only" json:"lazyDemandOnly"`
-	RestoreMapUnit      uint64 `toml:"restore_map_unit" json:"restoreMapUnit"`
+	CheckpointReferenceRoot string `toml:"checkpoint_reference_root" json:"checkpointReferenceRoot"`
+	CheckpointRWRoot        string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
+	CheckpointRORoot        string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
+	MemoryDirtyTracking     bool   `toml:"memory_dirty_tracking" json:"memoryDirtyTracking"`
+	LazyDemandOnly          bool   `toml:"lazy_demand_only" json:"lazyDemandOnly"`
+	RestoreMapUnit          uint64 `toml:"restore_map_unit" json:"restoreMapUnit"`
 
 	// RestoreConcurrency bounds simultaneous restore Start RPCs, including
 	// filesystem preparation. Omitted or zero disables throttling; valid

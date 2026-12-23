@@ -1,0 +1,80 @@
+// Copyright (c) 2026 Ant Group Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package runsc
+
+import (
+	"github.com/stretchr/testify/require"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestRetainedCandidatesAfterHeadAdvance(t *testing.T) {
+	c := testCatalog(t)
+	path := filepath.Join(c.roots.rw, "base")
+	base := publishFixture(t, c, "src", path, "G0")
+	in, err := prepareAutomaticImage(filepath.Join(path, checkpointImageName))
+	require.NoError(t, err)
+	defer in.close()
+	require.NoError(t, c.acquire("child", in))
+	require.NoError(t, os.RemoveAll(path))
+	require.NoError(t, c.release("src"))
+	head := publishFixture(t, c, "child", path, "G1")
+	require.NoError(t, os.RemoveAll(path))
+	var o owner
+	require.NoError(t, readRecord(c.ownerPath("child"), &o))
+	var p copyProvider
+	defer p.close()
+	require.NoError(t, c.candidates(o, &p))
+	require.Len(t, p.files, 2)
+	require.Equal(t, copyCandidate{checkpointPagesName, "G1", head.Digest, head.Pages, head.Pages, 3}, p.Candidates[0])
+	require.Equal(t, copyCandidate{"filestore-0", "G0", base.Digest, *base.Root, *base.Root, 4}, p.Candidates[1])
+	// Replacing an immutable member with a file of the same size must fail.
+	file := filepath.Join(c.hidden(base.Slot), "runsc", "filestore-0")
+	require.NoError(t, os.Remove(file))
+	require.NoError(t, os.WriteFile(file, []byte("xx"), 0600))
+	var bad copyProvider
+	defer bad.close()
+	require.Error(t, c.candidates(o, &bad))
+}
+
+func TestRetainedRecoveryFencesDelete(t *testing.T) {
+	c := testCatalog(t)
+	root, err := os.MkdirTemp("/dev/shm", "runtime-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(root) })
+	require.NoError(t, c.attach(root, root))
+	client := Client{RootDir: root}
+	dest := filepath.Join(c.roots.rw, "src")
+	_ = publishFixture(t, c, "id", dest, "G0")
+	require.NoError(t, os.RemoveAll(dest))
+	require.NoError(t, os.WriteFile(client.stateFilePath("id"), []byte("{}"), 0600))
+	require.NoError(t, c.beginDelete("id"))
+	_, _, err = c.reserve("id", false)
+	require.Error(t, err)
+	restart := *c
+	restart.node = ""
+	require.NoError(t, restart.attach(root, root))
+	require.FileExists(t, c.ownerPath("id"))
+	require.NoError(t, os.Remove(client.stateFilePath("id")))
+	require.NoError(t, restart.attach(root, root))
+	require.NoFileExists(t, c.ownerPath("id"))
+	n, err := c.collect()
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+}
+
+func TestRetainedPaths(t *testing.T) {
+	store := testCatalog(t)
+	h := Handler{runsc: &Client{Options: Options{catalog: store}}}
+	for _, path := range []string{store.roots.rw, store.control, store.store(), filepath.Join(store.store(), "reserved"), t.TempDir()} {
+		require.Error(t, h.ValidateCheckpointOutput(path))
+		_, err := h.RestoreSource(path)
+		require.Error(t, err)
+	}
+	require.NoError(t, h.ValidateCheckpointOutput(filepath.Join(store.roots.rw, "output")))
+	_, err := retainedMounts(store.roots.rw, store.roots.ro, store.control, []string{"--checkpoint-pin-dir=/tmp/pin"})
+	require.Error(t, err)
+	require.Error(t, validateExtraArgs([]string{"--copy-sources={}"}))
+}

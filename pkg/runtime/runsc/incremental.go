@@ -394,6 +394,11 @@ func (r *Handler) CheckpointState(id string) (bool, bool, error) {
 	}
 	active, err := c.hasGenerationState(id)
 	if !active && err == nil && c.Options.AutomaticCheckpoints {
+		if store := c.Options.catalog; store != nil {
+			if stop, err := store.stopping(id); stop || err != nil {
+				return false, stop, err
+			}
+		}
 		// The runtime owns replay. A stopping intent must survive runtime
 		// exit and block deletion until the caller retries the checkpoint.
 		state, err := c.loadState(id)
@@ -846,10 +851,10 @@ func (r *Handler) waitStopped(ctx context.Context, id string) error {
 }
 
 func checkRunscIncrementalFlags(ctx context.Context, bin string, incremental, tracking, demand, unit bool) error {
-	return probeRunscFlags(ctx, bin, incremental, tracking, demand, unit, false)
+	return probeRunscFlags(ctx, bin, incremental, tracking, demand, unit, false, false)
 }
 
-func probeRunscFlags(ctx context.Context, bin string, incremental, tracking, demand, unit, automatic bool) error {
+func probeRunscFlags(ctx context.Context, bin string, incremental, tracking, demand, unit, automatic, retained bool) error {
 	if !incremental && !tracking && !demand && !unit && !automatic {
 		return nil
 	}
@@ -879,7 +884,7 @@ func probeRunscFlags(ctx context.Context, bin string, incremental, tracking, dem
 		{incremental, "filestore-lazy-restore"}, {incremental, "filestore-extent-snapshot"}, {incremental, "resume-publish"},
 		{incremental, "skip-filestore-pages"}, {incremental, "filestore-snapshot-dir"}, {incremental, "filestore-adopt-dir"},
 		{tracking, "memory-dirty-tracking"}, {tracking, "memory-generation"}, {tracking, "memory-parent"},
-		{automatic, "checkpoint-mode"}, {demand, "restore-page-prefetch"}, {unit, "restore-map-unit"},
+		{automatic, "checkpoint-mode"}, {retained, "copy-sources"}, {demand, "restore-page-prefetch"}, {unit, "restore-map-unit"},
 	} {
 		if check.enabled && !flags["-"+check.name] && !flags["--"+check.name] {
 			return fmt.Errorf("runsc %s lacks required --%s", bin, check.name)

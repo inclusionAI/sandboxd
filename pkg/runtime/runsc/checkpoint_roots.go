@@ -38,7 +38,7 @@ func mapRoot(path, from, to string) (string, error) {
 	return path, nil
 }
 
-func newCheckpointRoots(rw, ro string) (checkpointRoots, error) {
+func checkpointRootPaths(rw, ro string) (checkpointRoots, error) {
 	var roots checkpointRoots
 	if rw == "" && ro == "" {
 		return roots, nil
@@ -52,6 +52,14 @@ func newCheckpointRoots(rw, ro string) (checkpointRoots, error) {
 		return roots, errors.New("checkpoint_rw_root and checkpoint_ro_root must be disjoint")
 	}
 	roots.rw, roots.ro = rw, ro
+	return roots, nil
+}
+
+func newCheckpointRoots(rw, ro string) (checkpointRoots, error) {
+	roots, err := checkpointRootPaths(rw, ro)
+	if err != nil || roots.rw == "" {
+		return roots, err
+	}
 	if err := roots.probe(); err != nil {
 		return checkpointRoots{}, fmt.Errorf("verify runsc checkpoint roots %q and %q: %w", rw, ro, err)
 	}

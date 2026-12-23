@@ -60,8 +60,9 @@ type owner struct {
 	Origin, Head *imageRef
 	// A writer can lose the CLI response after the Sentry promoted its head.
 	// Keep every uncertain generation until a later successful commit or delete.
-	Writing []string
-	Stop    string
+	Writing  []string
+	Stop     string
+	Deleting bool
 }
 
 func validKey(s string) bool {
@@ -342,6 +343,9 @@ func (c *catalog) reserve(id string, stop bool) (owner, string, error) {
 	var previous owner
 	var slot string
 	err := c.transact(id, func(o *owner) error {
+		if o.Deleting {
+			return errors.New("checkpoint owner is being deleted")
+		}
 		previous = *o
 		if o.Stop != "" {
 			if !stop {

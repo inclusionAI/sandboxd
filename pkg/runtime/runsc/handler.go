@@ -95,10 +95,19 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if rc.MemoryDirtyTracking && !incremental {
 		return nil, errors.New("memory_dirty_tracking requires incremental checkpoints")
 	}
-	if !incremental && (rc.CheckpointRWRoot != "" || rc.CheckpointRORoot != "") {
-		return nil, errors.New("checkpoint roots require incremental checkpoints")
+	var store *catalog
+	var roots checkpointRoots
+	hasRoots := rc.CheckpointRWRoot != "" || rc.CheckpointRORoot != ""
+	if rc.CheckpointReferenceRoot != "" && (!automatic || !hasRoots) {
+		return nil, errors.New("checkpoint_reference_root requires automatic checkpoints with two roots")
 	}
-	roots, err := newCheckpointRoots(rc.CheckpointRWRoot, rc.CheckpointRORoot)
+	if automatic && hasRoots {
+		store, err = retainedMounts(rc.CheckpointRWRoot, rc.CheckpointRORoot, rc.CheckpointReferenceRoot, rc.ExtraArgs)
+	} else if incremental {
+		roots, err = newCheckpointRoots(rc.CheckpointRWRoot, rc.CheckpointRORoot)
+	} else if hasRoots {
+		return nil, errors.New("checkpoint roots require incremental or retained automatic checkpoints")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +118,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		return nil, err
 	}
 	if automatic {
-		if err := probeRunscFlags(context.Background(), bin, false, false, false, false, true); err != nil {
+		if err := probeRunscFlags(context.Background(), bin, false, false, false, false, true, store != nil); err != nil {
 			return nil, err
 		}
 	}
@@ -124,6 +133,11 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	runscRoot := filepath.Join(root, config.RuntimeNameRunsc)
 	if err := os.MkdirAll(runscRoot, 0711); err != nil {
 		return nil, err
+	}
+	if store != nil {
+		if err := store.attach(runscRoot, filestoreDir); err != nil {
+			return nil, err
+		}
 	}
 	runscLogDir := filepath.Join(filepath.Dir(filepath.Dir(root)), "logs", config.RuntimeNameRunsc)
 	if err := os.MkdirAll(runscLogDir, 0755); err != nil {
@@ -150,6 +164,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 			AutomaticCheckpoints:  automatic,
 			MemoryDirtyTracking:   rc.MemoryDirtyTracking,
 			checkpointRoots:       roots,
+			catalog:               store,
 			LazyDemandOnly:        rc.LazyDemandOnly,
 			RestoreMapUnit:        rc.RestoreMapUnit,
 		}),
@@ -276,6 +291,9 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 	}
 	if c, ok := r.runsc.(*Client); ok && c.Options.AutomaticCheckpoints {
 		// Complete the daemon-owned inputs before a stopping capture.
+		if err := r.ValidateCheckpointOutput(config.Directory); err != nil {
+			return err
+		}
 		if err := writeCheckpointHosts(bundle, config.Directory); err != nil {
 			return err
 		}
@@ -333,7 +351,11 @@ func (r *Handler) Restore(
 		return err
 	}
 	if client, ok := r.runsc.(*Client); ok {
-		config.CheckpointDir, err = client.Options.checkpointRoots.restoreDir(config.CheckpointDir)
+		if client.Options.catalog != nil {
+			config.CheckpointDir, err = r.RestoreSource(config.CheckpointDir)
+		} else {
+			config.CheckpointDir, err = client.Options.checkpointRoots.restoreDir(config.CheckpointDir)
+		}
 		if err != nil {
 			return err
 		}

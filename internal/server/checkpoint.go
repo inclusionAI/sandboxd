@@ -125,6 +125,11 @@ func (h *sandboxService) Checkpoint(
 	if !retry && current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "sandbox %s is not running", request.ID)
 	}
+	if guard, ok := handler.(interface{ ValidateCheckpointOutput(string) error }); ok {
+		if err := guard.ValidateCheckpointOutput(request.CheckpointDir); err != nil {
+			return nil, errord.ToGRPCf(errord.ErrInvalidArgument, "checkpoint output: %v", err)
+		}
+	}
 	directory, err := prepareCheckpointOutputDirectory(request.CheckpointDir)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
