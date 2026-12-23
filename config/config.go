@@ -19,6 +19,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -69,13 +70,13 @@ type PluginConfig struct {
 
 	XPUConfig `toml:"xpu" json:"xpu"`
 
-	DinD                 *DinDConfig `toml:"dind" json:"dind,omitempty"`
-	ImageManagerConfig   `toml:"image" json:"image"`
-	ManagedRuntimeConfig `toml:"managed_runtime" json:"managedRuntime"`
+	DinD               *DinDConfig `toml:"dind" json:"dind,omitempty"`
+	ImageManagerConfig `toml:"image" json:"image"`
 }
 
 // DinDConfig grants image access without selecting a sandbox rootfs.
 type DinDConfig struct {
+	Root string `toml:"root" json:"root,omitempty"`
 	// ToolsDir, when set, is a deployment-owned directory mounted read-only at /__dind.
 	ToolsDir                string        `toml:"tools_dir" json:"toolsDir,omitempty"`
 	AllowedTenants          []string      `toml:"allowed_tenants" json:"allowedTenants"`
@@ -85,46 +86,39 @@ type DinDConfig struct {
 	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError"`
 }
 
-// ManagedRuntimeConfig is deployment-owned. Guests select a profile name only.
-type ManagedRuntimeConfig struct {
-	ManagedRuntimeRoot     string                           `toml:"root" json:"root"`
-	ManagedRuntimeProfiles map[string]ManagedRuntimeProfile `toml:"profiles" json:"profiles"`
+// DinDStateRoot remains available to recovery when new pulls are disabled.
+func (c *Config) DinDStateRoot() string {
+	if c.DinD != nil && c.DinD.Root != "" {
+		return c.DinD.Root
+	}
+	if c.RootDir == "" {
+		return ""
+	}
+	return filepath.Join(c.RootDir, "dind")
 }
 
-type ManagedRuntimeProfile struct {
-	// Set only by [plugin.dind]. Keep the mount layout in the checkpoint fingerprint.
-	ToolsDir         string `toml:"-" json:"toolsDir,omitempty"`
-	ToolsDigest      string `toml:"-" json:"toolsDigest,omitempty"`
-	DinD             bool   `toml:"dind" json:"dind,omitempty"`
-	Image            string `toml:"image" json:"image"`
-	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
-	Registry         string `toml:"registry" json:"registry"`
-	RepositoryPrefix string `toml:"repository_prefix" json:"repositoryPrefix"`
-	RegistryAuthFile string `toml:"registry_auth_file" json:"registryAuthFile"`
-	// SourceRegistryAuthFiles maps exact source Registry authorities to dedicated pull credential files.
-	SourceRegistryAuthFiles map[string]string `toml:"source_registry_auth_files" json:"sourceRegistryAuthFiles,omitempty"`
-	RegistryInsecure        bool              `toml:"registry_insecure" json:"registryInsecure"`
-	BuildkitEndpoint        string            `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
-	ProviderURL             string            `toml:"provider_url" json:"providerURL"`
-	AllowedTenants          []string          `toml:"allowed_tenants" json:"allowedTenants"`
-	WritableMB              int               `toml:"writable_mb" json:"writableMB"`
-	MinimumRootMB           int               `toml:"minimum_root_mb" json:"minimumRootMB"`
-	// PullTimeout applies separately to DinD metadata and snapshot requests.
-	PullTimeout             time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout,omitempty"`
-	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError,omitempty"`
+// GuestPullsEnabled controls new guest access independently of collection recovery.
+func (d *DinDConfig) GuestPullsEnabled() bool {
+	if d == nil {
+		return false
+	}
+	for _, tenant := range d.AllowedTenants {
+		if tenant != "" {
+			return true
+		}
+	}
+	return false
 }
 
-// MinimumStorageMB includes the private image upper and a usable root layer.
-// Operators advertise this same floor to the scheduler through node labels.
-func (p ManagedRuntimeProfile) MinimumStorageMB() (uint64, error) {
-	root := p.MinimumRootMB
-	if root == 0 {
-		root = 4096
+func (d *DinDConfig) RegistrySchemes() map[string]string {
+	if d == nil || d.Registry == "" {
+		return nil
 	}
-	if p.WritableMB < 1 || root < 1 || uint64(root) > math.MaxUint64/(1<<20) || uint64(p.WritableMB) > math.MaxUint64/(1<<20)-uint64(root) {
-		return 0, fmt.Errorf("invalid managed runtime storage geometry")
+	scheme := "https"
+	if d.RegistryInsecure {
+		scheme = "http"
 	}
-	return uint64(p.WritableMB) + uint64(root), nil
+	return map[string]string{d.Registry: scheme}
 }
 
 // XPUConfig contains optional vendor accelerator providers.
@@ -145,8 +139,8 @@ type ImageManagerConfig struct {
 
 	// OCIZeroRefTTL controls time-based GC of unreferenced OCI layers and lowerdirs.
 	// Empty uses 30m; zero disables TTL GC without disabling disk-pressure GC.
-	OCIZeroRefTTL     string `toml:"oci_zero_ref_ttl" json:"ociZeroRefTTL"`
-	ManagementSocket  string `toml:"management_socket" json:"managementSocket"`
+	OCIZeroRefTTL string `toml:"oci_zero_ref_ttl" json:"ociZeroRefTTL"`
+
 	ChunkDBSize       string `toml:"chunk_db_size" json:"chunkDbSize"`
 	ImageManagerRoot  string `toml:"root" json:"root"`
 	DistillFsBin      string `toml:"distill_fs_bin" json:"distillFsBin"`

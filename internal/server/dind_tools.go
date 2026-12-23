@@ -35,10 +35,10 @@ func verifyDinDTools(dir, stateRoot string) (string, error) {
 	}
 	state, err := util.CanonicalProspectivePath(stateRoot)
 	if err != nil {
-		return "", fmt.Errorf("resolve managed runtime root: %w", err)
+		return "", fmt.Errorf("resolve DinD state root: %w", err)
 	}
 	if mountDestinationsOwn([]string{tools}, state) || mountDestinationsOwn([]string{state}, tools) {
-		return "", fmt.Errorf("DinD tools directory must not overlap the managed runtime root")
+		return "", fmt.Errorf("DinD tools directory must not overlap the DinD state root")
 	}
 
 	// Reconstruct the fixed manifest from the files that will be mounted.

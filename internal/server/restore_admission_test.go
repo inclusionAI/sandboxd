@@ -45,9 +45,9 @@ func TestRestoreAdmissionQueueDoesNotReserveIDOrPrepareFilesystem(t *testing.T) 
 	s.config.RuntimeConfig.Runsc.RestoreConcurrency = 1
 	s.config.RuntimeConfig.FilestoreDir = t.TempDir()
 	s.volumeMgr = volumemanager.NewModule(s.config.RuntimeConfig.FilestoreDir, "", false, 1)
-	s.config.ManagedRuntimeRoot = t.TempDir()
+	s.config.RootDir = t.TempDir()
 	s.config.DinD = &config.DinDConfig{AllowedTenants: []string{"allowed"}}
-	configureDinD(&s.config)
+
 	release, err := s.acquireRestoreAdmission(context.Background(), config.RuntimeNameRunsc, "/held")
 	require.NoError(t, err)
 	defer release()
@@ -79,7 +79,7 @@ func TestRestoreAdmissionQueueDoesNotReserveIDOrPrepareFilesystem(t *testing.T) 
 		t.Fatal("cancelled restore did not leave the admission queue")
 	}
 	require.Empty(t, handler.restores)
-	require.NoDirExists(t, filepath.Join(s.config.ManagedRuntimeRoot, "collections"))
+	require.NoDirExists(t, filepath.Join(s.config.DinDStateRoot(), "collections"))
 }
 
 func TestRestoreAdmissionOmittedOrZeroDoesNotLimit(t *testing.T) {

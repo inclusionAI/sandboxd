@@ -1,0 +1,180 @@
+//go:build linux && networkacl_integration
+
+// Copyright (c) 2026 Ant Group Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package server
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
+	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/inclusionAI/sandboxd/pkg/sandbox"
+	"github.com/inclusionAI/sandboxd/pkg/store"
+	"github.com/inclusionAI/sandboxd/pkg/volumemanager"
+	"github.com/stretchr/testify/require"
+)
+
+type failedDinDDelete struct {
+	*aclStartHandler
+	deletes    int
+	failDelete bool
+	states     []*svc.State
+	listErr    error
+}
+
+func (h *failedDinDDelete) List(context.Context) ([]*svc.State, error) { return h.states, h.listErr }
+
+func (h *failedDinDDelete) Delete(ctx context.Context, id string) error {
+	h.deletes++
+	if h.failDelete && h.deletes == 1 {
+		return errors.New("runtime still live")
+	}
+	return h.FakeRuntimeHandler.Delete(ctx, id)
+}
+
+func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "leases.db"))
+	require.NoError(t, err)
+	defer db.Close()
+	iface, err := networkmanager.NewInterfaceManager(db, "10.251.0.1/16", 1, 1, config.NatBackendIptables)
+	require.NoError(t, err)
+	defer iface.ShutDown()
+	for _, failure := range []string{"launch", "commit", "commit-live", "metadata", "dnat-clean", "dnat", "restart-absent", "restart-running", "restart-unknown", "published"} {
+		t.Run(failure, func(t *testing.T) {
+			id := "sbox-dind-rollback"
+			handler := &failedDinDDelete{aclStartHandler: &aclStartHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler(), started: make(chan aclStartCall, 1)}}
+			s := newTestService(t, map[string]svc.Handler{"runsc": handler})
+			handler.root = s.config.RootDir
+			s.config.DisableCgroup = true
+			s.config.RuntimeConfig.FilestoreDir = t.TempDir()
+			s.volumeMgr = volumemanager.NewModule(s.config.RuntimeConfig.FilestoreDir, "", false, 1)
+			s.config.DinD = &config.DinDConfig{AllowedTenants: []string{"test"}}
+			s.interfaceMgr = iface
+			s.networkMgr = newNetworkManager(iface, config.NatBackendIptables, false)
+			s.imageMod, err = imagemanager.NewModule(imagemanager.Config{Root: t.TempDir(), ManagedPulls: true, DisableCgroup: true, OSSTemplate: "../../configs/oss.json", NydusTemplate: "../../configs/registry.json", OSSAuthsPath: "../../configs/oss_auths.json", RegistryAuthsPath: "../../configs/registry_auths.json"})
+			require.NoError(t, err)
+			defer s.imageMod.Stop()
+			images := newFSTestImageService()
+			var stateStore store.DbStore = db
+			if strings.HasPrefix(failure, "commit") {
+				// MockStore rejects filesystem state containing this sentinel.
+				id = "sbox-failed-commit"
+				stateStore = store.NewMockStore()
+			}
+			s.fsMgr = newFSManager(images, stateStore)
+			req := fsTestStartRequest(id)
+			req.Runtime = "runsc"
+			req.Labels = map[string]string{"adx.tenant_id": "test"}
+			req.ExtraConfig = `{"dind":true,"dockerStorageMB":1}`
+			req.WritableLayerLimitBytes = 8 << 20
+			restart := strings.HasPrefix(failure, "restart-")
+			handler.failDelete = restart || failure == "dnat" || failure == "commit-live"
+			if restart || strings.HasPrefix(failure, "dnat") {
+				req.Ports = []string{"invalid"}
+			}
+			result := make(chan error, 1)
+			go func() { _, err := s.Start(t.Context(), req); result <- err }()
+			bundle := filepath.Join(s.config.RootDir, "containers", id)
+			meta := filepath.Join(bundle, config.SandboxMetaFile)
+			select {
+			case call := <-handler.started:
+				// The fake wrote the real annotations. Nothing is published yet.
+				require.NoFileExists(t, meta)
+				require.NoDirExists(t, s.ownerDirectory(id))
+				require.NotContains(t, s.fsMgr.sandboxState, id)
+				pins, err := os.ReadDir(filepath.Join(s.config.DinDStateRoot(), "pending"))
+				require.NoError(t, err)
+				require.Len(t, pins, 1)
+				if failure == "metadata" {
+					require.NoError(t, os.Mkdir(meta, 0700))
+				}
+				if failure == "launch" {
+					call.finish <- errors.New("launch failed")
+				} else {
+					call.finish <- nil
+				}
+			case err := <-result:
+				t.Fatalf("Start returned before runtime launch: %v", err)
+			}
+			err = <-result
+			switch failure {
+			case "published":
+				require.NoError(t, err)
+				require.Zero(t, handler.deletes)
+			case "launch":
+				require.ErrorContains(t, err, "launch failed")
+				require.Zero(t, handler.deletes)
+			case "commit", "commit-live":
+				require.ErrorContains(t, err, "persist filesystem state")
+				require.Equal(t, 1, handler.deletes)
+			case "metadata":
+				require.ErrorContains(t, err, "save sandbox metadata")
+				require.Equal(t, 1, handler.deletes)
+			default:
+				require.Error(t, err)
+				require.Equal(t, 1, handler.deletes)
+			}
+			if handler.failDelete || failure == "published" {
+				require.FileExists(t, meta)
+				require.FileExists(t, filepath.Join(bundle, config.SandboxSpecFile))
+				require.Contains(t, s.fsMgr.sandboxState, id)
+				attempt, err := s.sandboxManager.Get(id)
+				require.NoError(t, err)
+				path, err := s.dindOwnerPin(t.Context(), id, attempt.Metadata)
+				require.NoError(t, err)
+				require.FileExists(t, path)
+				require.Zero(t, images.umountCalls("registry.example/rootfs:latest"))
+				require.Zero(t, images.umountCalls("registry.example/data:latest"))
+				if restart {
+					s.sandboxManager.Stop()
+					switch failure {
+					case "restart-running":
+						handler.states = []*svc.State{{ID: id, Status: svc.SandboxStatusRunning}}
+					case "restart-unknown":
+						handler.listErr = errors.New("runsc inventory unavailable")
+					}
+					s.sandboxManager, err = sandbox.NewManager(s.config.RootDir, s.serviceHandler, make(chan bool, 10), nil, 1000)
+					require.NoError(t, err)
+					defer s.sandboxManager.Stop()
+					s.fsMgr = newFSManager(images, stateStore)
+					require.NoError(t, s.fsMgr.Restore(func(key string) bool { return key == id }))
+					require.NoError(t, s.recoverDinDCollections(t.Context()))
+					active, retained, err := s.initialACLBindings()
+					require.NoError(t, err)
+					require.True(t, len(active) != 0 || retained[id])
+					require.Equal(t, 1, handler.deletes)
+					require.FileExists(t, path)
+				}
+				_, err = s.Delete(t.Context(), &runtime.DeleteRequest{ID: id, Timeout: 5})
+				require.NoError(t, err)
+				collected, err := s.collectDinDCollection(t.Context(), attempt.Metadata.DindCollectionID)
+				require.NoError(t, err)
+				require.True(t, collected)
+			}
+			require.NoFileExists(t, meta)
+			require.NoDirExists(t, s.ownerDirectory(id))
+			require.NotContains(t, s.fsMgr.sandboxState, id)
+			_, err = s.sandboxManager.ReserveID(id)
+			require.NoError(t, err)
+			s.sandboxManager.ReleaseID(id)
+			for _, ref := range []string{"registry.example/rootfs:latest", "registry.example/data:latest"} {
+				expectedMounts := 1
+				if restart {
+					expectedMounts++ // Restore reattaches the existing mount.
+				}
+				require.Equal(t, expectedMounts, images.mountCalls(ref))
+				require.Equal(t, 1, images.umountCalls(ref))
+			}
+		})
+	}
+}

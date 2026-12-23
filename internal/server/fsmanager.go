@@ -177,6 +177,12 @@ func (m *fsManager) Prepare(ctx context.Context, request *runtime.StartRequest) 
 }
 
 func (m *fsManager) Commit(sandboxID string, prepared *preparedFS) error {
+	return m.commit(sandboxID, prepared, false)
+}
+
+// A runtime that survived rollback still needs an in-memory owner for
+// Delete to release, even if the state store remains unavailable.
+func (m *fsManager) commit(sandboxID string, prepared *preparedFS, retainOnError bool) error {
 	if sandboxID == "" || prepared == nil {
 		return fmt.Errorf("sandbox filesystem commit requires an ID and prepared state")
 	}
@@ -202,6 +208,9 @@ func (m *fsManager) Commit(sandboxID string, prepared *preparedFS) error {
 	m.sandboxState[sandboxID] = state
 	m.mu.Unlock()
 	if err := m.persistCurrentState(); err != nil {
+		if retainOnError {
+			return fmt.Errorf("persist retained filesystem state for sandbox %s: %w", sandboxID, err)
+		}
 		m.mu.Lock()
 		delete(m.sandboxRootfs, sandboxID)
 		delete(m.sandboxS3Mount, sandboxID)

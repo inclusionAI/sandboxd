@@ -37,10 +37,10 @@ func TestV010WireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(wire)
-	// Additive HostPath creation on Mount (4, 5) and RuntimeInfo (7).
+	// SandboxMetadata field 9 stores the private DinD collection ID.
 	// RuntimeInfo field 5 remains reserved after reverting OCI mount reporting.
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "b8d120b1497ba30f90818290b0d52537e9dd87cd5651da5da8fcc531bd2074dd"
+	const want = "ba65951a580b203a1e189f28a88168fa2696bac160a9f2886a0f4f504dc79b5b"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}

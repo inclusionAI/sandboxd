@@ -35,16 +35,16 @@ func TestDinDToolsRestoreIdentity(t *testing.T) {
 	h := &sandboxService{}
 	h.config.RootDir = t.TempDir()
 	h.config.DinD = &config.DinDConfig{ToolsDir: dir, AllowedTenants: []string{"trusted"}}
-	configureDinD(&h.config)
-	admit := func(cp string) (*managedRecord, error) {
-		return h.configureManagedRuntime(&runtime.StartRequest{
+
+	admit := func(cp string) (*dindRecord, error) {
+		return h.configureDinDRequest(&runtime.StartRequest{
 			Runtime: "runsc", WritableLayerLimitBytes: 8 << 30, ExtraConfig: `{"dind":true,"dockerStorageMB":4096}`, Labels: map[string]string{"adx.tenant_id": "trusted"},
 		}, cp)
 	}
 	writeDinDTestTools(t, dir, "bridge A")
 	original, err := admit("")
 	require.NoError(t, err)
-	data := fmt.Sprintf(`{"version":1,"images":{},"tenant_id":"trusted","profile":"@dind","profile_digest":%q}`, original.ProfileDigest)
+	data := fmt.Sprintf(`{"version":2,"images":{},"tenant_id":"trusted","layout_digest":%q}`, original.LayoutDigest)
 	require.NoError(t, os.WriteFile(filepath.Join(checkpoint, extraImagesFile), []byte(data), 0600))
 
 	bridge := filepath.Join(dir, "akernel-image-bridge")
@@ -56,15 +56,15 @@ func TestDinDToolsRestoreIdentity(t *testing.T) {
 	writeDinDTestTools(t, dir, "bridge B")
 	other, err := admit(checkpoint)
 	require.NoError(t, err)
-	require.NotEqual(t, original.ProfileDigest, other.ProfileDigest)
-	_, err = h.prepareManagedRuntime(t.Context(), other, checkpoint)
+	require.NotEqual(t, original.LayoutDigest, other.LayoutDigest)
+	_, err = h.prepareDinDCollection(t.Context(), other, checkpoint)
 	require.ErrorContains(t, err, "invalid extra image metadata")
-	require.NoDirExists(t, h.config.ManagedRuntimeRoot)
+	require.NoDirExists(t, h.config.DinDStateRoot())
 
 	writeDinDTestTools(t, dir, "bridge A")
 	same, err := admit(checkpoint)
 	require.NoError(t, err)
-	require.Equal(t, original.ProfileDigest, same.ProfileDigest)
+	require.Equal(t, original.LayoutDigest, same.LayoutDigest)
 	require.NoError(t, os.Rename(bridge, bridge+".moved"))
 	_, err = admit(checkpoint)
 	require.ErrorIs(t, err, os.ErrNotExist)
@@ -92,7 +92,7 @@ func TestDinDStorage(t *testing.T) {
 	h := &sandboxService{}
 	h.config.RootDir = t.TempDir()
 	h.config.DinD = &config.DinDConfig{AllowedTenants: []string{"trusted"}}
-	configureDinD(&h.config)
+
 	request := func(extra string) *runtime.StartRequest {
 		return &runtime.StartRequest{
 			Runtime: "runsc", WritableLayerLimitBytes: 56 << 30,
@@ -102,21 +102,20 @@ func TestDinDStorage(t *testing.T) {
 
 	const extra = `{"dind":true,"dockerStorageMB":49152,"custom":9007199254740993,"fileBackedTmpfsMounts":[{"target":"/data","sizeMB":512}]}`
 	req := request(extra)
-	record, err := h.configureManagedRuntime(req, "")
+	record, err := h.configureDinDRequest(req, "")
 	require.NoError(t, err)
 	require.Equal(t, uint64(56<<30), req.WritableLayerLimitBytes)
 	require.Contains(t, req.ExtraConfig, `"custom":9007199254740993`)
 	require.JSONEq(t, `{"dind":true,"dockerStorageMB":49152,"custom":9007199254740993,"fileBackedTmpfsMounts":[{"target":"/data","sizeMB":512},{"target":"/var/lib/akernel-image-snapshots","sizeMB":49152}]}`, req.ExtraConfig)
-	require.Zero(t, h.config.ManagedRuntimeProfiles[dindCollection].WritableMB)
 
 	checkpoint := t.TempDir()
 	other := request(strings.Replace(extra, "49152", "32768", 1))
-	changed, err := h.configureManagedRuntime(other, checkpoint)
+	changed, err := h.configureDinDRequest(other, checkpoint)
 	require.NoError(t, err)
-	require.NotEqual(t, record.ProfileDigest, changed.ProfileDigest)
-	data := fmt.Sprintf(`{"version":1,"images":{},"tenant_id":"trusted","profile":"@dind","profile_digest":%q}`, record.ProfileDigest)
+	require.NotEqual(t, record.LayoutDigest, changed.LayoutDigest)
+	data := fmt.Sprintf(`{"version":2,"images":{},"tenant_id":"trusted","layout_digest":%q}`, record.LayoutDigest)
 	require.NoError(t, os.WriteFile(filepath.Join(checkpoint, extraImagesFile), []byte(data), 0600))
-	_, err = h.prepareManagedRuntime(t.Context(), changed, checkpoint)
+	_, err = h.prepareDinDCollection(t.Context(), changed, checkpoint)
 	require.ErrorContains(t, err, "invalid extra image metadata")
 
 	for _, invalid := range []string{
@@ -127,7 +126,7 @@ func TestDinDStorage(t *testing.T) {
 		`{"dind":true,"dockerStorageMB":17592186044416}`,
 		`{"dind":true,"dockerStorageMB":1024,"fileBackedTmpfsMounts":{}}`,
 	} {
-		_, err := h.configureManagedRuntime(request(invalid), "")
+		_, err := h.configureDinDRequest(request(invalid), "")
 		require.Error(t, err, invalid)
 	}
 }

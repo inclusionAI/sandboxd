@@ -51,8 +51,7 @@ func syncDirectory(path string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
-// Lock serializes retirement, reference changes, and the node broker's image
-// operations. The broker uses flock(LOCK_EX) on this same regular file.
+// Lock serializes collection retirement, reference changes and checkpoint capture.
 func (s Store) Lock(ctx context.Context, id string, allowRetired bool) (*os.File, error) {
 	return s.lock(ctx, id, allowRetired, unix.LOCK_EX)
 }

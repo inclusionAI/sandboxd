@@ -482,6 +482,8 @@ message SandboxMetadata {
   string stderr = 7;
   // MetricLabels contains sandbox metadata intended for metric dimensions.
   map<string, string> metric_labels = 8;
+  // Internal collection for this DinD sandbox attempt.
+  string dind_collection_id = 9;
 }
 
 // SandboxMetadataList contains persisted sandbox metadata entries.
