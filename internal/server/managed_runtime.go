@@ -60,6 +60,7 @@ type extraImages struct {
 
 // This internal collection key cannot be selected via managedRuntimeProfile.
 const dindCollection = "@dind"
+const dindToolsTarget = "/__dind"
 
 func (r managedRecord) guestDir(root string) string {
 	if r.Profile == dindCollection {
@@ -82,19 +83,13 @@ func configureDinD(cfg *config.Config) {
 		cfg.ManagedRuntimeProfiles = make(map[string]config.ManagedRuntimeProfile)
 	}
 	cfg.ManagedRuntimeProfiles[dindCollection] = config.ManagedRuntimeProfile{
-		DinD: true, AllowedTenants: d.AllowedTenants, Registry: d.Registry,
+		DinD: true, ToolsDir: d.ToolsDir, AllowedTenants: d.AllowedTenants, Registry: d.Registry,
 		RegistryInsecure: d.RegistryInsecure, PullTimeout: d.PullTimeout,
 		OCIFallbackOnNydusError: d.OCIFallbackOnNydusError,
 	}
 }
 
-func managedProfileSelection(request *runtime.StartRequest) (string, error) {
-	var extra map[string]json.RawMessage
-	if request.ExtraConfig != "" {
-		if err := json.Unmarshal([]byte(request.ExtraConfig), &extra); err != nil {
-			return "", err
-		}
-	}
+func managedProfileSelection(extra map[string]json.RawMessage) (string, error) {
 	selected, ok := extra[managedProfileKey]
 	switch string(extra["dind"]) {
 	case "true":
@@ -105,6 +100,9 @@ func managedProfileSelection(request *runtime.StartRequest) (string, error) {
 	case "", "false":
 	default:
 		return "", fmt.Errorf("dind must be a boolean")
+	}
+	if _, present := extra["dockerStorageMB"]; present {
+		return "", fmt.Errorf("dockerStorageMB requires dind=true: %w", errord.ErrInvalidArgument)
 	}
 	if !ok {
 		return "", nil
@@ -250,10 +248,51 @@ func applyManagedTool(request *runtime.StartRequest, profileName string, profile
 	return nil
 }
 
+// applyDinDStorage translates the standalone Docker quota to the same
+// anonymous filestore layout used by managed tools. The caller supplies
+// the combined hard limit. Runsc's mount preparation deducts each mount once.
+func applyDinDStorage(request *runtime.StartRequest, extra map[string]json.RawMessage, profile *config.ManagedRuntimeProfile) error {
+	if err := json.Unmarshal(extra["dockerStorageMB"], &profile.WritableMB); err != nil || profile.WritableMB <= 0 {
+		return fmt.Errorf("dind requires dockerStorageMB to be a positive integer in MiB: %w", errord.ErrInvalidArgument)
+	}
+	limit := max(request.WritableLayerLimitBytes, request.GetRootfs().GetWritableLayerSizeBytes())
+	if limit == 0 || uint64(profile.WritableMB) > (limit-1)>>20 {
+		return fmt.Errorf("dockerStorageMB must leave writable storage for the root filesystem: %w", errord.ErrInvalidArgument)
+	}
+
+	var mounts []json.RawMessage
+	for key, raw := range extra {
+		if !strings.EqualFold(key, "fileBackedTmpfsMounts") {
+			continue
+		}
+		if key != "fileBackedTmpfsMounts" || json.Unmarshal(raw, &mounts) != nil {
+			return fmt.Errorf("invalid fileBackedTmpfsMounts: %w", errord.ErrInvalidArgument)
+		}
+	}
+	mount := json.RawMessage(fmt.Sprintf(`{"target":"/var/lib/akernel-image-snapshots","sizeMB":%d}`, profile.WritableMB))
+	data, err := json.Marshal(append(mounts, mount))
+	if err != nil {
+		return err
+	}
+	extra["fileBackedTmpfsMounts"] = data
+	data, err = json.Marshal(extra)
+	if err != nil {
+		return err
+	}
+	request.ExtraConfig = string(data)
+	return nil
+}
+
 // DinD and managed tools share collection ownership. Only managed tools
-// replace the rootfs and configure writable storage.
+// replace the rootfs.
 func (h *sandboxService) configureManagedRuntime(request *runtime.StartRequest, checkpointDir string) (*managedRecord, error) {
-	profileName, err := managedProfileSelection(request)
+	var extra map[string]json.RawMessage
+	if request.ExtraConfig != "" {
+		if err := json.Unmarshal([]byte(request.ExtraConfig), &extra); err != nil {
+			return nil, err
+		}
+	}
+	profileName, err := managedProfileSelection(extra)
 	if err != nil {
 		return nil, err
 	}
@@ -293,8 +332,22 @@ func (h *sandboxService) configureManagedRuntime(request *runtime.StartRequest, 
 	}
 	standalone := profileName == dindCollection
 	if standalone {
+		// The per-request profile fingerprint binds the quota to the checkpoint.
+		if err := applyDinDStorage(request, extra, &profile); err != nil {
+			return nil, err
+		}
+		if profile.ToolsDir != "" {
+			// Only the per-request copy carries the verified bundle identity.
+			profile.ToolsDigest, err = verifyDinDTools(profile.ToolsDir, root)
+			if err != nil {
+				return nil, err
+			}
+		}
 		for _, m := range request.Mounts {
-			target := filepath.Clean(m.Target)
+			target := filepath.Clean(m.GetTarget())
+			if profile.ToolsDir != "" && (mountDestinationsOwn([]string{target}, dindToolsTarget) || strings.HasPrefix(target, dindToolsTarget+"/")) {
+				return nil, fmt.Errorf("mount conflicts with DinD tools directory")
+			}
 			if mountDestinationsOwn([]string{target}, "/opt/akernel-images") || strings.HasPrefix(target, "/opt/akernel-images/") {
 				return nil, fmt.Errorf("mount conflicts with DinD image directory")
 			}
@@ -327,6 +380,9 @@ func (h *sandboxService) configureManagedRuntime(request *runtime.StartRequest, 
 		})
 	}
 	bindReadOnly(collection, "/opt/akernel-images")
+	if standalone && profile.ToolsDir != "" {
+		bindReadOnly(profile.ToolsDir, dindToolsTarget)
+	}
 	if !standalone {
 		guest := record.guestDir(root)
 		bindReadOnly(guest, "/run/akernel-build")

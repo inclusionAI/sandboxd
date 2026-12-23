@@ -87,13 +87,10 @@ allowed_tenants = ["trusted"]
 	require.NoError(t, err)
 	require.Empty(t, schemes)
 	req := &runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"dind":true}`}
-	key, err := managedProfileSelection(req)
-	require.NoError(t, err)
-	require.Equal(t, dindCollection, key)
 	_, err = h.configureManagedRuntime(req, "")
 	require.ErrorContains(t, err, "not authorized")
 	req.ExtraConfig = `{"dind":"false"}`
-	_, err = managedProfileSelection(req)
+	_, err = h.configureManagedRuntime(req, "")
 	require.ErrorContains(t, err, "boolean")
 
 	h.interfaceMgr = &networkmanager.InterfaceManager{BridgeIp: net.ParseIP("10.88.0.1")}
@@ -112,5 +109,74 @@ func TestBuildProfileRejectsOtherRepositoriesAndTags(t *testing.T) {
 		r := httptest.NewRequest("GET", "/v2/"+path+"?ns=registry.test", nil)
 		_, _, err := h.resolveGuestPull(t.Context(), r, id, profile)
 		require.ErrorIs(t, err, errNoCollection)
+	}
+}
+
+func TestDinDToolsMount(t *testing.T) {
+	h := &sandboxService{}
+	dir := t.TempDir()
+	writeDinDTestTools(t, dir, "bridge")
+	require.NoError(t, toml.Unmarshal([]byte(fmt.Sprintf(`
+[plugin.dind]
+allowed_tenants = ["trusted"]
+tools_dir = %q
+`, dir)), &h.config))
+	h.config.RootDir = t.TempDir()
+	configureDinD(&h.config)
+	request := func() *runtime.StartRequest {
+		return &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: 8 << 30, ExtraConfig: `{"dind":true,"dockerStorageMB":4096}`, Labels: map[string]string{"adx.tenant_id": "trusted"}}
+	}
+	var previous *managedRecord
+	for _, checkpoint := range []string{"", t.TempDir()} {
+		req := request()
+		record, err := h.configureManagedRuntime(req, checkpoint)
+		require.NoError(t, err)
+		require.Len(t, req.Mounts, 2)
+		require.Equal(t, "/opt/akernel-images", req.Mounts[0].Target)
+		require.Equal(t, filepath.Join(h.config.ManagedRuntimeRoot, "collections", record.CollectionID), req.Mounts[0].GetHostPath())
+		tools := req.Mounts[1]
+		require.Equal(t, dir, tools.GetHostPath())
+		require.Equal(t, "/__dind", tools.Target)
+		require.Equal(t, "bind", tools.Type)
+		require.Equal(t, []string{"ro", "rbind"}, tools.Options)
+		if previous != nil {
+			require.NotEqual(t, previous.CollectionID, record.CollectionID)
+			require.Equal(t, previous.ProfileDigest, record.ProfileDigest)
+		}
+		previous = record
+	}
+	for _, target := range []string{"/", "/__dind", "/__dind/child", "/other/../__dind/bridge", "/opt/akernel-images"} {
+		req := request()
+		req.Mounts = []*runtime.Mount{{Target: target}}
+		_, err := h.configureManagedRuntime(req, "")
+		require.ErrorContains(t, err, "mount conflicts")
+		require.Len(t, req.Mounts, 1)
+	}
+	req := request()
+	req.ExtraConfig = `{"dind":false}`
+	_, err := h.configureManagedRuntime(req, "")
+	require.NoError(t, err)
+	require.Empty(t, req.Mounts)
+
+	h.config.DinD.ToolsDir = ""
+	configureDinD(&h.config)
+	req = request()
+	record, err := h.configureManagedRuntime(req, "")
+	require.NoError(t, err)
+	require.Len(t, req.Mounts, 1)
+	require.NotEqual(t, previous.ProfileDigest, record.ProfileDigest)
+
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0600))
+	for _, invalid := range []string{"/", "relative", dir + "/..", dir + "/missing", file} {
+		h.config.DinD.ToolsDir = invalid
+		configureDinD(&h.config)
+		req = request()
+		_, err := h.configureManagedRuntime(req, "")
+		require.ErrorContains(t, err, "DinD tools directory")
+		require.Empty(t, req.Mounts)
+		req.Labels["adx.tenant_id"] = "foreign"
+		_, err = h.configureManagedRuntime(req, "")
+		require.ErrorContains(t, err, "not authorized")
 	}
 }

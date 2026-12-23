@@ -76,6 +76,8 @@ type PluginConfig struct {
 
 // DinDConfig grants image access without selecting a sandbox rootfs.
 type DinDConfig struct {
+	// ToolsDir, when set, is a deployment-owned directory mounted read-only at /__dind.
+	ToolsDir                string        `toml:"tools_dir" json:"toolsDir,omitempty"`
 	AllowedTenants          []string      `toml:"allowed_tenants" json:"allowedTenants"`
 	Registry                string        `toml:"registry" json:"registry"`
 	RegistryInsecure        bool          `toml:"registry_insecure" json:"registryInsecure"`
@@ -90,6 +92,9 @@ type ManagedRuntimeConfig struct {
 }
 
 type ManagedRuntimeProfile struct {
+	// Set only by [plugin.dind]. Keep the mount layout in the checkpoint fingerprint.
+	ToolsDir         string `toml:"-" json:"toolsDir,omitempty"`
+	ToolsDigest      string `toml:"-" json:"toolsDigest,omitempty"`
 	DinD             bool   `toml:"dind" json:"dind,omitempty"`
 	Image            string `toml:"image" json:"image"`
 	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
