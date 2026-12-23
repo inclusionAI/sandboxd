@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
@@ -76,7 +77,8 @@ func TestCheckpointSyncOutputPreservesCancellation(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, response)
 	assert.Equal(t, codes.Canceled, status.Code(err))
-	assert.NoDirExists(t, directory)
+	assert.ErrorContains(t, err, "CHECKPOINT_OUTPUT_SYNC_INCOMPLETE")
+	assert.FileExists(t, filepath.Join(directory, "checkpoint.img"))
 	assert.Zero(t, handler.deleteCalls)
 }
 
@@ -95,4 +97,62 @@ func TestCheckpointWithoutSyncKeepsExistingContract(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, response)
 	assert.DirExists(t, directory)
+}
+
+func TestCheckpointRejectsReplacementWhileWaitingForDelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const id = "sbox-reused"
+		handler := newCheckpointTestHandler()
+		h := newTestService(t, map[string]svc.Handler{"runsc": handler})
+		storeRunningSandbox(t, h, id, "runsc")
+		unlock, err := h.captureDeleteLocks.Acquire(t.Context(), id)
+		require.NoError(t, err)
+		dir := filepath.Join(t.TempDir(), "old")
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.Checkpoint(t.Context(), &runtime.CheckpointRequest{ID: id, CheckpointDir: dir, TimeoutSeconds: 5})
+			done <- err
+		}()
+		synctest.Wait()
+		require.Contains(t, h.checkpointing, id)
+		h.sandboxManager.Delete(id)
+		storeRunningSandbox(t, h, id, "runsc")
+		unlock()
+		require.Equal(t, codes.FailedPrecondition, status.Code(<-done))
+		require.Empty(t, handler.checkpoints)
+		require.NoDirExists(t, dir)
+	})
+}
+
+func TestStoppedCheckpointRetainsOnlyImage(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			handler := newCheckpointTestHandler()
+			handler.checkpointFn = func(ctx context.Context, cfg svc.CheckpointConfig) error {
+				if err := os.WriteFile(filepath.Join(cfg.Directory, "checkpoint.img"), []byte("sealed"), 0600); err != nil {
+					return err
+				}
+				if timeout {
+					<-ctx.Done()
+					return nil
+				}
+				return os.Symlink("missing", filepath.Join(cfg.Directory, "bad"))
+			}
+			service := newTestService(t, map[string]svc.Handler{"runsc": handler})
+			service.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput = true
+			const id = "sbox-retain"
+			storeRunningSandbox(t, service, id, "runsc")
+			dir := filepath.Join(t.TempDir(), "capture")
+			_, err := service.Checkpoint(t.Context(), &runtime.CheckpointRequest{ID: id, CheckpointDir: dir, TimeoutSeconds: 1})
+			require.ErrorContains(t, err, "CHECKPOINT_OUTPUT_SYNC_INCOMPLETE")
+			if timeout {
+				require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+			} else {
+				require.Equal(t, codes.Unavailable, status.Code(err))
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "checkpoint.img"))
+			require.NoError(t, err)
+			require.Equal(t, "sealed", string(data))
+		})
+	}
 }

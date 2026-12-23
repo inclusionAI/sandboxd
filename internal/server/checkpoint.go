@@ -103,15 +103,26 @@ func (h *sandboxService) Checkpoint(
 	}
 	defer h.finishCheckpoint(request.ID)
 
-	directory, err := prepareCheckpointOutputDirectory(request.CheckpointDir)
-	if err != nil {
-		return nil, errord.ToGRPC(err)
-	}
 	checkpointCtx, cancel := context.WithTimeout(
 		ctx,
 		time.Duration(request.TimeoutSeconds)*time.Second,
 	)
 	defer cancel()
+	unlock, err := h.captureDeleteLocks.Acquire(checkpointCtx, request.ID)
+	if err != nil {
+		return nil, errord.ToGRPC(err)
+	}
+	defer unlock()
+	current, err := h.sandboxManager.Get(request.ID)
+	if err != nil || current.Generation() != sandbox.Generation() || current.Metadata.RuntimeHandler != sandbox.Metadata.RuntimeHandler ||
+		current.Status == nil || current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
+		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "checkpoint source %s changed or stopped", request.ID)
+	}
+	sandbox = current
+	directory, err := prepareCheckpointOutputDirectory(request.CheckpointDir)
+	if err != nil {
+		return nil, errord.ToGRPC(err)
+	}
 	cgroupPath := ""
 	var resources *runtime.LinuxSandboxResources
 	if config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
@@ -179,6 +190,13 @@ func (h *sandboxService) Checkpoint(
 			if stopPending {
 				captureErr = errors.Join(captureErr, fmt.Errorf("output synchronization incomplete: %w", err))
 				return nil, retainedCheckpointError(checkpointCtx, directory.path, request.ID, "incomplete", captureErr)
+			}
+			if !request.LeaveRunning {
+				code := codes.Unavailable
+				if checkpointCtx.Err() != nil {
+					code = status.FromContextError(checkpointCtx.Err()).Code()
+				}
+				return nil, status.Errorf(code, "CHECKPOINT_OUTPUT_SYNC_INCOMPLETE: stopped checkpoint retained at %s: %v", directory.path, err)
 			}
 			operationErr := fmt.Errorf(
 				"checkpoint sandbox %s output persistence barrier failed; source sandbox state is not guaranteed: %w",
