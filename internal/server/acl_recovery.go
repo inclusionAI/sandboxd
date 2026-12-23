@@ -13,6 +13,7 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager/networkacl"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/sirupsen/logrus"
 )
 
@@ -59,10 +60,58 @@ func (h *sandboxService) lockACLRecovery(ctx context.Context) error {
 	return h.aclRecoveryMu.LockContext(ctx)
 }
 
+type legacyConflictState struct {
+	resource   string
+	generation uint64
+}
+
+func (h *sandboxService) bindLegacyConflicts(conflicts map[string]string) {
+	if len(conflicts) == 0 {
+		h.legacyConflicts = nil
+		return
+	}
+	bound := make(map[string]legacyConflictState, len(conflicts))
+	for id, key := range conflicts {
+		var gen uint64
+		if h.sandboxManager != nil {
+			if sb, err := h.sandboxManager.Get(id); err == nil && sb != nil {
+				gen = sb.Generation()
+			}
+		}
+		bound[id] = legacyConflictState{resource: key, generation: gen}
+	}
+	h.legacyConflicts = bound
+}
+
+func (h *sandboxService) isLegacyConflictEndpoint(c *sandbox.Sandbox, resource sandbox.OccupiedResource) bool {
+	if c == nil || c.Metadata == nil {
+		return false
+	}
+	conflict, ok := h.legacyConflicts[c.Metadata.ID]
+	if !ok {
+		return false
+	}
+	if conflict.generation != 0 && c.Generation() != conflict.generation {
+		return false
+	}
+	resKey := resource.Resources[config.ResourceNameInterface]
+	if resKey == "" {
+		return true
+	}
+	nr, err := networkmanager.NewNetResource(resKey)
+	if err != nil {
+		return true
+	}
+	if nr.LeaseID != "" {
+		return false
+	}
+	return conflict.resource == "" || resKey == conflict.resource
+}
+
 // A failed inventory is not evidence that retained instances stopped. Keep the
 // unverified bindings/leases out of destructive ACL reconciliation and keep only
 // runsc admission closed. Healthy backends still complete their strict restore.
-func (h *sandboxService) initialACLBindings() (map[string]networkacl.Binding, map[string]bool, error) {
+func (h *sandboxService) initialACLBindings() (map[string]networkacl.Binding, map[string]bool, map[string]networkacl.Binding, map[string][]string, error) {
 	var states []*svc.State
 	unknown := false
 	needsInventory := h.sandboxManager.RuntimeHealthError(config.RuntimeNameRunsc) != nil
@@ -81,16 +130,16 @@ func (h *sandboxService) initialACLBindings() (map[string]networkacl.Binding, ma
 			logrus.WithError(err).Warn("retaining unverified runsc ACL bindings; backend admission closed")
 		}
 	}
-	return h.collectACLBindings(states, unknown, false)
+	return h.collectACLBindingsWithRetained(states, unknown, false)
 }
 
 func (h *sandboxService) activeACLBindings() (map[string]networkacl.Binding, error) {
-	active, _, err := h.initialACLBindings()
+	active, _, _, _, err := h.initialACLBindings()
 	return active, err
 }
 
 func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string) error {
-	active, retained, err := h.initialACLBindings()
+	active, retained, retainedLive, conflictPeers, err := h.initialACLBindings()
 	if err != nil {
 		return err
 	}
@@ -107,6 +156,11 @@ func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string
 	}
 	if err := restore(context.Background(), active, retained); err != nil {
 		return err
+	}
+	if h.aclMgr != nil && len(retainedLive) > 0 {
+		if err := h.aclMgr.RestoreRetainedSourceIndex(context.Background(), retainedLive, conflictPeers); err != nil {
+			return err
+		}
 	}
 	if !h.runscACLRecoveryPending.Load() {
 		return nil
@@ -132,7 +186,7 @@ func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string
 		}
 		// Only recover this backend. Other runtimes' already-restored policies
 		// must not be regenerated or garbage-collected during a runsc retry.
-		active, retained, err := h.collectACLBindings(states, false, true)
+		active, retained, retainedLive, conflictPeers, err := h.collectACLBindingsWithRetained(states, false, true)
 		if err != nil {
 			return err
 		}
@@ -142,6 +196,11 @@ func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string
 		})
 		if err := restore(ctx, active, retained); err != nil {
 			return err
+		}
+		if h.aclMgr != nil && len(retainedLive) > 0 {
+			if err := h.aclMgr.RestoreRetainedSourceIndex(ctx, retainedLive, conflictPeers); err != nil {
+				return err
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -153,12 +212,31 @@ func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string
 }
 
 func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, runscOnly bool) (map[string]networkacl.Binding, map[string]bool, error) {
+	active, retained, _, _, err := h.collectACLBindingsWithRetained(states, unknownRunsc, runscOnly)
+	return active, retained, err
+}
+
+func (h *sandboxService) collectACLBindingsWithRetained(states []*svc.State, unknownRunsc, runscOnly bool) (map[string]networkacl.Binding, map[string]bool, map[string]networkacl.Binding, map[string][]string, error) {
 	active := make(map[string]networkacl.Binding)
 	retained := make(map[string]bool)
+	retainedLive := make(map[string]networkacl.Binding)
+	conflictPeers := make(map[string][]string)
 	stopped := make(map[string]bool)
+	liveRunsc := make(map[string]bool)
 	for _, state := range states {
-		if state != nil && state.Status == svc.SandboxStatusExited && state.InitProcessPid <= 0 {
+		if state == nil {
+			continue
+		}
+		if state.Status == svc.SandboxStatusExited && state.InitProcessPid <= 0 {
 			stopped[state.ID] = true
+		} else if (state.Status == svc.SandboxStatusRunning || state.Status == svc.SandboxStatusCreated) && state.InitProcessPid > 0 {
+			liveRunsc[state.ID] = true
+		}
+	}
+	conflictGroups := make(map[string][]string)
+	for id, conflict := range h.legacyConflicts {
+		if conflict.resource != "" {
+			conflictGroups[conflict.resource] = append(conflictGroups[conflict.resource], id)
 		}
 	}
 	for _, current := range h.sandboxManager.List() {
@@ -166,6 +244,10 @@ func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, r
 			continue
 		}
 		id := current.Metadata.ID
+		if conflict, ok := h.legacyConflicts[id]; ok && (conflict.generation == 0 || current.Generation() == conflict.generation) {
+			retained[id] = true
+			continue
+		}
 		runsc := current.Metadata.RuntimeHandler == config.RuntimeNameRunsc
 		if runscOnly && !runsc {
 			retained[id] = true
@@ -184,11 +266,63 @@ func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, r
 				logrus.WithError(err).Warnf("retaining unresolved ACL ownership for %s", id)
 				continue
 			}
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		active[id] = binding
 	}
-	return active, retained, nil
+	for resourceKey, peers := range conflictGroups {
+		if unknownRunsc {
+			continue
+		}
+		var liveCandidates []string
+		ambiguous := false
+		for _, peerID := range peers {
+			conflict := h.legacyConflicts[peerID]
+			sb, getErr := h.sandboxManager.Get(peerID)
+			if getErr != nil {
+				if liveRunsc[peerID] {
+					ambiguous = true
+					break
+				}
+				continue
+			}
+			if conflict.generation != 0 && sb.Generation() != conflict.generation {
+				if liveRunsc[peerID] {
+					ambiguous = true
+					break
+				}
+				continue
+			}
+			if sb.Metadata == nil || sb.Metadata.RuntimeHandler != config.RuntimeNameRunsc {
+				ambiguous = true
+				break
+			}
+			if stopped[peerID] {
+				continue
+			}
+			if liveRunsc[peerID] {
+				liveCandidates = append(liveCandidates, peerID)
+				continue
+			}
+			ambiguous = true
+			break
+		}
+		if ambiguous || len(liveCandidates) != 1 {
+			continue
+		}
+		winnerID := liveCandidates[0]
+		binding, err := h.aclBinding(winnerID)
+		if err != nil {
+			continue
+		}
+		expected, err := networkmanager.NewNetResource(resourceKey)
+		if err != nil || expected.Interface == nil || binding.IP == nil || !binding.IP.Equal(expected.Ip) || binding.HostVeth != expected.Interface.Name {
+			continue
+		}
+		retainedLive[winnerID] = binding
+		conflictPeers[winnerID] = peers
+	}
+	return active, retained, retainedLive, conflictPeers, nil
 }
 
 func (h *sandboxService) aclBinding(id string) (networkacl.Binding, error) {

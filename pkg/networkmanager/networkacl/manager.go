@@ -551,6 +551,79 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 	return nil
 }
 
+// RestoreRetainedSourceIndex re-enables user-space DNS authorization for
+// retained legacy-conflict sandboxes that have a provably unique live runtime
+// and a single matching non-orphaned persisted ACL record on the live host
+// endpoint. Kernel bindings and persisted records remain untouched.
+func (m *Manager) RestoreRetainedSourceIndex(ctx context.Context, candidates map[string]Binding, conflictPeers map[string][]string) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if err := m.lifecycleMu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer m.lifecycleMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.closed {
+		return errord.ErrUnavailable
+	}
+	for sandboxID, binding := range candidates {
+		if binding.IP == nil || binding.HostVeth == "" {
+			continue
+		}
+		entry, ok := m.entries[sandboxID]
+		if !ok || entry.Orphaned {
+			continue
+		}
+		link, err := netlink.LinkByName(binding.HostVeth)
+		if err != nil {
+			continue
+		}
+		liveIfIndex := link.Attrs().Index
+		ipStr := binding.IP.String()
+		if entry.IP != ipStr || entry.HostVeth != binding.HostVeth || entry.IfIndex != liveIfIndex {
+			continue
+		}
+		ambiguous := false
+		for _, peerID := range conflictPeers[sandboxID] {
+			if peerID == sandboxID {
+				continue
+			}
+			if peer, exists := m.entries[peerID]; exists && !peer.Orphaned {
+				ambiguous = true
+				break
+			}
+		}
+		if !ambiguous {
+			for otherID, other := range m.entries {
+				if otherID == sandboxID || other.Orphaned {
+					continue
+				}
+				if other.IP == ipStr || other.HostVeth == binding.HostVeth || other.IfIndex == liveIfIndex {
+					ambiguous = true
+					break
+				}
+			}
+		}
+		if ambiguous {
+			continue
+		}
+		if existing, used := m.sourceIndex[ipStr]; used && existing != sandboxID {
+			continue
+		}
+		if entry.Policy.RequiresProxy() && entry.tcpNames == nil {
+			entry.tcpNames = &tcpNames{}
+			m.entries[sandboxID] = entry
+		}
+		m.sourceIndex[ipStr] = sandboxID
+	}
+	return nil
+}
+
 func (m *Manager) Register(binding Binding, policy Policy) error {
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()

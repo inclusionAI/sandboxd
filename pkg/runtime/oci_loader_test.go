@@ -15,6 +15,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,6 +24,8 @@ import (
 	"testing"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/config"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_combineEnvs(t *testing.T) {
@@ -72,6 +75,40 @@ func Test_combineEnvs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGenerateOciAtomicReplacement(t *testing.T) {
+	root := t.TempDir()
+	loader, err := NewBundleLoader("", root)
+	require.NoError(t, err)
+	opts := OciLoadOptions{SandboxID: "sbox-atomic", CgroupPath: "/sandbox/test",
+		Config: StartConfig{Rootfs: t.TempDir(), Resources: &runtime.LinuxSandboxResources{}}}
+	dir := filepath.Join(root, opts.SandboxID)
+	require.NoError(t, os.Mkdir(dir, 0700))
+	path := filepath.Join(dir, config.SandboxSpecFile)
+	require.NoError(t, os.WriteFile(path, []byte("previous"), 0600))
+	old := filepath.Join(root, "old")
+	require.NoError(t, os.Link(path, old))
+	_, _, err = loader.GenerateOci(opts)
+	require.NoError(t, err)
+	data, err := os.ReadFile(old)
+	require.NoError(t, err)
+	require.Equal(t, "previous", string(data))
+	data, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.True(t, json.Valid(data))
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0644), info.Mode().Perm())
+
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Mkdir(path, 0700))
+	_, _, err = loader.GenerateOci(opts)
+	require.Error(t, err)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, config.SandboxSpecFile, entries[0].Name())
 }
 
 func TestGenerateOciPreservesEntrypoint(t *testing.T) {

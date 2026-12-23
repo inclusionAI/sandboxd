@@ -101,7 +101,7 @@ func TestQueuedCheckpointAfterPartialDeletePreservesV1Successor(t *testing.T) {
 		require.NoError(t, err)
 		r := sandbox.OccupiedResource{ID: id, CgroupLease: lease, Resources: map[string]string{
 			config.ResourceNameCgroup:    path,
-			config.ResourceNameInterface: (&networkmanager.NetResource{}).ToString(),
+			config.ResourceNameInterface: (&networkmanager.NetResource{OwnerID: id, LeaseID: "tap-a"}).ToString(),
 		}}
 		require.NoError(t, h.sandboxManager.PersistCgroupLease(r))
 		data, err := json.Marshal(map[string]any{

@@ -35,12 +35,12 @@ type dnatRule struct {
 }
 
 type endpointPool interface {
-	Allocate() (string, error)
+	AllocateFor(string) (string, error)
 	AllocateEphemeral(string) (string, error)
 	Recycle(string) error
 	Deactivate(string) error
 	Release(string) error
-
+	ReleaseAfterRuncDelete(string) error
 	Discard(string) error
 }
 
@@ -94,7 +94,7 @@ func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwor
 	if runtimeName == config.RuntimeNameRunc {
 		resource, err = m.iface.AllocateEphemeral(sandboxID)
 	} else {
-		resource, err = m.iface.Allocate()
+		resource, err = m.iface.AllocateFor(sandboxID)
 	}
 	if err != nil {
 		return nil, err
@@ -112,12 +112,26 @@ func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwor
 	}, nil
 }
 
+// The key is immutable. The pool tests exact membership under leaseMu
+// before touching the link, namespace or IP. Pre-upgrade keys have no
+// token and must have a unique owner in the startup bundle inventory.
 func (m *networkManager) withLease(owner, resource string, action func(endpointPool, string) error) error {
 	if resource == "" {
 		return nil
 	}
 	if m.iface == nil {
 		return fmt.Errorf("interface manager not configured")
+	}
+	lease, err := networkmanager.NewNetResource(resource)
+	if err != nil {
+		return err
+	}
+	current := lease.OwnerID
+	if lease.LeaseID == "" {
+		current = m.legacyOwners[resource]
+	}
+	if owner == "" || current != owner {
+		return nil
 	}
 	return action(m.iface, resource)
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager/networkacl"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -289,4 +290,79 @@ func TestQuarantinedRunscPolicyUpdatesWaitForACLRecovery(t *testing.T) {
 	s.runscACLRecoveryPending.Store(false)
 	_, err = s.SetNetworkPolicy(context.Background(), &runtime.SetNetworkPolicyRequest{SandboxID: id})
 	require.Equal(t, codes.NotFound, status.Code(err), "after recovery the normal ACL manager path must resume")
+}
+
+func TestLegacyClaimsTwoRestarts(t *testing.T) {
+	h := newTestService(t, map[string]svc.Handler{"runsc": newCheckpointTestHandler()})
+	defer h.sandboxManager.Stop()
+	for _, id := range []string{"sbox-a", "sbox-b", "sbox-third"} {
+		storeACLRecoverySandbox(t, h, id, true)
+	}
+	tap := &retryTAP{}
+	h.networkMgr.iface = tap
+	for range 2 {
+		_, legacy, err := sandbox.PublishedLeases(filepath.Join(h.config.RootDir, "containers"))
+		require.NoError(t, err)
+		h.networkMgr.legacyOwners = legacy.Owners
+		h.bindLegacyConflicts(legacy.Conflicts)
+		require.Len(t, legacy.Owners, 1)
+		for key, owner := range legacy.Owners {
+			require.Empty(t, owner)
+			require.NoError(t, h.networkMgr.withLease("sbox-a", key, endpointPool.Release))
+		}
+		require.Zero(t, tap.calls)
+		active, retained, retainedLive, _, err := h.collectACLBindingsWithRetained([]*svc.State{
+			{ID: "sbox-a", Status: svc.SandboxStatusExited, InitProcessPid: -1},
+			{ID: "sbox-b", Status: svc.SandboxStatusRunning, InitProcessPid: 123},
+			{ID: "sbox-third", Status: svc.SandboxStatusRunning, InitProcessPid: 456},
+		}, false, false)
+		require.NoError(t, err)
+		require.Empty(t, active)
+		require.Equal(t, map[string]bool{"sbox-a": true, "sbox-b": true, "sbox-third": true}, retained)
+		require.Empty(t, retainedLive, "multiple live peers must remain isolated")
+	}
+	// When only sbox-b is provably live and all other peers are stopped, sbox-b
+	// stays retained (kernel intact) and becomes the unique DNS index candidate.
+	active, retained, retainedLive, peers, err := h.collectACLBindingsWithRetained([]*svc.State{
+		{ID: "sbox-a", Status: svc.SandboxStatusExited, InitProcessPid: -1},
+		{ID: "sbox-b", Status: svc.SandboxStatusRunning, InitProcessPid: 123},
+		{ID: "sbox-third", Status: svc.SandboxStatusExited, InitProcessPid: -1},
+	}, false, false)
+	require.NoError(t, err)
+	require.Empty(t, active)
+	require.Equal(t, map[string]bool{"sbox-a": true, "sbox-b": true, "sbox-third": true}, retained)
+	require.Len(t, retainedLive, 1)
+	require.Equal(t, "tap.test", retainedLive["sbox-b"].HostVeth)
+	require.ElementsMatch(t, []string{"sbox-a", "sbox-b", "sbox-third"}, peers["sbox-b"])
+
+	// P2-1: Legacy conflict exception must bind to old generation and legacy key,
+	// not permanently exempt a rebuilt same-ID sandbox with a new LeaseID.
+	oldA, err := h.sandboxManager.Get("sbox-a")
+	require.NoError(t, err)
+	oldARes, err := h.sandboxManager.CollectResourceByID("sbox-a")
+	require.NoError(t, err)
+	require.True(t, h.isLegacyConflictEndpoint(oldA, oldARes))
+
+	h.sandboxManager.Delete("sbox-a")
+	rebuiltKey := (&networkmanager.NetResource{
+		Interface: &net.Interface{Name: "tap.new", Index: 25},
+		Ip:        net.ParseIP("10.88.1.25"),
+		OwnerID:   "sbox-a",
+		LeaseID:   "lease-new",
+	}).ToString()
+	rootA := filepath.Join(h.config.RootDir, "containers", "sbox-a")
+	require.NoError(t, os.MkdirAll(rootA, 0755))
+	specData, err := json.Marshal(map[string]any{"linux": map[string]any{"cgroupsPath": ""}, "annotations": map[string]string{config.ResourceAnnotationKeyPrefix + config.ResourceNameInterface: rebuiltKey}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(rootA, config.SandboxSpecFile), specData, 0600))
+	require.NoError(t, h.sandboxManager.StoreMetadata("sbox-a", &runtime.SandboxMetadata{ID: "sbox-a", RuntimeHandler: config.RuntimeNameRunsc}))
+	newA, err := h.sandboxManager.Get("sbox-a")
+	require.NoError(t, err)
+	newARes, err := h.sandboxManager.CollectResourceByID("sbox-a")
+	require.NoError(t, err)
+	require.False(t, h.isLegacyConflictEndpoint(newA, newARes), "rebuilt same-ID sandbox with new LeaseID must not skip ACL cleanup")
+
+	key := (&networkmanager.NetResource{OwnerID: "sbox-c", LeaseID: "new"}).ToString()
+	require.NoError(t, h.networkMgr.withLease("sbox-c", key, endpointPool.Deactivate))
+	require.Equal(t, 1, tap.calls)
 }

@@ -104,9 +104,10 @@ type nodeCapacity interface {
 
 // sandboxService implements SandboxService.
 type sandboxService struct {
-	startMu sync.Mutex
-	closing bool
-	starts  sync.WaitGroup
+	legacyConflicts map[string]legacyConflictState
+	startMu         sync.Mutex
+	closing         bool
+	starts          sync.WaitGroup
 
 	// config is the sandbox service config
 	config         config.Config
@@ -383,6 +384,9 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		return errord.ToGRPC(err)
 	}
 	releaseNetwork := endpointPool.Release
+	if err == nil && c.Metadata.RuntimeHandler == config.RuntimeNameRunc {
+		releaseNetwork = endpointPool.ReleaseAfterRuncDelete
+	}
 
 	metrics.RecordRuntimeCallResult("delete", "success", c.Metadata.RuntimeHandler)
 	if h.resourceMod != nil {
@@ -403,7 +407,7 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 	if err := h.fsMgr.Release(sandboxID); err != nil {
 		return err
 	}
-	if h.aclMgr != nil {
+	if h.aclMgr != nil && !h.isLegacyConflictEndpoint(c, resource) {
 		// Runtime deletion and filesystem teardown do not mutate the ACL owner.
 		// Protect only ACL retirement, lease release and metadata removal.
 		h.aclRecoveryMu.RLock()
@@ -1231,7 +1235,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		}()
 	}
 	s.networkMgr = newNetworkManager(interfaceMgr, cfg.NatBackend, cfg.EnableLocalDNAT)
-	s.networkMgr.legacyOwners = legacy
+	s.networkMgr.legacyOwners = legacy.Owners
 	if cfg.EnableLocalDNAT {
 		logrus.Info("local DNAT forwarding enabled for callers sharing sandboxd's network namespace")
 	}
@@ -1274,6 +1278,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	); err != nil {
 		return nil, err
 	}
+	s.bindLegacyConflicts(legacy.Conflicts)
 	defer func() {
 		if retErr != nil {
 			s.sandboxManager.Stop()

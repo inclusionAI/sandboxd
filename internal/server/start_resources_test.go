@@ -112,6 +112,22 @@ func TestPrepareRequiredStartResourcesRollsBackSuccessfulAllocations(t *testing.
 	assert.Equal(t, map[string]string{"successful": "resource-value"}, released.Resources)
 }
 
+func TestOnlyRegisteredOwnerCanActOnNetworkLease(t *testing.T) {
+	tap := &retryTAP{}
+	legacy := (&networkmanager.NetResource{}).ToString()
+	issued := (&networkmanager.NetResource{OwnerID: "sbox-b", LeaseID: "fresh"}).ToString()
+	m := networkManager{iface: tap, legacyOwners: map[string]string{legacy: "sbox-b"}}
+	for _, key := range []string{legacy, issued} {
+		for _, action := range []func(endpointPool, string) error{endpointPool.Deactivate, endpointPool.Release, endpointPool.Discard} {
+			require.NoError(t, m.withLease("sbox-a", key, action))
+		}
+	}
+	require.Zero(t, tap.calls)
+	require.NoError(t, m.withLease("sbox-b", legacy, endpointPool.Deactivate))
+	require.NoError(t, m.withLease("sbox-b", issued, endpointPool.Deactivate))
+	require.Equal(t, 2, tap.calls)
+}
+
 func TestPoolCancelAfterCheckout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

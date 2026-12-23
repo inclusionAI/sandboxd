@@ -6,6 +6,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -45,11 +46,16 @@ func pendingResources(root, id string, labels map[string]string) (OccupiedResour
 	return r, nil
 }
 
+type LegacyClaims struct {
+	Owners    map[string]string
+	Conflicts map[string]string
+}
+
 // PublishedLeases reads the same resource ownership used by Delete.
 // A successful Start publishes its bundle before the periodic pool snapshot.
 // Do this before the pool drains cgroups it considers available for reuse.
-func PublishedLeases(root string) ([]cgroupmanager.PublishedLease, map[string]string, error) {
-	legacy := make(map[string]string)
+func PublishedLeases(root string) ([]cgroupmanager.PublishedLease, *LegacyClaims, error) {
+	legacy := &LegacyClaims{Owners: make(map[string]string), Conflicts: make(map[string]string)}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, nil, err
@@ -114,6 +120,23 @@ func PublishedLeases(root string) ([]cgroupmanager.PublishedLease, map[string]st
 				}
 			} else if _, userLabel := meta.Labels[CgroupLeaseLabel]; userLabel {
 				return nil, nil, fmt.Errorf("private cgroup lease conflicts with legacy user metadata for %s", id)
+			}
+		}
+		if key := resources.Resources[config.ResourceNameInterface]; key != "" {
+			var endpoint struct{ LeaseID string }
+			if err := json.Unmarshal([]byte(key), &endpoint); err != nil {
+				return nil, nil, err
+			}
+			if endpoint.LeaseID == "" {
+				if previous, found := legacy.Owners[key]; found {
+					if previous != "" {
+						legacy.Conflicts[previous] = key
+					}
+					legacy.Conflicts[id] = key
+					legacy.Owners[key] = ""
+				} else {
+					legacy.Owners[key] = id
+				}
 			}
 		}
 		if lease := resources.Resources[config.ResourceNameCgroup]; lease != "" {
