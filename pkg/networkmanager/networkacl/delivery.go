@@ -39,7 +39,9 @@ func (m *Manager) unchangedProxyPolicy(old persistedEntry, next Policy) (bool, e
 				return false, errord.ErrUnavailable
 			}
 		}
-		return true, m.syncDeliveryPort(old, true)
+		// Replay the idempotent selector batch so a lost or stale mangle
+		// chain cannot survive an otherwise successful identical update.
+		return true, m.iptables.syncDelivery(net.ParseIP(old.IP), old, old)
 	}
 	key := uint32(old.IfIndex)
 	var active policyV3Value

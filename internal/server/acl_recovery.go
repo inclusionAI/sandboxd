@@ -232,7 +232,7 @@ func networkBinding(id string, network *networkmanager.NetResource) (networkacl.
 		}
 		host = hv
 	}
-	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: host}, nil
+	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: host, GuestMAC: network.GuestHardwareAddr()}, nil
 }
 
 // A crash after runtime deletion and ACL retirement can leave metadata.

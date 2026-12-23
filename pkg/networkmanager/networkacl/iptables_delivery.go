@@ -99,8 +99,11 @@ func deliveryRules(ip net.IP, entry persistedEntry) rulesBatch {
 	if entry.Policy.NeedsDNSProxy() {
 		r.add("-p", "tcp", "--dport", "53", "-j", "RETURN")
 	}
-	r.add("-p", "tcp", "!", "--syn", "-m", "connmark", "--mark", proxyConnmark, "-j", "MARK", "--set-xmark", proxyMark)
+	// Never reclassify an established tuple, even on a late SYN.
+	r.add("-m", "connmark", "--mark", proxyConnmark, "-j", "MARK", "--set-xmark", proxyMark)
 	r.add("-p", "tcp", "!", "--syn", "-j", "RETURN")
+	r.add("-m", "conntrack", "!", "--ctstate", "NEW", "-j", "RETURN")
+	r.add("-j", "MARK", "--set-xmark", "0x01000000/0x07000000")
 	for i, rule := range entry.Policy.Traffic.Rules {
 		if rule.Proxy {
 			match := iptablesMatch(entry.Policy, i, directionEgress, entry.Generation, ip)

@@ -28,5 +28,4 @@ RUN apt-get update && \
         procps && \
     rm -rf /var/lib/apt/lists/*
 
-ENTRYPOINT ["make"]
-CMD ["bpfnat-test-local"]
+CMD ["make", "bpfnat-test-local"]

@@ -92,7 +92,41 @@ add rule ip sd_control input ip daddr %[1]s tcp dport %[2]d counter drop
 	if relay != 0 {
 		batch += fmt.Sprintf("add rule ip sd_control input ip daddr %s tcp dport %d counter drop\n", gateway, relay)
 	}
-	return nft(batch)
+	sources, err := m.controlSources()
+	if err != nil {
+		return err
+	}
+	return nft(batch + sources)
+}
+
+// A daemon restart must not revoke control access while runtime inventory
+// is pending. Preserve only live, matching bridge ports. Retaining a control
+// endpoint does not enable DNS or declare the runtime ready.
+func (m *Manager) controlSources() (string, error) {
+	if len(m.entries) == 0 {
+		return "", nil
+	}
+	links, err := netlink.LinkList()
+	if err != nil {
+		return "", err
+	}
+	ports := make(map[int]string)
+	for _, link := range links {
+		if link.Attrs().MasterIndex == m.controlBridge {
+			ports[link.Attrs().Index] = link.Attrs().Name
+		}
+	}
+	var batch strings.Builder
+	for _, e := range m.entries {
+		if e.Orphaned {
+			continue
+		}
+		ip := net.ParseIP(e.IP).To4()
+		if ip != nil && e.HostVeth != "" && ports[e.IfIndex] == e.HostVeth {
+			fmt.Fprintf(&batch, "add element ip sd_control sources { %s }\n", ip)
+		}
+	}
+	return batch.String(), nil
 }
 
 func controlSource(ip string, remove bool) error {
@@ -107,4 +141,12 @@ func controlSource(ip string, remove bool) error {
 		batch += "delete" + element
 	}
 	return nft(batch)
+}
+
+func controlReady(bridge, gateway string, control, relay uint16) bool {
+	guard, err := runNetworkTool("", "nft", "-n", "-s", "list", "chain", "ip", "sd_control", "input")
+	drop := func(port uint16) bool {
+		return strings.Contains(guard, fmt.Sprintf("ip daddr %s tcp dport %d counter drop", gateway, port))
+	}
+	return err == nil && drop(control) && (relay == 0 || drop(relay)) && strings.Contains(guard, fmt.Sprintf("ip daddr %s tcp dport %d iif %q ip saddr @sources accept", gateway, control, bridge))
 }
