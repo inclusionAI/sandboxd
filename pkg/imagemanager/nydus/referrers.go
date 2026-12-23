@@ -26,25 +26,33 @@ func (c *RegistryClient) FindReferrer(ctx context.Context, source name.Digest) (
 	if err != nil {
 		return "", err
 	}
-	var candidate *v1.Descriptor
+	// Independent conversions can produce different digests for one subject.
+	// Only a complete listing without candidates is a miss.
+	var candidateErr error
 	for i := range refs {
 		d := &refs[i]
 		if d.MediaType == "" || d.Digest.Validate() != nil || d.Size <= 0 {
-			return "", fmt.Errorf("invalid referrer descriptor")
+			candidateErr = fmt.Errorf("invalid referrer descriptor")
+			continue
 		}
 		if d.ArtifactType != referrerType {
 			continue
 		}
-		if d.MediaType != v1.MediaTypeImageManifest || !validMetadata(*d) {
-			return "", fmt.Errorf("invalid Nydus descriptor")
+		backend, err := c.verifyReferrer(ctx, source, d)
+		if err == nil {
+			return backend, nil
 		}
-		if candidate != nil && candidate.Digest != d.Digest {
-			return "", fmt.Errorf("ambiguous Nydus referrers for %s", source.Name())
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-		candidate = d
+		candidateErr = err
 	}
-	if candidate == nil {
-		return "", nil
+	return "", candidateErr
+}
+
+func (c *RegistryClient) verifyReferrer(ctx context.Context, source name.Digest, candidate *v1.Descriptor) (string, error) {
+	if candidate.MediaType != v1.MediaTypeImageManifest || !validMetadata(*candidate) {
+		return "", fmt.Errorf("invalid Nydus descriptor")
 	}
 	backend := source.Context().Digest(candidate.Digest.String())
 	raw, _, err := c.shared.Metadata(ctx, backend.Name(), "manifests", false)

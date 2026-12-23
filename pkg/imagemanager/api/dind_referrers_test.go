@@ -31,7 +31,7 @@ import (
 const artifactType = "application/vnd.akernel.nydus.v1"
 
 func TestDinDReferrerSelection(t *testing.T) {
-	for _, tc := range []string{"hit", "empty", "null", "overlaybd", "missing field", "partial", "denied", "wrong subject", "wrong label", "wrong platform", "bad digest", "v6", "ambiguous", "untrusted", "ineligible"} {
+	for _, tc := range []string{"hit", "empty", "null", "overlaybd", "missing field", "partial", "denied", "wrong subject", "wrong label", "wrong platform", "bad digest", "v6", "multiple", "invalid first", "all invalid", "untrusted", "ineligible"} {
 		t.Run(tc, func(t *testing.T) {
 			source := digest.FromString("source")
 			subject, label, arch, fs := source, source, runtime.GOARCH, "5"
@@ -52,6 +52,10 @@ func TestDinDReferrerSelection(t *testing.T) {
                 "layers":[{"annotations":{"containerd.io/snapshot/nydus-bootstrap":"true","containerd.io/snapshot/nydus-fs-version":%q}}]}`,
 				v1.MediaTypeImageManifest, artifactType, subject, v1.MediaTypeImageManifest, digest.FromString(cfg), len(cfg), v1.MediaTypeImageConfig, fs)
 			ref := v1.Descriptor{MediaType: v1.MediaTypeImageManifest, ArtifactType: artifactType, Size: int64(len(m)), Digest: digest.FromString(m)}
+			alternate := m + " "
+			if tc == "invalid first" || tc == "all invalid" {
+				alternate = strings.Replace(m, subject.String(), digest.FromString("other subject").String(), 1)
+			}
 			var requests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
@@ -78,14 +82,22 @@ func TestDinDReferrerSelection(t *testing.T) {
 					case "denied":
 						w.WriteHeader(http.StatusForbidden)
 						return
-					case "ambiguous":
+					case "multiple", "invalid first", "all invalid":
 						other := ref
-						other.Digest = digest.FromString("other")
-						idx.Manifests = append(idx.Manifests, other)
+						other.Digest, other.Size = digest.FromString(alternate), int64(len(alternate))
+						idx.Manifests = []v1.Descriptor{other, ref}
+						if tc == "multiple" {
+							idx.Manifests = []v1.Descriptor{ref, other}
+						}
 					}
 					json.NewEncoder(w).Encode(idx)
+				case "/v2/team/app/manifests/" + digest.FromString(alternate).String():
+					if tc == "multiple" {
+						t.Error("unexpected lookup after a verified match")
+					}
+					io.WriteString(w, alternate)
 				case "/v2/team/app/manifests/" + ref.Digest.String():
-					if tc == "bad digest" {
+					if tc == "bad digest" || tc == "all invalid" {
 						io.WriteString(w, "changed")
 						return
 					}
@@ -116,7 +128,7 @@ func TestDinDReferrerSelection(t *testing.T) {
 			case "empty", "null", "overlaybd":
 				require.NoError(t, err)
 				require.Equal(t, src.Name(), backend)
-			case "hit":
+			case "hit", "multiple", "invalid first":
 				require.NoError(t, err)
 				require.Equal(t, repo+"@"+ref.Digest.String(), backend)
 			default:
