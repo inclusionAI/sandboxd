@@ -16,6 +16,8 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -507,7 +509,7 @@ func TestRuncDirectResolverOnACLNode(t *testing.T) {
 				if len(injected) != 0 {
 					t.Fatalf("owned resolver was overridden: %+v", injected)
 				}
-				if _, err := service.syncRuncResolver("sbox-runc", true); err == nil {
+				if err := service.syncRuncResolver("sbox-runc", true, func() error { t.Fatal("unexpected apply"); return nil }); err == nil {
 					t.Fatal("accepted a managed policy over a caller-owned resolver")
 				}
 				return
@@ -529,8 +531,16 @@ func TestRuncDirectResolverOnACLNode(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, managed := range []bool{true, false} {
-				undo, err := service.syncRuncResolver("sbox-runc", managed)
-				if err != nil || undo == nil {
+				applied := false
+				err := service.syncRuncResolver("sbox-runc", managed, func() error {
+					data, err := os.ReadFile(injected[0].GetHostPath())
+					if err != nil || !strings.Contains(string(data), "nameserver 10.88.0.1") {
+						t.Fatalf("expected managed DNS during ACL switch: %q, %v", data, err)
+					}
+					applied = true
+					return nil
+				})
+				if err != nil || !applied {
 					t.Fatalf("switch managed=%v: %v", managed, err)
 				}
 				after, err := os.Stat(injected[0].GetHostPath())
@@ -539,14 +549,15 @@ func TestRuncDirectResolverOnACLNode(t *testing.T) {
 				}
 				want := content
 				if managed {
-					want = strings.Replace(content, "192.0.2.53", "10.88.0.1", 1)
+					want = strings.Replace(content, "192.0.2.53", "10.88.0.1", 1) + "\n" // pad the shorter address without shrinking the bind
 				}
 				if data, err := os.ReadFile(injected[0].GetHostPath()); err != nil || string(data) != want {
 					t.Fatalf("managed=%v: %q, %v", managed, data, err)
 				}
 			}
-			undo, err := service.syncRuncResolver("sbox-runc", true)
-			if err != nil || undo == nil || undo() != nil {
+			failed := fmt.Errorf("apply failed")
+			err = service.syncRuncResolver("sbox-runc", true, func() error { return failed })
+			if !errors.Is(err, failed) {
 				t.Fatal("failed to roll back resolver")
 			}
 			for _, file := range []string{resolver, injected[0].GetHostPath()} {
