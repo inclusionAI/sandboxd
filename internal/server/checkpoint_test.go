@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -390,7 +391,7 @@ func TestStartSandboxRuntimeDispatchesRestore(t *testing.T) {
 		CheckpointDir: "/checkpoints/one",
 	}
 
-	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config))
+	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config, cgroupmanager.Lease{}))
 	require.Len(t, handler.restores, 1)
 	assert.Equal(t, config, handler.restores[0])
 	assert.Equal(t, "/checkpoints/one", handler.restoreDirs[0])
@@ -402,7 +403,7 @@ func TestStartSandboxRuntimeUsesStartWithoutCheckpoint(t *testing.T) {
 	service := buildServiceWithOptions(AddHandler("runsc", handler))
 	config := svc.StartConfig{ID: "sbox-started"}
 
-	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config))
+	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config, cgroupmanager.Lease{}))
 	require.Len(t, handler.starts, 1)
 	assert.Equal(t, config, handler.starts[0])
 	assert.Empty(t, handler.restores)
@@ -413,6 +414,6 @@ func TestStartSandboxRuntimeRejectsUnsupportedRestore(t *testing.T) {
 	err := service.startSandboxRuntime(context.Background(), "runc", svc.StartConfig{
 		ID:            "sbox-restored",
 		CheckpointDir: "/checkpoints/one",
-	})
+	}, cgroupmanager.Lease{})
 	assert.Equal(t, codes.Unimplemented, status.Code(err))
 }

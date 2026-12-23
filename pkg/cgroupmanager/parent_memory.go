@@ -41,6 +41,10 @@ func (c *CgroupManager) ReadParentMemory() (ParentMemoryStats, error) {
 	if c == nil {
 		return ParentMemoryStats{}, errors.New("parent memory accounting requires cgroup v2")
 	}
+	if !c.begin() {
+		return ParentMemoryStats{}, errCgroupManagerStopped
+	}
+	defer c.opWG.Done()
 	v2, ok := c.ops.(*cgroupV2)
 	if !ok || v2 == nil {
 		return ParentMemoryStats{}, errors.New("parent memory accounting requires cgroup v2")

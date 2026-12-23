@@ -19,6 +19,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"time"
 
@@ -343,14 +344,49 @@ type ResourceConfig struct {
 
 	// CgroupRootName is the path of cgroup. Default is sandbox.
 	CgroupRootName string `toml:"cgroup_root_name" json:"cgroupRootName"`
-	// CgroupCacheSize is the size of cgroup cache. Default is same as max_instance_num.
+	// CgroupCacheSize limits idle children. Zero disables the manager.
 	CgroupCacheSize int `toml:"cgroup_cache_size" json:"cgroupCacheSize"`
+	// Zero selects automatic creation concurrency. A nil prewarm target
+	// inherits the effective cache size. Refilling is opt-in.
+	CgroupCreateConcurrency  int  `toml:"cgroup_create_concurrency" json:"cgroupCreateConcurrency"`
+	CgroupPrewarmSize        *int `toml:"cgroup_prewarm_size" json:"cgroupPrewarmSize,omitempty"`
+	CgroupRefillLowWatermark int  `toml:"cgroup_refill_low_watermark" json:"cgroupRefillLowWatermark"`
 	// PidsMax bounds host tasks (processes and threads), including runtime
 	// helpers, in each sandbox cgroup. It is not a guest process count.
 	// Zero leaves the kernel default of unlimited processes unchanged.
 	PidsMax int64 `toml:"pids_max" json:"pidsMax"`
 	// InterfaceCacheSize is the size of interface cache. Default is same as max_instance_num.
 	InterfaceCacheSize int `toml:"interface_cache_size" json:"interfaceCacheSize"`
+}
+
+// CgroupPool resolves both default and decoded configurations against
+// the same admission limit. Preserve nil vs explicit zero across decoding.
+func (r ResourceConfig) CgroupPool(limit int, unified bool) (workers, prewarm int, err error) {
+	if limit <= 0 {
+		return 0, 0, fmt.Errorf("invalid cgroup pool limit %d", limit)
+	}
+	high := min(limit, max(0, r.CgroupCacheSize))
+	workers = r.CgroupCreateConcurrency
+	if workers < 0 || workers > 32 {
+		return 0, 0, fmt.Errorf("cgroup_create_concurrency must be in 0..32")
+	}
+	if workers == 0 {
+		workers = min(8, max(1, runtime.GOMAXPROCS(0)))
+	}
+	if !unified {
+		workers = 1
+	}
+	prewarm = high
+	if n := r.CgroupPrewarmSize; n != nil {
+		if *n < 0 || *n > r.CgroupCacheSize {
+			return 0, 0, fmt.Errorf("cgroup_prewarm_size must be between zero and cgroup_cache_size")
+		}
+		prewarm = min(high, *n)
+	}
+	if n := r.CgroupRefillLowWatermark; n < 0 || n > high {
+		return 0, 0, fmt.Errorf("cgroup_refill_low_watermark must be in 0..%d", high)
+	}
+	return min(limit, workers), prewarm, nil
 }
 
 // MemoryLimitConfig reserves a deployment-selected total outside the sandbox

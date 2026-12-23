@@ -15,7 +15,9 @@
 package config
 
 import (
+	"github.com/stretchr/testify/require"
 	"math"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -290,5 +292,31 @@ func TestNetworkConfigEnablesLocalDNAT(t *testing.T) {
 			cfg.DNSProxyConcurrencyLimit,
 			cfg.DNSProxyPerSandboxConcurrencyLimit,
 		)
+	}
+}
+
+func TestCgroupPool(t *testing.T) {
+	cfg := DefaultConfig().ResourceConfig
+	workers, warm, err := cfg.CgroupPool(17, true)
+	require.NoError(t, err)
+	require.Equal(t, min(8, runtime.GOMAXPROCS(0)), workers)
+	require.Equal(t, 17, warm)
+	n := 0
+	cfg.CgroupPrewarmSize = &n
+	cfg.CgroupCreateConcurrency = 32
+	workers, warm, err = cfg.CgroupPool(17, true)
+	require.NoError(t, err)
+	require.Equal(t, 17, workers)
+	require.Zero(t, warm)
+	workers, _, err = cfg.CgroupPool(17, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, workers)
+	n = 20
+	_, warm, err = cfg.CgroupPool(17, true)
+	require.NoError(t, err)
+	require.Equal(t, 17, warm)
+	for _, c := range []ResourceConfig{{CgroupCreateConcurrency: -1}, {CgroupCreateConcurrency: 33}, {CgroupRefillLowWatermark: -1}, {CgroupCacheSize: 2, CgroupRefillLowWatermark: 3}, {CgroupPrewarmSize: &n}} {
+		_, _, err := c.CgroupPool(17, true)
+		require.Error(t, err)
 	}
 }

@@ -25,6 +25,7 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -130,6 +131,7 @@ func (h *sandboxService) Checkpoint(
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
+	var lease cgroupmanager.Lease
 	cgroupPath := ""
 	var resources *runtime.LinuxSandboxResources
 	if config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
@@ -138,6 +140,7 @@ func (h *sandboxService) Checkpoint(
 			_ = directory.cleanup()
 			return nil, errord.ToGRPC(resourceErr)
 		}
+		lease = resource.CgroupLease
 		cgroupPath = resource.Resources[config.ResourceNameCgroup]
 		resources = checkpointGuestMemoryResources(sandbox.Spec)
 		if resources == nil {
@@ -154,7 +157,7 @@ func (h *sandboxService) Checkpoint(
 		checkpointCtx,
 		sandbox.Metadata.RuntimeHandler,
 		request.ID,
-		cgroupPath,
+		cgroupPath, lease,
 		resources,
 		handler,
 		true,

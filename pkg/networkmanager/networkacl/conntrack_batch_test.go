@@ -19,13 +19,19 @@ import (
 	"net"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 )
 
 func TestConntrackBatchBoundsCoalescesAndPropagatesFailure(t *testing.T) {
+	// Keep scheduler preemption from consuming the 200us batching
+	// window while the worker drains an already-full queue under -race.
+	synctest.Test(t, checkConntrackBatch)
+}
+
+func checkConntrackBatch(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	injected := errors.New("dump interrupted")
 	var mu sync.Mutex
@@ -53,10 +59,11 @@ func TestConntrackBatchBoundsCoalescesAndPropagatesFailure(t *testing.T) {
 	}
 	closed := make(chan struct{})
 	go func() { b.Close(); close(closed) }()
+	synctest.Wait()
 	select {
 	case <-closed:
 		t.Fatal("close dropped pending cleanup")
-	case <-time.After(10 * time.Millisecond):
+	default:
 	}
 	close(release)
 	require.NoError(t, <-first)

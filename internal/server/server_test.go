@@ -1106,7 +1106,7 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 		_, idle := manager.Status()
 		return len(idle) == 1
 	}, time.Second, time.Millisecond)
-	lease, err := manager.Allocate()
+	lease, _, err := manager.AllocateFor("sbox-shutdown-live-lease")
 	require.NoError(t, err)
 	leasePath := filepath.Join(mountpoint, lease)
 	fd, err := os.Open(leasePath)
@@ -1157,9 +1157,9 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 	// survives. Reconstruct its ownership before any idle-group cleanup runs.
 	require.NoError(t, manager.ShutDown())
 	beforeFlush := store.NewStoreImp(filepath.Join(t.TempDir(), "before-flush.db"))
-	leases, err := sandbox.PublishedCgroupLeases(filepath.Join(s.config.RootDir, "containers"))
+	leases, _, err := sandbox.PublishedLeases(filepath.Join(s.config.RootDir, "containers"))
 	require.NoError(t, err)
-	require.Contains(t, leases, lease)
+	require.Contains(t, leases, cgroupmanager.PublishedLease{Path: lease, Lease: cgroupmanager.Lease{OwnerID: id}})
 	manager, err = cgroupmanager.NewCgroupManager(beforeFlush, cfg, 1, leases...)
 	require.NoError(t, err)
 	using, idle := manager.Status()
@@ -1639,6 +1639,179 @@ func TestFailedXPUStartCleanupPreservesReplacement(t *testing.T) {
 			_, err = s.sandboxManager.ReserveID(id)
 			require.ErrorIs(t, err, errord.ErrAlreadyExists)
 			require.NoError(t, s.deleteSandbox(context.Background(), id))
+		})
+	}
+}
+
+type retryTAP struct {
+	endpointPool
+	calls int
+}
+
+func (m *retryTAP) Deactivate(string) error { m.calls++; return nil }
+func (m *retryTAP) Release(string) error {
+	m.calls++
+	if m.calls == 2 {
+		return errors.New("injected second TAP lookup")
+	}
+	return nil
+}
+
+// Exercise the real Delete worker, OCI recovery, lease cache and kernel OOM
+// subscription. Only the runtime and second TAP lookup are simulated.
+func TestPartialDeleteRetryPreservesLiveCgroupIntegration(t *testing.T) {
+	if os.Getenv("SANDBOXD_RUN_CGROUP_INTEGRATION") != "1" {
+		t.Skip("requires isolated delegated cgroup v2")
+	}
+	for _, mode := range []string{"restart=false", "restart=true", "legacy-upgrade"} {
+		t.Run(mode, func(t *testing.T) {
+			legacy := mode == "legacy-upgrade"
+			const a, b = "sbox-a", "sbox-b"
+			root := fmt.Sprintf("/sandboxd-retry-%x", time.Now().UnixNano())
+			dir := filepath.Join("/sys/fs/cgroup", root)
+			require.NoError(t, os.Mkdir(dir, 0755))
+			cfg := config.ResourceConfig{CgroupRootName: root, CgroupCacheSize: 1}
+			db := store.NewMockStore()
+			mgr, err := cgroupmanager.NewCgroupManager(db, cfg, 1)
+			require.NoError(t, err)
+			defer func() {
+				if mgr != nil {
+					assert.NoError(t, mgr.ShutDown())
+				}
+				entries, err := os.ReadDir(dir)
+				assert.NoError(t, err)
+				for _, entry := range entries {
+					if entry.IsDir() {
+						assert.NoError(t, os.Remove(filepath.Join(dir, entry.Name())))
+					}
+				}
+				assert.NoError(t, os.Remove(dir))
+			}()
+			require.Eventually(t, func() bool { _, idle := mgr.Status(); return len(idle) == 1 }, time.Second, time.Millisecond)
+			s := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
+			s.cgroupMgr = mgr
+			tap := &retryTAP{}
+			s.networkMgr.iface = tap
+			publish := func(id string) (string, cgroupmanager.Lease) {
+				path, lease, err := mgr.AllocateFor(id)
+				require.NoError(t, err)
+				storeSandboxForDelete(t, s, id)
+				r := sandbox.OccupiedResource{ID: id, CgroupLease: lease, Resources: map[string]string{config.ResourceNameCgroup: path}}
+				require.NoError(t, s.sandboxManager.PersistCgroupLease(r))
+				if id == a {
+					r.Resources[config.ResourceNameInterface] = (&networkmanager.NetResource{}).ToString()
+				}
+				data, err := json.Marshal(map[string]any{"ociVersion": "1.0.2", "linux": map[string]string{"cgroupsPath": path}, "annotations": r.ToLabels()})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(s.config.RootDir, "containers", id, config.SandboxSpecFile), data, 0600))
+				return path, lease
+			}
+			path, old := publish(a)
+			first, err := s.sandboxManager.Get(a)
+			require.NoError(t, err)
+			del := func(id string) error {
+				_, err := s.Delete(context.Background(), &runtime.DeleteRequest{ID: id})
+				return err
+			}
+			require.ErrorContains(t, del(a), "injected second TAP lookup")
+			retained, err := s.sandboxManager.Get(a)
+			require.NoError(t, err)
+			require.Equal(t, first.Generation(), retained.Generation())
+			retry, done := make(chan struct{}), make(chan error, 1)
+			go func() {
+				select {
+				case <-retry:
+					done <- del(a)
+				case <-t.Context().Done():
+				}
+			}()
+			other, active := publish(b)
+			require.Equal(t, path, other)
+			const limit = 137 << 20
+			require.NoError(t, mgr.Prepare(path, &runtime.LinuxSandboxResources{MemoryLimitInBytes: limit}))
+			leaf := filepath.Join("/sys/fs/cgroup", path)
+			fd, err := os.Open(leaf)
+			require.NoError(t, err)
+			child := exec.Command("sleep", "30")
+			child.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(fd.Fd())}
+			err = child.Start()
+			_ = fd.Close()
+			require.NoError(t, err)
+			defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+			if mode != "restart=false" {
+				require.NoError(t, mgr.ShutDown())
+				if legacy {
+					// Recreate the pre-lease Start format on both surviving bundles.
+					for _, id := range []string{a, b} {
+						r, err := s.sandboxManager.CollectResourceByID(id)
+						require.NoError(t, err)
+						dir := filepath.Join(s.config.RootDir, "containers", id)
+						require.NoError(t, os.Remove(filepath.Join(dir, "cgroup-lease.json")))
+						r.CgroupLease = cgroupmanager.Lease{}
+						labels := r.ToLabels()
+						meta := &runtime.SandboxMetadata{ID: id, RuntimeHandler: "runsc"}
+						if id == a {
+							labels[sandbox.CgroupLeaseLabel] = "7"
+							meta.Labels = map[string]string{sandbox.CgroupLeaseLabel: "7"}
+						}
+						data, err := json.Marshal(map[string]any{"linux": map[string]string{"cgroupsPath": path}, "annotations": labels})
+						require.NoError(t, err)
+						require.NoError(t, os.WriteFile(filepath.Join(dir, config.SandboxSpecFile), data, 0600))
+						require.NoError(t, s.sandboxManager.StoreMetadata(id, meta))
+					}
+					old.Serial, active.Serial = 0, 0
+				}
+				leases, _, err := sandbox.PublishedLeases(filepath.Join(s.config.RootDir, "containers"))
+				require.NoError(t, err)
+				require.Len(t, leases, 2)
+				mgr, err = cgroupmanager.NewCgroupManager(db, cfg, 1, leases...)
+				require.NoError(t, err)
+				s.cgroupMgr = mgr
+			}
+			event, err := mgr.OOMEventFor(path, active)
+			if legacy {
+				require.ErrorIs(t, err, cgroupmanager.ErrStaleOOMLease)
+				require.NoError(t, mgr.KillLease(path, old))
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, event)
+			}
+			_, err = mgr.OOMEventFor(path, old)
+			require.ErrorIs(t, err, cgroupmanager.ErrStaleOOMLease)
+			close(retry)
+			require.NoError(t, <-done)
+			require.Equal(t, 4, tap.calls)
+			_, err = s.sandboxManager.Get(a)
+			require.ErrorIs(t, err, errord.ErrNotFound)
+			using, idle := mgr.Status()
+			require.Equal(t, []string{path}, using)
+			require.Empty(t, idle)
+			same, err := mgr.OOMEventFor(path, active)
+			if legacy {
+				require.ErrorIs(t, err, cgroupmanager.ErrStaleOOMLease)
+				_, _, err = mgr.AllocateFor("sbox-next")
+				require.ErrorIs(t, err, errord.ErrResourceExhausted)
+			} else {
+				require.NoError(t, err)
+				require.True(t, event == same)
+			}
+			actual, err := mgr.ReadMemoryLimit(path)
+			require.NoError(t, err)
+			require.EqualValues(t, limit, actual)
+			pids, err := os.ReadFile(filepath.Join(leaf, "cgroup.procs"))
+			require.NoError(t, err)
+			require.Contains(t, strings.Fields(string(pids)), fmt.Sprint(child.Process.Pid))
+			require.NoError(t, child.Process.Signal(syscall.Signal(0)))
+			if legacy {
+				return
+			}
+			require.NoError(t, del(b))
+			using, idle = mgr.Status()
+			require.Empty(t, using)
+			require.Equal(t, []string{path}, idle)
+			pids, err = os.ReadFile(filepath.Join(leaf, "cgroup.procs"))
+			require.NoError(t, err)
+			require.Empty(t, strings.TrimSpace(string(pids)))
 		})
 	}
 }

@@ -34,8 +34,19 @@ type dnatRule struct {
 	SandboxID  string
 }
 
+type endpointPool interface {
+	Allocate() (string, error)
+	AllocateEphemeral(string) (string, error)
+	Recycle(string) error
+	Deactivate(string) error
+	Release(string) error
+
+	Discard(string) error
+}
+
 type networkManager struct {
-	iface           *networkmanager.InterfaceManager
+	iface           endpointPool
+	legacyOwners    map[string]string
 	natBackend      string
 	enableLocalDNAT bool
 
@@ -63,12 +74,15 @@ func newNetworkManager(
 	natBackend string,
 	enableLocalDNAT bool,
 ) *networkManager {
-	return &networkManager{
-		iface:           iface,
+	m := &networkManager{
 		natBackend:      natBackend,
 		enableLocalDNAT: enableLocalDNAT,
 		dnatRules:       make(map[string][]*dnatRule),
 	}
+	if iface != nil {
+		m.iface = iface
+	}
+	return m
 }
 
 func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwork, error) {
@@ -98,34 +112,14 @@ func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwor
 	}, nil
 }
 
-func (m *networkManager) Deactivate(resource string) error {
+func (m *networkManager) withLease(owner, resource string, action func(endpointPool, string) error) error {
 	if resource == "" {
 		return nil
 	}
 	if m.iface == nil {
 		return fmt.Errorf("interface manager not configured")
 	}
-	return m.iface.Deactivate(resource)
-}
-
-func (m *networkManager) Release(resource string) error {
-	if resource == "" {
-		return nil
-	}
-	if m.iface == nil {
-		return fmt.Errorf("interface manager not configured")
-	}
-	return m.iface.Release(resource)
-}
-
-func (m *networkManager) Discard(resource string) error {
-	if resource == "" {
-		return nil
-	}
-	if m.iface == nil {
-		return fmt.Errorf("interface manager not configured")
-	}
-	return m.iface.Discard(resource)
+	return action(m.iface, resource)
 }
 
 func (m *networkManager) setupDnatRules(sandboxID string, ports []string, targetIP string) error {

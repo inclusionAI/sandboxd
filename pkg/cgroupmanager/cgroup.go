@@ -15,6 +15,7 @@
 package cgroupmanager
 
 import (
+	"container/list"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,11 +25,10 @@ import (
 	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
-	"github.com/inclusionAI/sandboxd/internal/metrics"
+	"github.com/inclusionAI/sandboxd/internal/keyedlock"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/store"
-	"github.com/opencontainers/runtime-spec/specs-go"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/sirupsen/logrus"
 )
@@ -41,33 +41,56 @@ const (
 
 var errCgroupManagerStopped = errors.New("cgroup manager is stopped")
 
+// Lease identifies one checkout. Serial zero is reserved for pre-upgrade
+// bundles. A path-only pool snapshot never authorizes sandbox teardown.
+type Lease struct {
+	OwnerID string
+	Serial  uint64
+}
+
+type PublishedLease struct {
+	Path string
+	Lease
+}
+
 type CgroupManager struct {
-	// max is the pool ceiling: using + idle + in-flight creates never exceed it.
+	// max bounds new reservations including pending physical deletions.
 	max       int
 	cacheSize int
 	rootName  string
 	pidsMax   int64
 	memoryMax int64
 
-	usingID cmap.ConcurrentMap[string, struct{}]
-	idleID  *util.Queue[string]
+	usingID    cmap.ConcurrentMap[string, Lease]
+	leaseLocks keyedlock.Locks
+	nextLease  atomic.Uint64
+	idleID     *util.Queue[string]
 
-	// cgroups contains every physical child owned by this manager, including
-	// active and cached cgroups.
+	// cgroups indexes checked-out, retiring and cached children. Creation
+	// reservations and pending deletions are tracked separately.
 	cgroups   cmap.ConcurrentMap[string, struct{}]
 	generator util.UniqueIDGenerator
 
-	// mu guards total and cache admission decisions.
-	mu sync.Mutex
-	// total = using + idle + in-flight creates. It does not include
-	// cgroups already handed to the asynchronous deletion worker.
-	total int
-
-	createReqs chan *createRequest
-
-	db         store.DbStore
-	storeDirty atomic.Bool
-	storeMu    sync.Mutex
+	// mu linearizes admission, checkout, retirement and physical debt.
+	// total = using + idle + creating + checking + len(retiring).
+	// Never acquire leaseLocks or storeMu while holding mu.
+	mu                                   sync.Mutex
+	total, creating, checking, gcPending int
+	workers, prewarm, low                int
+	frozen                               bool
+	waiters                              list.List
+	activity                             uint64
+	opWG                                 sync.WaitGroup
+	retiring                             map[string]*retirement
+	retireSeq, committed                 uint64
+	batch                                *retireBatch
+	gcStop                               chan struct{}
+	gcErr                                error
+	gcRollback                           map[string]bool
+	backgroundOff                        atomic.Bool
+	db                                   store.DbStore
+	storeDirty                           atomic.Bool
+	storeMu                              sync.Mutex
 
 	gcQueue *util.Queue[string]
 	gcWake  chan struct{}
@@ -82,17 +105,9 @@ type CgroupManager struct {
 	wg           sync.WaitGroup
 }
 
-type createRequest struct {
-	result chan createResult
-}
-
-type createResult struct {
-	id  string
-	err error
-}
-
 type storedCgroupIDs struct {
-	Items []string `json:"items"`
+	HighWaterSerial uint64
+	Items           []string `json:"items"`
 }
 
 // CacheSizeLimit exposes the configured cache target for metrics reporting.
@@ -102,62 +117,6 @@ func (c *CgroupManager) CacheSizeLimit() int { return c.cacheSize }
 // A zero ceiling means automatic parent memory limiting is disabled.
 func (c *CgroupManager) MemoryLimit() int64 {
 	return c.memoryMax
-}
-
-func (c *CgroupManager) gc() {
-	defer c.wg.Done()
-	attempts := make(map[string]int)
-	for {
-		select {
-		case <-c.stopCh:
-			return
-		case <-c.gcWake:
-		}
-
-		for {
-			name := c.gcQueue.Pop()
-			metrics.RecordGcQueueLength(
-				config.ResourceNameCgroup,
-				float64(c.gcQueue.Length()),
-			)
-			if name == "" {
-				break
-			}
-			if err := c.removeCgroupFromSystem(name); err == nil {
-				delete(attempts, name)
-				c.generator.Release(name)
-				logrus.Debugf("delete cgroup %s from gc queue success", name)
-				continue
-			} else {
-				attempts[name]++
-				delay := gcBackoff(attempts[name])
-				logrus.Warnf(
-					"delete cgroup %s failed (attempt %d), retry in %s: %v",
-					name,
-					attempts[name],
-					delay,
-					err,
-				)
-				if killErr := c.ops.kill(name); killErr != nil {
-					logrus.Warnf(
-						"kill processes in cgroup %s before retry failed: %v",
-						name,
-						killErr,
-					)
-				}
-				timer := time.NewTimer(delay)
-				select {
-				case <-timer.C:
-					c.gcQueue.Push(name)
-				case <-c.stopCh:
-					if !timer.Stop() {
-						<-timer.C
-					}
-					return
-				}
-			}
-		}
-	}
 }
 
 func gcBackoff(attempt int) time.Duration {
@@ -173,18 +132,22 @@ func gcBackoff(attempt int) time.Duration {
 
 func (c *CgroupManager) ShutDown() error {
 	c.shutdownOnce.Do(func() {
+		c.mu.Lock()
 		c.stopped.Store(true)
 		close(c.stopCh)
+		c.mu.Unlock()
+		c.opWG.Wait()
+		// The periodic writer has exited. A final covering snapshot can
+		// still enqueue abandoned retirements while GC and watches are live.
+		c.shutdownErr = c.store()
+		c.mu.Lock()
+		for id, r := range c.retiring {
+			c.shutdownErr = errors.Join(c.shutdownErr, fmt.Errorf("unresolved cgroup retirement %s (seq %d, committed %d)", id, r.seq, c.committed))
+		}
+		c.mu.Unlock()
+		close(c.gcStop)
 		c.wg.Wait()
-		if err := c.oom.Close(); err != nil {
-			c.shutdownErr = err
-		}
-		if c.storeDirty.Swap(false) {
-			if err := c.store(); err != nil {
-				c.storeDirty.Store(true)
-				c.shutdownErr = errors.Join(c.shutdownErr, err)
-			}
-		}
+		c.shutdownErr = errors.Join(c.shutdownErr, c.gcErr, c.oom.Close())
 	})
 	return c.shutdownErr
 }
@@ -192,6 +155,10 @@ func (c *CgroupManager) ShutDown() error {
 // SaveState preserves active leases without stopping the manager or releasing
 // resources that may still be in use by an unfinished sandbox deletion.
 func (c *CgroupManager) SaveState() error {
+	if !c.begin() {
+		return errCgroupManagerStopped
+	}
+	defer c.opWG.Done()
 	if err := c.store(); err != nil {
 		c.storeDirty.Store(true)
 		return err
@@ -203,44 +170,14 @@ func (c *CgroupManager) SaveState() error {
 func (c *CgroupManager) Status() ([]string, []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.usingID.Keys(), c.idleID.List()
+	return c.activeLocked(), c.idleID.List()
 }
 
-// Recycle synchronously returns an active cgroup to the clean idle cache.
-// Runtime teardown has already run, so draining and restoring the small set of
-// controls managed by sandboxd belongs on this release path, not Start.
-func (c *CgroupManager) Recycle(id string) error {
-	if _, active := c.usingID.Pop(id); !active {
-		return nil
-	}
-	c.storeDirty.Store(true)
-
-	if !c.cgroups.Has(id) {
-		c.mu.Lock()
-		c.total--
-		c.mu.Unlock()
-		return nil
-	}
-
-	if err := c.cleanForReuse(id); err != nil {
-		logrus.Warnf("clean cgroup %s for reuse failed; destroy it: %v", id, err)
-		c.mu.Lock()
-		c.total--
-		c.mu.Unlock()
-		c.deleteCgroup(id)
-		return nil
-	}
-
-	c.mu.Lock()
-	if c.idleID.Length() < c.cacheSize {
-		c.idleID.Push(id)
-		c.mu.Unlock()
-		return nil
-	}
-	c.total--
-	c.mu.Unlock()
-	c.deleteCgroup(id)
-	return nil
+// IterCb visits shards synchronously. Keys would wait on channels under mu.
+func (c *CgroupManager) activeLocked() []string {
+	ids := make([]string, 0, c.usingID.Count())
+	c.usingID.IterCb(func(id string, _ Lease) { ids = append(ids, id) })
+	return ids
 }
 
 func (c *CgroupManager) cleanForReuse(name string) error {
@@ -256,155 +193,36 @@ func (c *CgroupManager) cleanForReuse(name string) error {
 	return nil
 }
 
-// Allocate hands out an idle cgroup name (e.g. "/sandbox/<id>"). On a cache
-// miss, creation remains serialized by the maintenance goroutine.
-func (c *CgroupManager) Allocate() (string, error) {
-	if c.stopped.Load() {
-		return "", errCgroupManagerStopped
-	}
-	if id := c.idleID.Pop(); id != "" {
-		c.usingID.Set(id, struct{}{})
-		c.storeDirty.Store(true)
-		return id, nil
-	}
-
-	c.mu.Lock()
-	if c.total >= c.max {
-		c.mu.Unlock()
-		return "", errord.ErrResourceExhausted
-	}
-	c.total++
-	c.mu.Unlock()
-
-	req := &createRequest{result: make(chan createResult, 1)}
-	select {
-	case c.createReqs <- req:
-	case <-c.stopCh:
-		c.mu.Lock()
-		c.total--
-		c.mu.Unlock()
-		return "", errCgroupManagerStopped
-	}
-
-	select {
-	case res := <-req.result:
-		if res.err != nil {
-			return "", res.err
+// Resolve the complete set before choosing a checkout. A higher serial
+// cannot disambiguate any legacy claimant or a fork in the sequence.
+// An empty Lease pins the child without granting teardown authority.
+func resolveLeases(candidates []Lease) Lease {
+	var latest Lease
+	owners := make(map[uint64]string, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.OwnerID == "" || (len(candidates) > 1 && candidate.Serial == 0) {
+			return Lease{}
 		}
-		c.usingID.Set(res.id, struct{}{})
-		c.storeDirty.Store(true)
-		return res.id, nil
-	case <-c.stopCh:
-		return "", errCgroupManagerStopped
-	}
-}
-
-func (c *CgroupManager) run() {
-	defer c.wg.Done()
-	c.fillToCacheSize()
-	for {
-		select {
-		case <-c.stopCh:
-			return
-		case req := <-c.createReqs:
-			id, err := c.doCreate()
-			if err != nil {
-				logrus.Errorf("create cgroup on demand failed: %v", err)
-				c.mu.Lock()
-				c.total--
-				c.mu.Unlock()
-				req.result <- createResult{err: err}
-				continue
-			}
-			req.result <- createResult{id: id}
+		if owner, found := owners[candidate.Serial]; found && owner != candidate.OwnerID {
+			return Lease{}
+		}
+		owners[candidate.Serial] = candidate.OwnerID
+		if candidate.Serial >= latest.Serial {
+			latest = candidate
 		}
 	}
-}
-
-func (c *CgroupManager) fillToCacheSize() {
-	for !c.stopped.Load() {
-		c.mu.Lock()
-		if c.idleID.Length() >= c.cacheSize || c.total >= c.max {
-			c.mu.Unlock()
-			return
-		}
-		c.total++
-		c.mu.Unlock()
-
-		id, err := c.doCreate()
-		if err != nil {
-			logrus.Errorf("fill cgroup pool failed: %v", err)
-			c.mu.Lock()
-			c.total--
-			c.mu.Unlock()
-			return
-		}
-		c.idleID.Push(id)
-	}
-}
-
-func (c *CgroupManager) doCreate() (string, error) {
-	newID, err := c.generator.Next()
-	if err != nil {
-		return "", err
-	}
-	if err = c.ops.create(newID, c.cgroupResources()); err != nil {
-		c.generator.Release(newID)
-		return "", err
-	}
-	if err = c.oom.Add(newID); err != nil {
-		if deleteErr := c.ops.delete(newID); deleteErr != nil {
-			logrus.Warnf(
-				"delete cgroup %s after OOM watcher setup failed: %v",
-				newID,
-				deleteErr,
-			)
-		}
-		c.generator.Release(newID)
-		return "", fmt.Errorf("register OOM watcher for cgroup %s: %w", newID, err)
-	}
-	c.cgroups.Set(newID, struct{}{})
-	return newID, nil
-}
-
-func (c *CgroupManager) cgroupResources() *specs.LinuxResources {
-	resources := &specs.LinuxResources{}
-	if c.pidsMax > 0 {
-		resources.Pids = &specs.LinuxPids{Limit: c.pidsMax}
-	}
-	return resources
-}
-
-func (c *CgroupManager) deleteCgroup(id string) {
-	if !belongsToRoot(id, c.rootName) {
-		logrus.Warnf(
-			"refusing to delete cgroup %s outside owned root %s",
-			id,
-			c.rootName,
-		)
-		return
-	}
-	if _, exists := c.cgroups.Pop(id); !exists {
-		return
-	}
-	c.oom.Remove(id)
-	c.gcQueue.Push(id)
-	metrics.RecordGcQueueLength(
-		config.ResourceNameCgroup,
-		float64(c.gcQueue.Length()),
-	)
-	select {
-	case c.gcWake <- struct{}{}:
-	default:
-	}
+	return latest
 }
 
 func NewCgroupManager(
 	db store.DbStore,
 	cfg config.ResourceConfig,
 	max int,
-	bundleLeases ...string,
+	bundleLeases ...PublishedLease,
 ) (*CgroupManager, error) {
+	if _, _, err := cfg.CgroupPool(max, true); err != nil {
+		return nil, err
+	}
 	if cfg.PidsMax < 0 {
 		return nil, fmt.Errorf("pids_max must be non-negative")
 	}
@@ -440,6 +258,17 @@ func NewCgroupManager(
 	)
 	if err != nil {
 		return nil, err
+	}
+	return recoverCgroupManager(db, cfg, max, rootName, memoryMax, ops, bundleLeases)
+}
+
+func recoverCgroupManager(db store.DbStore, cfg config.ResourceConfig, max int, rootName string, memoryMax int64, ops cgroupOps, bundleLeases []PublishedLease) (*CgroupManager, error) {
+	workers, prewarm, err := cfg.CgroupPool(max, cgroupVersion(ops.mode()) == 2)
+	if err != nil {
+		return nil, err
+	}
+	if workers == 1 && cfg.CgroupCreateConcurrency > 1 && cgroupVersion(ops.mode()) == 1 {
+		logrus.Warn("cgroup v1 uses serial creation")
 	}
 	oom, err := ops.newOOMWatcher()
 	if err != nil {
@@ -479,7 +308,7 @@ func NewCgroupManager(
 		logrus.Infof("load existing cgroup num: %d", cgroups.Count())
 	}
 
-	usingIDs := cmap.New[struct{}]()
+	usingIDs := cmap.New[Lease]()
 	recoveryDirty := false
 	for _, id := range persisted.Items {
 		if !belongsToRoot(id, rootName) || !cgroups.Has(id) {
@@ -487,68 +316,129 @@ func NewCgroupManager(
 			recoveryDirty = true
 			continue
 		}
-		usingIDs.Set(id, struct{}{})
+		usingIDs.Set(id, Lease{})
 	}
 	// A daemon crash can leave the pool snapshot behind an acknowledged
 	// Start. Its published OCI bundle already identifies the live lease.
-	for _, id := range bundleLeases {
-		if belongsToRoot(id, rootName) && cgroups.Has(id) && !usingIDs.Has(id) {
-			usingIDs.Set(id, struct{}{})
+	serial := persisted.HighWaterSerial
+	candidates := make(map[string][]Lease)
+	for _, published := range bundleLeases {
+		if published.Serial > serial {
+			serial = published.Serial
+		}
+		id := published.Path
+		if belongsToRoot(id, rootName) && cgroups.Has(id) {
+			candidates[id] = append(candidates[id], published.Lease)
+		}
+	}
+	for id, leases := range candidates {
+		if !usingIDs.Has(id) {
 			recoveryDirty = true
 		}
+		active := resolveLeases(leases)
+		if active.OwnerID == "" {
+			logrus.Warnf("quarantine cgroup %s with ambiguous bundle ownership", id)
+		}
+		usingIDs.Set(id, active)
+	}
+	if serial == ^uint64(0) {
+		return nil, errors.New("invalid cgroup lease sequence")
 	}
 
 	c := &CgroupManager{
-		max:        max,
-		cacheSize:  cfg.CgroupCacheSize,
-		rootName:   rootName,
-		pidsMax:    cfg.PidsMax,
-		memoryMax:  memoryMax,
-		usingID:    usingIDs,
-		idleID:     util.New(""),
-		cgroups:    cgroups,
-		generator:  util.NewFixedLengthIDGenerator(12, cgroups.Keys(), util.PrefixID(filepath.Join("/", rootName)+"/")),
-		createReqs: make(chan *createRequest, max),
-		db:         db,
-		gcQueue:    util.New(""),
-		gcWake:     make(chan struct{}, 1),
-		ops:        ops,
-		oom:        oom,
-		stopCh:     make(chan struct{}),
+		max:       max,
+		cacheSize: cfg.CgroupCacheSize,
+		rootName:  rootName,
+		pidsMax:   cfg.PidsMax,
+		memoryMax: memoryMax,
+		usingID:   usingIDs,
+		idleID:    util.New(""),
+		cgroups:   cgroups,
+		generator: util.NewFixedLengthIDGenerator(12, cgroups.Keys(), util.PrefixID(filepath.Join("/", rootName)+"/")),
+		workers:   workers, prewarm: prewarm, low: cfg.CgroupRefillLowWatermark, gcStop: make(chan struct{}),
+		db:      db,
+		gcQueue: util.New(""),
+		gcWake:  make(chan struct{}, 1),
+		ops:     ops,
+		oom:     oom,
+		stopCh:  make(chan struct{}),
 	}
 
-	for id := range cgroups.Items() {
-		if err := ops.setPidsLimit(id, cfg.PidsMax); err != nil {
-			return nil, fmt.Errorf("restore pids limit for cgroup %s: %w", id, err)
-		}
-		if err := oom.Add(id); err != nil {
-			return nil, fmt.Errorf("restore OOM watcher for cgroup %s: %w", id, err)
+	c.nextLease.Store(serial)
+	// Persist the largest observed serial before an unpublished bundle can be
+	// recycled. An empty owner grants no authority to signal any process.
+	if serial > persisted.HighWaterSerial {
+		if err := c.store(); err != nil {
+			return nil, err
 		}
 	}
-
-	for id := range cgroups.Items() {
-		if usingIDs.Has(id) {
+	for id, active := range usingIDs.Items() {
+		if active.OwnerID != "" || len(candidates[id]) > 1 {
 			continue
 		}
-		if c.idleID.Length() < c.cacheSize {
-			if err := c.cleanForReuse(id); err == nil {
-				c.idleID.Push(id)
-				continue
-			} else {
-				logrus.Warnf(
-					"clean recovered cgroup %s failed; destroy it: %v",
-					id,
-					err,
-				)
-			}
+		if err := ops.verifyEmpty(id); err != nil {
+			continue
 		}
-		c.deleteCgroup(id)
+		usingIDs.Remove(id)
+		recoveryDirty = true
 	}
-	c.total = c.usingID.Count() + c.idleID.Length()
-	c.storeDirty.Store(recoveryDirty)
-
-	c.wg.Add(3)
-	go c.run()
+	for _, lease := range bundleLeases {
+		c.generator.Reserve(lease.Path)
+	}
+	c.total = cgroups.Count()
+	// Inventory before mutation. An unclaimed but populated child may
+	// belong to a Start interrupted before metadata publication.
+	for id := range cgroups.Items() {
+		if lease, claimed := usingIDs.Get(id); claimed {
+			if v1, ok := ops.(interface{ verifyHierarchy(string) error }); ok && lease.OwnerID != "" {
+				if err := v1.verifyHierarchy(id); err != nil {
+					usingIDs.Set(id, Lease{})
+					logrus.WithError(err).Warnf("quarantine incomplete cgroup %s", id)
+				}
+			}
+			continue
+		}
+		if err := ops.verifyEmpty(id); err != nil {
+			usingIDs.Set(id, Lease{})
+			recoveryDirty = true
+			logrus.WithError(err).Warnf("quarantine unclaimed cgroup %s", id)
+		}
+	}
+	usingCount := usingIDs.Count()
+	for id := range cgroups.Items() {
+		active, inUse := usingIDs.Get(id)
+		if inUse && active.OwnerID == "" {
+			continue
+		}
+		if !inUse && (c.idleID.Length() >= c.high() || usingCount+c.idleID.Length() >= max) {
+			c.discardLocked(id)
+			c.enqueueGC(id, true, false)
+			continue
+		}
+		if err := ops.setPidsLimit(id, cfg.PidsMax); err != nil {
+			return nil, fmt.Errorf("restore pids limit for %s: %w", id, err)
+		}
+		if err := oom.Add(id); err != nil {
+			return nil, fmt.Errorf("restore OOM watcher for %s: %w", id, err)
+		}
+		if !inUse {
+			if err := ops.reset(id); err != nil {
+				c.discardLocked(id)
+				c.enqueueGC(id, true, true)
+				continue
+			}
+			c.idleID.Push(id)
+		}
+	}
+	if recoveryDirty {
+		if err := c.store(); err != nil {
+			return nil, err
+		}
+	}
+	logrus.Infof("cgroup pool limit=%d cache=%d prewarm=%d refill=%d workers=%d existing=%d", max, c.high(), prewarm, c.low, workers, cgroups.Count())
+	c.opWG.Add(2)
+	c.wg.Add(1)
+	go c.fill()
 	go c.gc()
 	go c.keepStoring()
 	closeOOMOnError = false
@@ -556,7 +446,7 @@ func NewCgroupManager(
 }
 
 func (c *CgroupManager) keepStoring() {
-	defer c.wg.Done()
+	defer c.opWG.Done()
 	ticker := time.NewTicker(storeInterval)
 	defer ticker.Stop()
 	for {
@@ -573,29 +463,6 @@ func (c *CgroupManager) keepStoring() {
 			}
 		}
 	}
-}
-
-func (c *CgroupManager) store() error {
-	start := time.Now()
-	defer func() {
-		logrus.Debugf(
-			"store cgroup %d using ids cost: %d ms",
-			c.usingID.Count(),
-			time.Since(start).Milliseconds(),
-		)
-	}()
-	// Serialize the snapshot and write together so an older periodic save
-	// cannot overwrite a newer explicit save.
-	c.storeMu.Lock()
-	defer c.storeMu.Unlock()
-	data, err := json.Marshal(storedCgroupIDs{Items: c.usingID.Keys()})
-	if err != nil {
-		return fmt.Errorf("encode cgroup using IDs: %w", err)
-	}
-	if err := c.db.StoreRaw(config.CgroupBucket, data); err != nil {
-		return fmt.Errorf("store cgroup using IDs: %w", err)
-	}
-	return nil
 }
 
 func loadAllCgroups(
@@ -615,13 +482,16 @@ func loadAllCgroups(
 	return cgroups, nil
 }
 
-func (c *CgroupManager) removeCgroupFromSystem(name string) error {
+func (c *CgroupManager) removeCgroupFromSystem(name string, rollback bool) error {
 	if !belongsToRoot(name, c.rootName) {
 		return fmt.Errorf(
 			"refusing to remove cgroup %s outside owned root %s",
 			name,
 			c.rootName,
 		)
+	}
+	if rollback {
+		return c.ops.rollback(name)
 	}
 	return c.ops.delete(name)
 }

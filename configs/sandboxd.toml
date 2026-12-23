@@ -47,6 +47,12 @@ disable_cgroup = false
 # limit and lets runsc, Kata, and Firecracker derive CPU topology from it.
 cpu_limit_mode = "quota"
 cgroup_cache_size = 1
+# Auto uses up to 8 creation slots on v2 and 1 on v1/hybrid. Range 0..32.
+# cgroup_create_concurrency = 0
+# Omit to fill the idle cache at startup. Zero disables prewarming.
+# cgroup_prewarm_size = 1
+# Positive values refill to the cache limit after 250 ms of quiet.
+# cgroup_refill_low_watermark = 0
 # Maximum host tasks per sandbox, including runtime helper threads.
 # Budget for runtime startup as well as the workload; this is not a guest
 # process limit. Omit or set to 0 for unlimited.

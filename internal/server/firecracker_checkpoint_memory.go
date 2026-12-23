@@ -20,9 +20,9 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/containerd/cgroups/v3"
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"google.golang.org/protobuf/proto"
 )
@@ -71,7 +71,7 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 	ctx context.Context,
 	runtimeName string,
 	sandboxID string,
-	cgroupPath string,
+	cgroupPath string, lease cgroupmanager.Lease,
 	guestResources *runtime.LinuxSandboxResources,
 	handler svc.Handler,
 	isCheckpoint bool,
@@ -90,7 +90,7 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 
 	// On cgroup v2 the paused VMM is moved to an unbounded sibling cgroup only
 	// while Firecracker writes the snapshot, so checkpoint needs no limit change.
-	if isCheckpoint && cgroups.Mode() == cgroups.Unified {
+	if isCheckpoint && h.cgroupMgr != nil && h.cgroupMgr.Unified() {
 		return operation()
 	}
 
@@ -121,7 +121,7 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 	}
 	expandedResources := proto.Clone(normalResources).(*runtime.LinuxSandboxResources)
 	addResourceMemory(expandedResources, headroom)
-	liveLimit, readErr := h.cgroupMgr.ReadMemoryLimit(cgroupPath)
+	liveLimit, readErr := h.cgroupMgr.ReadMemoryLimitForLease(cgroupPath, lease)
 	if readErr != nil {
 		return fmt.Errorf(
 			"read Firecracker checkpoint cgroup memory limit for sandbox %s: %w",
@@ -150,7 +150,7 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 		)
 	}
 	if raiseLimit {
-		if err := h.cgroupMgr.Prepare(cgroupPath, expandedResources); err != nil {
+		if err := h.cgroupMgr.PrepareForLease(cgroupPath, lease, expandedResources); err != nil {
 			releaseReservation()
 			return fmt.Errorf("raise Firecracker checkpoint cgroup memory limit: %w", err)
 		}

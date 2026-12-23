@@ -77,7 +77,10 @@ type cgroupOps interface {
 	mode() cgroups.CGMode
 	prepareRoot(root string, pidsMax int64) error
 	list(root string) ([]string, error)
-	create(name string, resources *specs.LinuxResources) error
+	// owned is true even on partial failure once an exclusive create
+	// needs rollback. A conflict must never be deleted or recycled.
+	createFresh(root, name string, pids int64) (owned bool, err error)
+	verifyEmpty(name string) error
 	reset(name string) error
 	setPidsLimit(name string, limit int64) error
 	update(name string, resources *specs.LinuxResources) error
@@ -85,8 +88,11 @@ type cgroupOps interface {
 	statRoot(name string) (Stats, error)
 	newOOMWatcher() (oomWatcher, error)
 	kill(name string) error
+	rollback(name string) error
 	delete(name string) error
 }
+
+var errOwnership = errors.New("cgroup ownership conflict")
 
 var detectCgroupMode = cgroups.Mode
 
@@ -170,4 +176,15 @@ func usecToNS(value uint64) uint64 {
 		return math.MaxUint64
 	}
 	return value * 1000
+}
+
+func verifyDeleted(path string) error {
+	_, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("verify deletion of %s: %w", path, err)
+	}
+	return fmt.Errorf("cgroup %s still exists after deletion", path)
 }

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gomonkey "github.com/agiledragon/gomonkey/v2"
@@ -456,6 +457,10 @@ func TestOOMDoesNotWaitForRuntimeExit(t *testing.T) {
 }
 
 func TestHousekeeping(t *testing.T) {
+	synctest.Test(t, testHousekeeping)
+}
+
+func testHousekeeping(t *testing.T) {
 	healthChan := make(chan bool)
 
 	m := &Manager{
@@ -468,10 +473,10 @@ func TestHousekeeping(t *testing.T) {
 	}
 
 	go m.housekeeping()
-	go m.housekeeping()
-
-	// Only receive once, it will block here if housekeeping run twice
+	synctest.Wait() // The first call is blocked on the unbuffered health report.
+	m.housekeeping()
 	<-healthChan
+	synctest.Wait() // Wait for the deferred running flag reset.
 	assert.False(t, m.isHousekeepingRunning.Load())
 
 	// Mock housekeeping is running

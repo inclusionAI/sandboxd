@@ -15,7 +15,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,12 +76,38 @@ type SandboxService interface {
 
 // A persisted XPU attempt with this label still needs teardown. Only Start
 // owns the label, and clears it durably before reporting success.
-const xpuStartPendingLabel = "sandbox.akernel.dev/xpu-start-pending"
+const xpuStartPendingLabel = sandbox.XPUStartPendingLabel
 
 var _ SandboxService = &sandboxService{}
 
+type cgroupPool interface {
+	AllocateWithStats(context.Context, string) (string, cgroupmanager.Lease, cgroupmanager.AllocationStats, error)
+	StopRefill()
+	RecycleLease(string, cgroupmanager.Lease) error
+	KillLease(string, cgroupmanager.Lease) error
+	PrepareForLease(string, cgroupmanager.Lease, *runtime.LinuxSandboxResources) error
+	ReadMemoryLimitForLease(string, cgroupmanager.Lease) (int64, error)
+	Unified() bool
+	SupportsWorkloadInventory() bool
+	WorkloadsEmpty(string) (bool, error)
+	Stats(string) (cgroupmanager.Stats, error)
+	SaveState() error
+	ShutDown() error
+}
+
+type nodeCapacity interface {
+	ReserveTransientMemory(string, int64) (func(), bool)
+	ReleaseTransientMemory(string)
+	Healthy() bool
+	Stop()
+}
+
 // sandboxService implements SandboxService.
 type sandboxService struct {
+	startMu sync.Mutex
+	closing bool
+	starts  sync.WaitGroup
+
 	// config is the sandbox service config
 	config         config.Config
 	serviceHandler cmap.ConcurrentMap[string, svc.Handler]
@@ -92,11 +117,11 @@ type sandboxService struct {
 	// Resource and infrastructure managers owned by the server. SandboxManager
 	// receives only the cgroup manager reference it needs for OOM monitoring;
 	// allocation, release, and shutdown stay in server-owned managers.
-	cgroupMgr    *cgroupmanager.CgroupManager
+	cgroupMgr    cgroupPool
 	interfaceMgr *networkmanager.InterfaceManager
 	networkMgr   *networkManager
 	aclMgr       *networkacl.Manager
-	resourceMod  *resourcemanager.Module
+	resourceMod  nodeCapacity
 	imageMod     *imagemanager.Module
 	imageSvc     imageapi.Service
 	volumeMgr    *volumemanager.Module
@@ -207,7 +232,7 @@ func copyStringMap(in map[string]string) map[string]string {
 func (h *sandboxService) startSandboxRuntime(
 	ctx context.Context,
 	runtimeName string,
-	startConfig svc.StartConfig,
+	startConfig svc.StartConfig, lease cgroupmanager.Lease,
 ) (err error) {
 	if err := h.validateRestoreTarget(runtimeName, startConfig.ID, startConfig.CheckpointDir); err != nil {
 		return errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
@@ -238,7 +263,7 @@ func (h *sandboxService) startSandboxRuntime(
 		if provider, ok := handler.(svc.HostResourcesProvider); ok {
 			hostResources = provider.HostResources(startConfig.Resources)
 		}
-		if err = h.cgroupMgr.Prepare(startConfig.CgroupPath, hostResources); err != nil {
+		if err = h.cgroupMgr.PrepareForLease(startConfig.CgroupPath, lease, hostResources); err != nil {
 			return fmt.Errorf("prepare cgroup %s: %w", startConfig.CgroupPath, err)
 		}
 	}
@@ -256,7 +281,7 @@ func (h *sandboxService) startSandboxRuntime(
 			ctx,
 			runtimeName,
 			startConfig.ID,
-			startConfig.CgroupPath,
+			startConfig.CgroupPath, lease,
 			startConfig.Resources,
 			handler,
 			false,
@@ -290,7 +315,7 @@ func (h *sandboxService) rollbackXPUStart(id string, meta *runtime.SandboxMetada
 		defer cancel()
 		var killCgroup func(string) error
 		if h.cgroupMgr != nil {
-			killCgroup = h.cgroupMgr.Kill
+			killCgroup = func(name string) error { return h.cgroupMgr.KillLease(name, resource.CgroupLease) }
 		}
 		err = h.deleteRuntimeBounded(ctx, id, handler, resource, killCgroup)
 	}
@@ -341,21 +366,12 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 
 	resource, err := h.sandboxManager.CollectResourceByID(sandboxID)
 	if err != nil {
-		if c.Metadata.Labels[xpuStartPendingLabel] != "true" || !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		// A crash before the OCI spec was written still owns its preallocated resources.
-		resource = sandbox.OccupiedResource{ID: sandboxID, Resources: make(map[string]string)}
-		for _, name := range []string{config.ResourceNameCgroup, config.ResourceNameInterface} {
-			if value := c.Metadata.Labels[config.ResourceAnnotationKeyPrefix+name]; value != "" {
-				resource.Resources[name] = value
-			}
-		}
+		return err
 	}
 
 	var killCgroup func(string) error
 	if h.cgroupMgr != nil {
-		killCgroup = h.cgroupMgr.Kill
+		killCgroup = func(name string) error { return h.cgroupMgr.KillLease(name, resource.CgroupLease) }
 	}
 	err = h.deleteRuntimeBounded(ctx, sandboxID, handler, resource, killCgroup)
 	if err != nil && !errors.Is(err, errord.ErrNotFound) {
@@ -366,6 +382,8 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		}
 		return errord.ToGRPC(err)
 	}
+	releaseNetwork := endpointPool.Release
+
 	metrics.RecordRuntimeCallResult("delete", "success", c.Metadata.RuntimeHandler)
 	if h.resourceMod != nil {
 		h.resourceMod.ReleaseTransientMemory(
@@ -395,7 +413,7 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 			return fmt.Errorf("remove network ACL for sandbox %s: %w", sandboxID, aclErr)
 		}
 	}
-	if err := h.releaseStartResources(resource); err != nil {
+	if err := h.releaseResources(resource, releaseNetwork); err != nil {
 		return err
 	}
 
@@ -669,6 +687,12 @@ func (h *sandboxService) Run() error {
 }
 
 func (h *sandboxService) Shutdown() {
+	h.startMu.Lock()
+	h.closing = true
+	h.startMu.Unlock()
+	if h.cgroupMgr != nil {
+		h.cgroupMgr.StopRefill()
+	}
 	h.ready.Store(false)
 	h.recoveryReady.Store(false)
 	if h.stopGuestPull != nil {
@@ -678,6 +702,7 @@ func (h *sandboxService) Shutdown() {
 		close(h.managedGCCancel)
 		h.managedGCWait.Wait()
 	}
+	h.starts.Wait()
 	logrus.Info("sandbox service shutting down: cleaning up sandboxes")
 
 	// 1. Force-delete all running sandboxes with per-sandbox timeout.
@@ -779,6 +804,18 @@ func (h *sandboxService) Healthy() bool {
 
 func (h *sandboxService) RegisterServer(server *grpc.Server) {
 	runtime.RegisterSandboxServiceServer(server, h)
+}
+
+func decodeNodeConfig(data []byte, cfg *config.Config) error {
+	tree, err := toml.LoadBytes(data)
+	if err != nil {
+		return err
+	}
+	if err := tree.Unmarshal(cfg); err != nil {
+		return err
+	}
+	_, _, err = cfg.ResourceConfig.CgroupPool(networkmanager.MaxSandboxLimit(cfg.MaxInstanceNum), true)
+	return err
 }
 
 // NewSandboxService creates a new sandbox service.
@@ -886,7 +923,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	cfg.RuntimeConfig.FilestoreOvercommitRatio = config.DefaultFilestoreOvercommitRatio
 	if configBytes, err := os.ReadFile(configPath); err != nil {
 		return nil, err
-	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
+	} else if err := decodeNodeConfig(configBytes, &cfg); err != nil {
 		return nil, err
 	}
 	if err := validateHostPathRoots(cfg.HostPathRoots); err != nil {
@@ -1074,11 +1111,14 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		fsMgr:                             newFSManager(imgSvc, stateStore),
 		imageMod:                          imgMod,
 		imageSvc:                          imgSvc,
-		resourceMod:                       nodeResMod,
-		xpuMgr:                            xpuMgr,
-		rebootGate:                        gate,
+
+		xpuMgr:     xpuMgr,
+		rebootGate: gate,
 	}
 
+	if nodeResMod != nil {
+		s.resourceMod = nodeResMod
+	}
 	s.fsMgr.hostPathRoots = cfg.HostPathRoots
 	s.fsMgr.hostPathStageDir = filepath.Join(cfg.RootDir, "hostpath-staging")
 
@@ -1109,18 +1149,15 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		nodeResMod.SetEphemeralStorageProvider(s.volumeMgr)
 	}
 
-	// Prepare resource modules directly. Each
-	// pool runs its own single maintenance goroutine (demand-driven create +
-	// periodic shrink), started inside its constructor. The pool ceiling is the
-	// converged MaxSandboxLimit shared across cgroup and interface (1 sandbox =
-	// 1 cgroup + 1 interface).
+	// Each sandbox consumes one network endpoint and one cgroup.
+	// Bound both pools by the same admission limit.
 	maxSandboxLimit := networkmanager.MaxSandboxLimit(cfg.MaxInstanceNum)
 	var cgroupMgr *cgroupmanager.CgroupManager
+	leases, legacy, err := sandbox.PublishedLeases(sandboxRoot)
+	if err != nil {
+		return nil, fmt.Errorf("load sandbox leases: %w", err)
+	}
 	if !cfg.DisableCgroup && cfg.CgroupCacheSize > 0 {
-		leases, err := sandbox.PublishedCgroupLeases(sandboxRoot)
-		if err != nil {
-			return nil, fmt.Errorf("load sandbox cgroup leases: %w", err)
-		}
 		cgroupMgr, err = cgroupmanager.NewCgroupManager(s.store, cfg.ResourceConfig, maxSandboxLimit, leases...)
 		if err != nil {
 			return nil, err
@@ -1194,6 +1231,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		}()
 	}
 	s.networkMgr = newNetworkManager(interfaceMgr, cfg.NatBackend, cfg.EnableLocalDNAT)
+	s.networkMgr.legacyOwners = legacy
 	if cfg.EnableLocalDNAT {
 		logrus.Info("local DNAT forwarding enabled for callers sharing sandboxd's network namespace")
 	}
@@ -1457,6 +1495,15 @@ func startFailure(ctx context.Context, stage string, err error) error {
 }
 
 func (h *sandboxService) Start(ctx context.Context, request *runtime.StartRequest) (*runtime.StartResponse, error) {
+	h.startMu.Lock()
+	if h.closing {
+		h.startMu.Unlock()
+		err := errord.ToGRPCf(errord.ErrUnavailable, "sandbox service shutting down")
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
+	}
+	h.starts.Add(1)
+	h.startMu.Unlock()
+	defer h.starts.Done()
 	if h.rebootGate != nil {
 		if !h.rebootGate.enter() {
 			err := errord.ToGRPCf(errord.ErrUnavailable, "sandbox admission is closed for node maintenance")
@@ -1586,7 +1633,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 	}
 	for key := range startReq.Labels {
-		if xpumanager.ReservedAnnotation(key) || key == xpuStartPendingLabel {
+		if xpumanager.ReservedAnnotation(key) || key == xpuStartPendingLabel || key == sandbox.CgroupLeaseLabel || strings.HasPrefix(key, config.ResourceAnnotationKeyPrefix) {
 			err := fmt.Errorf("label %q is managed by sandboxd", key)
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(errord.ErrInvalidArgument)
@@ -1777,7 +1824,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			// to the idle pool. A successful discard destroys its TC
 			// attachments; a failed discard leaves the lease quarantined in
 			// the interface manager for restart recovery.
-			if discardErr := h.networkMgr.Discard(resource); discardErr != nil {
+			if discardErr := h.networkMgr.withLease(sandboxID, resource, endpointPool.Discard); discardErr != nil {
 				logrus.Warnf(
 					"quarantine interface after ACL rollback failure for sandbox %s: %v",
 					sandboxID,
@@ -1821,7 +1868,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		fsCh <- fsPrepareResult{fs: preparedFS, err: err}
 	}()
 	go func() {
-		resources, err := h.prepareStartResources(startReq.Runtime, sandboxID)
+		resources, err := h.prepareStartResources(ctx, startReq.Runtime, sandboxID)
 		resourceCh <- resourcePrepareResult{resources: resources, err: err}
 	}()
 
@@ -1832,8 +1879,8 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		defer preparedFilesystem.releaseHostPaths()
 	}
 	preparedResources = resourceResult.resources
-	if fsResult.err != nil || resourceResult.err != nil {
-		err := errors.Join(fsResult.err, resourceResult.err)
+	if fsResult.err != nil || resourceResult.err != nil || ctx.Err() != nil {
+		err := errors.Join(fsResult.err, resourceResult.err, ctx.Err())
 		return &runtime.StartResponse{
 			Code:    -1,
 			Message: fmt.Sprintf("failed to prepare sandbox: %v", err),
@@ -1988,12 +2035,15 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		for key, value := range preparedResources.ToLabels() {
 			sandboxMetadata.Labels[key] = value
 		}
+		if err := h.sandboxManager.PersistCgroupLease(preparedResources.OccupiedResource); err != nil {
+			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
+		}
 		if err := h.sandboxManager.PersistMetadata(sandboxID, sandboxMetadata); err != nil {
 			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 		}
 		xpuRuntimeAttempted = true
 	}
-	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig); err != nil {
+	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig, preparedResources.CgroupLease); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
 			Message: fmt.Sprintf("Failed to start: %v", err),
@@ -2030,6 +2080,8 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	}
 	if xpuRuntimeAttempted {
 		sandboxMetadata.Labels = copyStringMap(startReq.Labels)
+	} else if err := h.sandboxManager.PersistCgroupLease(preparedResources.OccupiedResource); err != nil {
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 	}
 	if err := h.storeStartMetadata(ctx, sandboxMetadata, aclEnabled); err != nil {
 		return &runtime.StartResponse{
