@@ -1082,8 +1082,7 @@ run_checkpoint_restore_check() {
     for checkpoint_index in $(seq 1 "${checkpoint_count}"); do
         checkpoint_dir="${checkpoint_root}/${checkpoint_index}"
         sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c \
-            "printf '%s\\n' '${checkpoint_index}' > /var/checkpoint-generation &&
-                sync /var/checkpoint-generation /var/checkpoint-counter"
+            "printf '%s\\n' '${checkpoint_index}' > /var/checkpoint-generation"
         restore_floor="${before}"
         log "checkpointing ${suffix} source ${checkpoint_index}/${checkpoint_count}"
         checkpoint-restore \
@@ -1224,7 +1223,8 @@ run_checkpoint_restore_check() {
     [[ "${restored}" =~ ^[0-9]+$ ]] &&
         [ "${restored}" -ge "${restore_floor}" ] ||
         fail "${suffix} restored counter lost final checkpoint state: before=${restore_floor} restored=${restored}"
-    # Reading the saved value alone does not prove the restored process runs.
+    # Each iteration syncs the guest filesystems. With virtio-fs that can
+    # exceed 300ms, so use the same bounded progress wait as the source.
     local advanced=""
     for attempt in $(seq 1 600); do
         advanced="$(sbox_cmd exec "${SANDBOX_ID}" \
@@ -1236,7 +1236,7 @@ run_checkpoint_restore_check() {
         sleep 0.1
     done
     [[ "${advanced}" =~ ^[0-9]+$ ]] && [ "${advanced}" -gt "${restored}" ] ||
-        fail "${suffix} restored counter did not advance: ${restored} -> ${advanced}"
+        fail "${suffix} restored process stopped: ${restored} -> ${advanced}"
     local restored_network
     restored_network="$(sbox_cmd exec "${SANDBOX_ID}" \
         /bin/wget -qO- "http://${GATEWAY_IP}:${HTTP_PORT}/health.txt")"
