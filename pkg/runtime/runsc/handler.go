@@ -88,7 +88,8 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	root := cfg.RootDir
 	rc := cfg.RuntimeConfig.Runsc
 	incremental := checkpointMode == "incremental"
-	if incremental && platform != config.RunscPlatformSystrap {
+	automatic := checkpointMode == "auto"
+	if (automatic || incremental) && platform != config.RunscPlatformSystrap {
 		return nil, errors.New("incremental checkpoints require systrap")
 	}
 	if rc.MemoryDirtyTracking && !incremental {
@@ -107,7 +108,12 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if err := checkRunscIncrementalFlags(context.Background(), bin, incremental, rc.MemoryDirtyTracking, rc.LazyDemandOnly, rc.RestoreMapUnit > 0); err != nil {
 		return nil, err
 	}
-	if checkpointMode != "full" {
+	if automatic {
+		if err := probeRunscFlags(context.Background(), bin, false, false, false, false, true); err != nil {
+			return nil, err
+		}
+	}
+	if checkpointMode != "full" && !automatic {
 		if err := probeReflink(filestoreDir); err != nil {
 			return nil, fmt.Errorf("filestore FICLONE probe: %w", err)
 		}
@@ -141,6 +147,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 			BackgroundRestore:     cfg.RuntimeConfig.Runsc.BackgroundRestore,
 			ReflinkFilestores:     checkpointMode == "reflink",
 			IncrementalFilestores: incremental,
+			AutomaticCheckpoints:  automatic,
 			MemoryDirtyTracking:   rc.MemoryDirtyTracking,
 			checkpointRoots:       roots,
 			LazyDemandOnly:        rc.LazyDemandOnly,
@@ -266,6 +273,13 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 	}
 	if err := util.ValidateRestoreDirectorySeparation(config.Directory, bundle); err != nil {
 		return err
+	}
+	if c, ok := r.runsc.(*Client); ok && c.Options.AutomaticCheckpoints {
+		// Complete the daemon-owned inputs before a stopping capture.
+		if err := writeCheckpointHosts(bundle, config.Directory); err != nil {
+			return err
+		}
+		return c.Checkpoint(ctx, config.ID, config.Directory, config.Compress, config.LeaveRunning)
 	}
 	state, seed, err := managedHostsCheckpointMaterial(bundle)
 	if err != nil {
@@ -419,7 +433,28 @@ func (r *Handler) Restore(
 		},
 	}
 	start := time.Now()
-	if err := r.runsc.Create(ctx, startArgs); err != nil {
+	imagePath := filepath.Join(config.CheckpointDir, checkpointImageName)
+	// Overlap opening the image with creation of the target Sentry. Join
+	// the one worker on every path, including create failure or cancellation.
+	var ready chan struct{}
+	var prepared *automaticImage
+	var prepErr error
+	if c, ok := r.runsc.(*Client); ok && c.Options.AutomaticCheckpoints {
+		ready = make(chan struct{})
+		go func() {
+			defer close(ready)
+			prepared, prepErr = prepareAutomaticImage(imagePath)
+		}()
+	}
+	createErr := r.runsc.Create(ctx, startArgs)
+	if ready != nil {
+		<-ready
+		if prepared != nil {
+			defer prepared.close()
+			startArgs.prepared = prepared
+		}
+	}
+	if err := errors.Join(createErr, prepErr); err != nil {
 		if errors.Is(err, errGenerationSetup) {
 			if cleanupNVProxyRootfs != nil {
 				err = errors.Join(err, cleanupNVProxyRootfs())
@@ -428,7 +463,6 @@ func (r *Handler) Restore(
 		}
 		return errors.Join(err, cleanupFailure())
 	}
-	imagePath := filepath.Join(config.CheckpointDir, checkpointImageName)
 	if err := r.runsc.Restore(ctx, startArgs, imagePath); err != nil {
 		return errors.Join(err, cleanupFailure())
 	}

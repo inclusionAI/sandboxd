@@ -99,6 +99,29 @@ Save and restore must use matching runtime builds. Drain sandboxes before replac
 
 Runsc checkpoints preserve managed `/etc/hosts` contents and existence, including empty or deleted files, without replay or regeneration for a new IP. For the writable layout, retain top-level `managed-hosts.json` and SHA-256-verified `rootfs-seed.tar` with the native checkpoint; the source sandbox may be deleted. Corrupt artifacts, incompatible layouts, checkpoint outputs overlapping the source bundle or another active output, and restore inputs overlapping the target bundle are rejected; output reservations last through cleanup. Old snapshots keep their original hosts layout; new-layout snapshots are not guaranteed to work with older sandboxd. Caller-owned mounts remain external.
 
+## Automatic runsc checkpoints
+
+The experimental `auto` policy delegates incremental tracking and publication to a matching Systrap runsc build. It requires no parent path, generation selection, Python composer or reflink probe. Use the complete matching runtime bundle on both nodes. The default remains `full`.
+
+```toml
+[plugin.runtime.checkpoint_sync]
+sync_output = true
+
+[plugin.runtime.runsc]
+platform = "systrap"
+checkpoint_mode = "auto"
+background_restore = true
+lazy_demand_only = true
+restore_map_unit = 65536
+extra_args = ["--net-raw=true", "--allow-packet-socket-write=true", "--restore-parent-pages=immutable", "--checkpoint-pin-dir=/shared/.private"]
+```
+
+The example assumes trusted immutable images. The private directory is operator-owned, writable, outside the public image tree and visible on the same mount as the checkpoint files. Configure it when open descriptors may become invalid on unlink from another storage client. It can be omitted on storage that preserves open files across unlink. A different device can force a full private copy. Do not collect or overwrite live private files. Keep runtime state, live overlays and the stopping recovery workspace on private storage. Avoid reusing the same runtime directory across nodes.
+
+The adapter supplies the normal OCI bundle, TAP and managed host files. On restore it opens the commit marker, state and page files, then the optional root filestore against one pinned directory, and donates the descriptors to the runtime. Runsc validates the image, tracks the immutable origin and promotes its own incremental head. The published runtime image is under `runsc/`. Transfer the entire checkpoint directory, including daemon-owned files. Restore into a new instance before deleting the source. Deletion means unlinking files, never changing their contents.
+
+Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. Leave `memory_dirty_tracking`, `checkpoint_rw_root` and `checkpoint_ro_root` unset. The automatic policy enables tracking internally. Multiple managed file-backed tmpfs mounts and separate read/write aliases currently require other modes. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
+
 ## Incremental runsc checkpoints
 
 Install a matching Systrap runsc bundle with lazy filestore adoption, extent snapshots and resumable publication. Use a local reflink-enabled XFS filestore and /usr/bin/python3 version 3.11 or later. Startup checks the configured runsc features and probes FICLONE for both reflink and incremental modes. KVM cannot use incremental mode. Unknown runsc configuration options are rejected.

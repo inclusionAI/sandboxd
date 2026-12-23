@@ -258,7 +258,8 @@ type RunscConfig struct {
 	// ExtraArgs supplies operator-owned runsc flags. Nil preserves --net-raw;
 	// an explicitly empty list disables that default.
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
-	// CheckpointMode selects full page serialization (default), incremental or reflink
+	// CheckpointMode selects full page serialization (default), runsc-managed
+	// automatic checkpoints ("auto"), or daemon-managed incremental or reflink
 	// snapshots of writable filestores. Reflink requires a matching runsc bundle
 	// and a shared reflink-capable filesystem for live and saved filestores.
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
@@ -422,10 +423,10 @@ func NormalizeRunscCheckpointMode(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", "full":
 		return "full", nil
-	case "reflink", "incremental":
+	case "reflink", "incremental", "auto":
 		return strings.ToLower(strings.TrimSpace(value)), nil
 	default:
-		return "", fmt.Errorf("runsc checkpoint_mode must be full, reflink or incremental, got %q", value)
+		return "", fmt.Errorf("runsc checkpoint_mode must be full, reflink, incremental or auto, got %q", value)
 	}
 }
 

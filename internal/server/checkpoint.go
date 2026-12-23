@@ -144,7 +144,8 @@ func (h *sandboxService) Checkpoint(
 		}
 	}
 	release := func() {}
-	if !retry {
+	// Only daemon-managed captures preserve an auxiliary copy for replay.
+	if !retry || !incremental {
 		release, err = h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.Labels[managedCollectionLabel], directory.path)
 		if err != nil {
 			cleanupErr := directory.cleanup()
@@ -185,7 +186,7 @@ func (h *sandboxService) Checkpoint(
 	release()
 	stopPending := errors.Is(captureErr, svc.ErrCheckpointSourceStopPending)
 	if captureErr != nil && !stopPending {
-		if incremental && !request.LeaveRunning {
+		if publisher != nil && !request.LeaveRunning {
 			_, pending, stateErr := publisher.CheckpointState(request.ID)
 			if pending || stateErr != nil {
 				return nil, status.Errorf(codes.FailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: %s: %v", request.ID, captureErr)

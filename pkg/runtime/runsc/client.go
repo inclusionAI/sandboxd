@@ -64,6 +64,7 @@ type Client struct {
 
 type Options struct {
 	IncrementalFilestores bool
+	AutomaticCheckpoints  bool
 	LazyDemandOnly        bool
 	RestoreMapUnit        uint64
 	checkpointRoots       checkpointRoots
@@ -81,6 +82,7 @@ type Options struct {
 }
 
 type StartArgs struct {
+	prepared    *automaticImage
 	ID          string
 	BundleDir   string
 	UserStdout  string
@@ -186,7 +188,13 @@ func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 	if args.ManagedFilestores && c.Options.checkpointRoots.rw != "" {
 		return errors.New("multiple managed filestores require a single reflink mount")
 	}
-	if incremental || c.Options.ReflinkFilestores || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
+	if c.Options.AutomaticCheckpoints {
+		if args.ManagedFilestores || args.FilestoreAdoptDir != "" {
+			return errors.New("automatic checkpoints cannot use separate managed filestores")
+		}
+		cmdArgs = append(cmdArgs, "--checkpoint-mode=auto")
+	}
+	if c.Options.AutomaticCheckpoints || incremental || c.Options.ReflinkFilestores || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
 		// Older kernels require identical mount objects for FICLONE. Fresh
 		// backing files must use the launcher's mount, like checkpoint files.
 		cmdArgs = append(cmdArgs, "--filestore-parent-mountns=true")
@@ -286,7 +294,7 @@ func validateExtraArgs(args []string) error {
 			return fmt.Errorf("invalid extra_args entry %q: use --name=value (including booleans)", arg)
 		}
 		switch name {
-		case "--memory-dirty-tracking", "--filestore-lazy-restore", "--restore-page-prefetch", "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
+		case "--checkpoint-mode", "--memory-dirty-tracking", "--filestore-lazy-restore", "--restore-page-prefetch", "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
 			return fmt.Errorf("extra_args cannot override sandboxd-managed flag %s", name)
 		}
 	}
@@ -334,7 +342,7 @@ func (c *Client) forSeededCreate(args StartArgs) (*Client, StartArgs, error) {
 
 func absoluteRunscPathFlag(key, value string) (string, error) {
 	switch key {
-	case "--log", "--debug-log", "--panic-log", "--coverage-report", "--pcap-log", "--final-metrics-log", "--profiling-metrics-log", "--profile-block", "--profile-cpu", "--profile-heap", "--profile-mutex", "--trace", "--pod-init-config", "--shared-root", "--TESTONLY-autosave-image-path":
+	case "--checkpoint-pin-dir", "--log", "--debug-log", "--panic-log", "--coverage-report", "--pcap-log", "--final-metrics-log", "--profiling-metrics-log", "--profile-block", "--profile-cpu", "--profile-heap", "--profile-mutex", "--trace", "--pod-init-config", "--shared-root", "--TESTONLY-autosave-image-path":
 		if value != "" && !(key == "--profiling-metrics-log" && value == "-") {
 			return absoluteHostPath(value)
 		}
@@ -557,6 +565,7 @@ func (c *Client) Checkpoint(
 }
 
 type restoreOpts struct {
+	AutoHead         bool        `json:"AutoHead,omitempty"`
 	MemoryGeneration string      `json:"memory_generation,omitempty"`
 	payload          filePayload `json:"-"`
 
@@ -617,13 +626,31 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	if err := callContextWithTimeout(ctx, conn, contMgrSetNetworkArgs, networkArgs, nil, 30*time.Second); err != nil {
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
-	files, havePagesFile, err := openRestoreFiles(imagePath)
-	if err != nil {
-		return fmt.Errorf("open checkpoint files for %s: %w", args.ID, err)
+	var files []*os.File
+	havePagesFile := false
+	if c.Options.AutomaticCheckpoints {
+		in := args.prepared
+		if in == nil {
+			in, err = prepareAutomaticImage(imagePath)
+			if err != nil {
+				return err
+			}
+			defer in.close()
+		}
+		if err := in.retain(state.Sandbox.CheckpointPins); err != nil {
+			return err
+		}
+		files, havePagesFile = in.files, true
+	} else {
+		files, havePagesFile, err = openRestoreFiles(imagePath)
+		if err != nil {
+			return fmt.Errorf("open checkpoint files for %s: %w", args.ID, err)
+		}
+		defer closeFiles(files)
 	}
-	defer closeFiles(files)
 
 	opts := &restoreOpts{
+		AutoHead:      c.Options.AutomaticCheckpoints,
 		payload:       filePayload{Files: files},
 		HavePagesFile: havePagesFile,
 		Background:    c.Options.BackgroundRestore || c.Options.LazyDemandOnly,
@@ -716,6 +743,106 @@ func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
 		previous.(*rpcClient).Close()
 	}
 	return nil
+}
+
+// automaticImage holds one pinned directory and its restore descriptors.
+// runsc interprets the manifest and manages the generation.
+type automaticImage struct {
+	dir   int
+	files []*os.File
+	info  []os.FileInfo
+}
+
+func (a *automaticImage) close() {
+	closeFiles(a.files)
+	unix.Close(a.dir)
+}
+
+func prepareAutomaticImage(imagePath string) (*automaticImage, error) {
+	dir := filepath.Dir(imagePath)
+	if err := rejectIncomplete(dir); err != nil {
+		return nil, err
+	}
+	dfd, err := unix.Open(filepath.Join(dir, "runsc"), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	a := &automaticImage{dir: dfd}
+	for i, name := range []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
+		fd, err := unix.Openat(dfd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		if i == 4 && errors.Is(err, unix.ENOENT) {
+			break
+		}
+		if err != nil {
+			a.close()
+			return nil, fmt.Errorf("open %s: %w", name, err)
+		}
+		f := os.NewFile(uintptr(fd), name)
+		a.files = append(a.files, f)
+		st, err := f.Stat()
+		if err != nil || !st.Mode().IsRegular() {
+			a.close()
+			return nil, fmt.Errorf("invalid checkpoint file %s", name)
+		}
+		a.info = append(a.info, st)
+		// Warm only metadata and the two fingerprint blocks. Ignore
+		// advisory errors and leave the pages stream entirely demand driven.
+		if i < 3 && st.Size() > 0 {
+			_ = unix.Fadvise(fd, 0, min(st.Size(), 1<<20), unix.FADV_WILLNEED)
+		} else if i == 4 && st.Size() >= 4096 {
+			_ = unix.Fadvise(fd, 0, 4096, unix.FADV_WILLNEED)
+			_ = unix.Fadvise(fd, st.Size()-4096, 4096, unix.FADV_WILLNEED)
+		}
+	}
+	return a, nil
+}
+
+func (a *automaticImage) retain(pins string) error {
+	if pins == "" {
+		return nil
+	}
+	origin := filepath.Join(pins, "origin")
+	if err := os.Mkdir(origin, 0700); err != nil {
+		return err
+	}
+	for i := 3; i < len(a.files); i++ {
+		f := a.files[i]
+		retained, err := retainOrigin(a.dir, f, a.info[i], filepath.Join(origin, f.Name()))
+		if err != nil {
+			return err
+		}
+		if retained != f {
+			a.files[i] = retained
+			f.Close()
+		}
+	}
+	return nil
+}
+
+// Keep the two lazy readers alive when an unlink on another client would
+// invalidate an open descriptor. runsc delete owns the instance directory.
+func retainOrigin(dfd int, f *os.File, st os.FileInfo, path string) (*os.File, error) {
+	if err := unix.Linkat(dfd, f.Name(), unix.AT_FDCWD, path, 0); err == nil {
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !os.SameFile(st, fi) {
+			return nil, errors.New("checkpoint changed while retaining origin")
+		}
+		return f, nil
+	} else if !errors.Is(err, unix.EXDEV) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EMLINK) && !errors.Is(err, unix.ENOSYS) {
+		return nil, err
+	}
+	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	_, err = io.CopyN(dst, f, st.Size())
+	if err = errors.Join(err, dst.Close()); err != nil {
+		return nil, err
+	}
+	return os.Open(path)
 }
 
 func openRestoreFiles(imagePath string) ([]*os.File, bool, error) {
@@ -1023,9 +1150,11 @@ type containerState struct {
 	ID      string `json:"id"`
 	Status  string `json:"status"`
 	Sandbox struct {
-		ID                string `json:"id"`
-		ControlSocketPath string `json:"controlSocketPath"`
-		Pid               int    `json:"pid"`
+		ID                 string `json:"id"`
+		CheckpointRecovery string `json:"checkpointRecovery"`
+		CheckpointPins     string `json:"checkpointPins"`
+		ControlSocketPath  string `json:"controlSocketPath"`
+		Pid                int    `json:"pid"`
 	} `json:"sandbox"`
 }
 

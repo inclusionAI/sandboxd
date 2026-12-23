@@ -79,7 +79,7 @@ func TestDefaultConfigUsesRunscSystrap(t *testing.T) {
 
 func TestRunscCheckpointMode(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
-		{"", "full"}, {"full", "full"}, {" Reflink ", "reflink"}, {"incremental", "incremental"},
+		{"", "full"}, {"full", "full"}, {" Reflink ", "reflink"}, {"incremental", "incremental"}, {" Auto ", "auto"},
 	} {
 		got, err := NormalizeRunscCheckpointMode(tc.input)
 		if err != nil || got != tc.want {

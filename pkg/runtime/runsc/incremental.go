@@ -393,6 +393,24 @@ func (r *Handler) CheckpointState(id string) (bool, bool, error) {
 		return false, false, nil
 	}
 	active, err := c.hasGenerationState(id)
+	if !active && err == nil && c.Options.AutomaticCheckpoints {
+		// The runtime owns replay. A stopping intent must survive runtime
+		// exit and block deletion until the caller retries the checkpoint.
+		state, err := c.loadState(id)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		if dir := state.Sandbox.CheckpointRecovery; dir != "" {
+			_, err := os.Lstat(filepath.Join(dir, "intent"))
+			if errors.Is(err, os.ErrNotExist) {
+				return false, false, nil
+			}
+			return false, err == nil, err
+		}
+	}
 	if !active || err != nil {
 		return false, false, err
 	}
@@ -828,7 +846,11 @@ func (r *Handler) waitStopped(ctx context.Context, id string) error {
 }
 
 func checkRunscIncrementalFlags(ctx context.Context, bin string, incremental, tracking, demand, unit bool) error {
-	if !incremental && !tracking && !demand && !unit {
+	return probeRunscFlags(ctx, bin, incremental, tracking, demand, unit, false)
+}
+
+func probeRunscFlags(ctx context.Context, bin string, incremental, tracking, demand, unit, automatic bool) error {
+	if !incremental && !tracking && !demand && !unit && !automatic {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -857,7 +879,7 @@ func checkRunscIncrementalFlags(ctx context.Context, bin string, incremental, tr
 		{incremental, "filestore-lazy-restore"}, {incremental, "filestore-extent-snapshot"}, {incremental, "resume-publish"},
 		{incremental, "skip-filestore-pages"}, {incremental, "filestore-snapshot-dir"}, {incremental, "filestore-adopt-dir"},
 		{tracking, "memory-dirty-tracking"}, {tracking, "memory-generation"}, {tracking, "memory-parent"},
-		{demand, "restore-page-prefetch"}, {unit, "restore-map-unit"},
+		{automatic, "checkpoint-mode"}, {demand, "restore-page-prefetch"}, {unit, "restore-map-unit"},
 	} {
 		if check.enabled && !flags["-"+check.name] && !flags["--"+check.name] {
 			return fmt.Errorf("runsc %s lacks required --%s", bin, check.name)
