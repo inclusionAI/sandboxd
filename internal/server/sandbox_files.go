@@ -274,7 +274,7 @@ func (h *sandboxService) prepareSandboxFiles(
 			}
 			source := filepath.Join(root, "resolv.conf")
 			if err := atomicWriteSandboxFile(source, content); err != nil {
-				return nil, fmt.Errorf("write managed resolver: %w", err)
+				return nil, fmt.Errorf("write sandbox resolver: %w", err)
 			}
 			prepared.mounts = append(prepared.mounts, sandboxFileMount("/etc/resolv.conf", source))
 		}
@@ -355,30 +355,69 @@ func (h *sandboxService) resolverContent(managed bool) ([]byte, error) {
 // The guest has a read-only bind of this private inode. A rename would
 // leave the guest reading the old file. Called under the per-sandbox lock
 // or before admission during recovery. Never write a caller-owned resolver.
-func (h *sandboxService) syncRuncResolver(id string, managed bool) (func() error, error) {
+func (h *sandboxService) syncRuncResolver(id string, managed bool, apply func() error) error {
 	name, err := util.JoinWithinRoot(h.config.RootDir, "containers", id, "sandbox-files", "resolv.conf")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	old, err := os.ReadFile(name)
 	if os.IsNotExist(err) {
 		if !managed {
-			return nil, nil
+			return apply()
 		}
-		return nil, fmt.Errorf("runc resolver is not managed by sandboxd: %w", errord.ErrFailedPrecondition)
+		return fmt.Errorf("runc resolver is not managed by sandboxd: %w", errord.ErrFailedPrecondition)
 	}
 	if err != nil {
-		return nil, err
+		return err
+	}
+	source := h.resolverSource(managed)
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("resolver source %s is not a regular file", source)
 	}
 	content, err := h.resolverContent(managed)
-	if err != nil || bytes.Equal(content, old) {
-		return nil, err
+	if err != nil {
+		return err
 	}
-	rollback := func() error { return os.WriteFile(name, old, 0644) }
-	if err := os.WriteFile(name, content, 0644); err != nil {
-		return nil, errors.Join(err, rollback())
+	// One write, no truncate. Keep the larger length so a concurrent
+	// multi-read cannot resume at the tail of the next version.
+	if len(content) < len(old) {
+		content = append(content, bytes.Repeat([]byte{'\n'}, len(old)-len(content))...)
 	}
-	return rollback, nil
+	if bytes.Equal(old, content) {
+		return apply()
+	}
+	f, err := os.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// Prepare both files before changing kernel policy. Never expose direct
+	// DNS while the old ACL still requires queries through the bridge.
+	if !managed {
+		if err := apply(); err != nil {
+			return err
+		}
+	}
+	rollback := func() error {
+		if len(old) < len(content) {
+			old = append(old, bytes.Repeat([]byte{'\n'}, len(content)-len(old))...)
+		}
+		_, err := f.WriteAt(old, 0)
+		return err
+	}
+	if _, err := f.WriteAt(content, 0); err != nil {
+		return errors.Join(err, rollback())
+	}
+	if managed {
+		if err := apply(); err != nil {
+			return errors.Join(err, rollback())
+		}
+	}
+	return nil
 }
 
 func managedResolverContent(gateway net.IP, resolverPath string) ([]byte, error) {

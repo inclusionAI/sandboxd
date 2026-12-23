@@ -20,6 +20,10 @@ Runc retains its private network namespace and ephemeral veth. Both packet backe
 
 Without a policy runc still uses direct DNS. Sandboxd binds a private read-only copy of the direct resolver, switches its contents to managed DNS for a nonempty policy, and restores direct DNS on clear. A failed replacement rolls back the file. Startup reconciles the file with persisted ACL state. Applications that cache resolver settings may need to reload them. If a caller owns the resolver mount, direct DNS is retained and a subsequent nonempty policy is rejected.
 
+The private resolver is a snapshot. Changes to the host file take effect on the next policy reconciliation or daemon recovery. Existing applications that cache resolver settings must reload them. Sandboxd writes managed DNS before enabling the ACL and restores direct DNS after clearing it. A missing or non-regular resolver source fails the update before policy changes. Retry a reported write failure after restoring filesystem health.
+
+Recovery skips stale runc metadata only if the ACL owner is gone and a successful runtime inventory also confirms absence. A live or ambiguous instance with missing ACL state or an externally removed host veth still blocks recovery. Drain the affected runtime and reconcile its recorded network resources before restarting. Never reuse the address while ownership is uncertain.
+
 When ACLs are disabled, all runtimes use direct DNS. These sandboxes use `plugin.runtime.direct_resolv_conf_path` when set, otherwise `plugin.runtime.resolv_conf_path`, unless an existing runtime or explicit mount owns the resolver destination. The direct override does not change the managed DNS proxy's upstream or generated resolver files. See [Resolver sources](runtime.md#resolver-sources) for precedence, namespace reachability, and update limitations.
 
 Do not enable the feature while the node has existing sandboxes. Their stored

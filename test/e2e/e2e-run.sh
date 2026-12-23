@@ -841,11 +841,15 @@ run_network_acl_checks() {
 
     log "testing ${runtime_name} network ACL updates"
     set_network_policy "${SANDBOX_ID}" deny-all
-    if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -qO- \
+    if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -O- \
         "http://${GATEWAY_IP}:${HTTP_PORT}/health.txt" \
         >"/tmp/${log_slug}-acl-deny.log" 2>&1; then
         cat "/tmp/${log_slug}-acl-deny.log" >&2
         fail "${runtime_name} deny-all policy allowed gateway HTTP"
+    fi
+    if ! grep -Eiq 'wget: .*timed out' "/tmp/${log_slug}-acl-deny.log"; then
+        cat "/tmp/${log_slug}-acl-deny.log" >&2
+        fail "${runtime_name} expected wget timeout under deny-all"
     fi
 
     set_network_policy "${SANDBOX_ID}" allow-http \

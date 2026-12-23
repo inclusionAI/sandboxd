@@ -106,8 +106,18 @@ func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string
 			}
 		}
 	}
+	runc, err := h.runcRestoreIDs(active, owners)
+	if err != nil {
+		return err
+	}
 	if err := restore(context.Background(), active, retained); err != nil {
 		return err
+	}
+	// A failed binding validation must not change any mounted resolver.
+	for _, id := range runc {
+		if err := h.syncRuncResolver(id, h.aclMgr.HasPolicy(id), func() error { return nil }); err != nil {
+			return fmt.Errorf("restore runc DNS for %s: %w", id, err)
+		}
 	}
 	if !h.runscACLRecoveryPending.Load() {
 		return nil
@@ -187,12 +197,6 @@ func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, r
 			}
 			return nil, nil, err
 		}
-		if current.Metadata.RuntimeHandler == config.RuntimeNameRunc && h.aclMgr != nil {
-			// A crash can interrupt either half of a resolver/policy switch.
-			if _, err := h.syncRuncResolver(id, h.aclMgr.HasPolicy(id)); err != nil {
-				return nil, nil, fmt.Errorf("restore runc DNS for %s: %w", id, err)
-			}
-		}
 		active[id] = binding
 	}
 	return active, retained, nil
@@ -229,4 +233,46 @@ func networkBinding(id string, network *networkmanager.NetResource) (networkacl.
 		host = hv
 	}
 	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: host}, nil
+}
+
+// A crash after runtime deletion and ACL retirement can leave metadata.
+// Skip only when both the owner and a fresh native inventory row are
+// missing. Live or unknown instances still require strict ACL restore.
+func (h *sandboxService) runcRestoreIDs(active map[string]networkacl.Binding, owners []string) ([]string, error) {
+	if h.aclMgr == nil {
+		return nil, nil
+	}
+	known := make(map[string]bool, len(owners))
+	for _, id := range owners {
+		known[id] = true
+	}
+	var ids []string
+	inspected := false
+	for id := range active {
+		current, err := h.sandboxManager.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		if current.Metadata.RuntimeHandler != config.RuntimeNameRunc {
+			continue
+		}
+		if !known[id] && !inspected {
+			states, err := h.sandboxManager.RuntimeInventory(config.RuntimeNameRunc, 10*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			for _, state := range states {
+				if state != nil {
+					known[state.ID] = true
+				}
+			}
+			inspected = true
+		}
+		if !known[id] {
+			delete(active, id)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
