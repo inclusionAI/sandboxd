@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inclusionAI/sandboxd/internal/util"
+	"golang.org/x/sync/singleflight"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,6 +30,9 @@ type catalog struct {
 	roots                    checkpointRoots
 	control, namespace, node string
 	controlDev               uint64
+	// Only concurrent checks of the same namespace may share a read.
+	// Keep no cached verdict across operations or GC fences.
+	namespaceChecks *singleflight.Group
 }
 
 type fileID struct {
@@ -131,7 +135,7 @@ func openCatalog(r checkpointRoots, control string) (*catalog, error) {
 	if !filepath.IsAbs(control) || filepath.Clean(control) != control || control == "/" || r.rw == "" {
 		return nil, errors.New("checkpoint reference root must be an absolute private control directory")
 	}
-	c := &catalog{roots: r, control: control}
+	c := &catalog{roots: r, control: control, namespaceChecks: new(singleflight.Group)}
 	fd, err := openCheckpointDir(control, &c.controlDev)
 	if err != nil {
 		return nil, err
@@ -232,6 +236,14 @@ func (c *catalog) initialize() error {
 }
 
 func (c *catalog) verify(dataRoot string, dev *uint64) error {
+	expected := *dev
+	_, err, _ := c.namespaceChecks.Do(fmt.Sprintf("%d:%s", expected, dataRoot), func() (any, error) {
+		return nil, c.verifyNamespace(dataRoot, expected)
+	})
+	return err
+}
+
+func (c *catalog) verifyNamespace(dataRoot string, expected uint64) error {
 	key, err := readKey(filepath.Join(c.control, "namespace"))
 	if err != nil {
 		return err
@@ -240,7 +252,6 @@ func (c *catalog) verify(dataRoot string, dev *uint64) error {
 		return errors.New("checkpoint catalog replaced")
 	}
 	path := filepath.Join(dataRoot, imageStore)
-	expected := *dev
 	fd, err := openCheckpointSubdir(dataRoot, &expected, path)
 	if err != nil {
 		return err

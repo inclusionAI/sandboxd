@@ -40,41 +40,60 @@ func (c *catalog) candidates(o owner, p *copyProvider) error {
 		return err
 	}
 	p.Version = 1
+	// A freshly restored sandbox has one generation for both resources.
+	// Reuse its checked directory and marker, but validate each member.
+	type sourceDir struct {
+		index int
+		ref   imageRef
+	}
+	opened := make(map[string]sourceDir, 2)
 	add := func(slot string, reader *imageRef, root bool) error {
 		dir := c.hidden(slot)
-		fd, err := openCheckpointSubdir(r.rw, &r.rwDev, filepath.Join(dir, "runsc"))
-		if err != nil {
-			if reader == nil && errors.Is(err, os.ErrNotExist) {
-				return nil
+		entry, ok := opened[slot]
+		if !ok {
+			fd, err := openCheckpointSubdir(r.rw, &r.rwDev, filepath.Join(dir, "runsc"))
+			if err != nil {
+				if reader == nil && errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
 			}
-			return err
-		}
-		defer unix.Close(fd)
-		var actual imageRef
-		if reader == nil {
-			// The runtime may have switched to this head before an interrupted
-			// online save returned. Only the Sentry can resolve that ambiguity.
-			a, err := openAutomaticImage(filepath.Join(dir, checkpointImageName), false)
+			defer unix.Close(fd)
+			var actual imageRef
+			if reader == nil {
+				// The runtime may have switched to this head before an interrupted
+				// online save returned. Only the Sentry can resolve that ambiguity.
+				a, err := openAutomaticImage(filepath.Join(dir, checkpointImageName), false)
+				if err != nil {
+					return err
+				}
+				defer a.close()
+				actual, err = describe(slot, a)
+				if err != nil {
+					return err
+				}
+				reader = &actual
+			} else {
+				// The publisher needs one member. The runsc CLI reopens that member
+				// and verifies the manifest against the live Sentry before capture.
+				if err := readMember(fd, refFile, &actual); err != nil {
+					return err
+				}
+			}
+			dup, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 			if err != nil {
 				return err
 			}
-			defer a.close()
-			actual, err = describe(slot, a)
-			if err != nil {
-				return err
-			}
-			reader = &actual
-		} else {
-			// The publisher needs one member. The runsc CLI reopens that member
-			// and verifies the manifest against the live Sentry before capture.
-			if err := readMember(fd, refFile, &actual); err != nil {
-				return err
-			}
-			if actual.Slot != slot || actual.Generation != reader.Generation || actual.Digest != reader.Digest {
-				return errors.New("retained image changed")
-			}
+			entry = sourceDir{len(p.files), actual}
+			opened[slot] = entry
+			p.files = append(p.files, os.NewFile(uintptr(dup), dir))
 		}
-		b := copyCandidate{Role: checkpointPagesName, Generation: actual.Generation, Digest: actual.Digest, Reader: reader.Pages, Copier: actual.Pages, DirFD: 3 + len(p.files)}
+		actual := entry.ref
+		if reader == nil || actual.Slot != slot || actual.Generation != reader.Generation || actual.Digest != reader.Digest {
+			return errors.New("retained image changed")
+		}
+		fd := int(p.files[entry.index].Fd())
+		b := copyCandidate{Role: checkpointPagesName, Generation: actual.Generation, Digest: actual.Digest, Reader: reader.Pages, Copier: actual.Pages, DirFD: 3 + entry.index}
 		if root {
 			if reader.Root == nil || actual.Root == nil {
 				return errors.New("missing retained root")
@@ -89,11 +108,6 @@ func (c *catalog) candidates(o owner, p *copyProvider) error {
 			return errors.New("retained copy source changed")
 		}
 		b.Copier.Dev = uint64(st.Dev)
-		dup, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return err
-		}
-		p.files = append(p.files, os.NewFile(uintptr(dup), dir))
 		p.Candidates = append(p.Candidates, b)
 		return nil
 	}

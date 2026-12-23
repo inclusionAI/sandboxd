@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
 
@@ -149,22 +150,6 @@ func (c *catalog) expose(slot, dest string) (imageRef, error) {
 		return zero, err
 	}
 	hidden := filepath.Join(dir, "runsc")
-	marker := filepath.Join(hidden, refFile)
-	if _, err := os.Lstat(marker); errors.Is(err, os.ErrNotExist) {
-		if err := writeRecord(marker, ref); err != nil {
-			return zero, err
-		}
-	} else if err != nil {
-		return zero, err
-	} else {
-		var saved imageRef
-		if err := readRecord(marker, &saved); err != nil {
-			return zero, err
-		}
-		if !sameImage(saved, ref) {
-			return zero, errors.New("publication record changed")
-		}
-	}
 	tmp, err := os.MkdirTemp(dest, ".runsc-link-")
 	if err != nil {
 		return zero, err
@@ -175,12 +160,25 @@ func (c *catalog) expose(slot, dest string) (imageRef, error) {
 		return zero, err
 	}
 	defer stage.Close()
-	for _, f := range a.files {
-		if err := unix.Linkat(a.dir, f.Name(), int(stage.Fd()), f.Name(), 0); err != nil {
-			return zero, err
+
+	// The immutable members and their reference are independent until
+	// publication. Join both paths before syncing and renaming the stage.
+	var group errgroup.Group
+	group.Go(func() error {
+		if err := ensureReference(hidden, ref); err != nil {
+			return err
 		}
-	}
-	if err := unix.Linkat(a.dir, refFile, int(stage.Fd()), refFile, 0); err != nil {
+		return unix.Linkat(a.dir, refFile, int(stage.Fd()), refFile, 0)
+	})
+	group.Go(func() error {
+		for _, f := range a.files {
+			if err := unix.Linkat(a.dir, f.Name(), int(stage.Fd()), f.Name(), 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err := group.Wait(); err != nil {
 		return zero, err
 	}
 	if err := stage.Sync(); err != nil {
@@ -193,6 +191,23 @@ func (c *catalog) expose(slot, dest string) (imageRef, error) {
 		return zero, err
 	}
 	return ref, nil
+}
+
+func ensureReference(hidden string, ref imageRef) error {
+	marker := filepath.Join(hidden, refFile)
+	if _, err := os.Lstat(marker); errors.Is(err, os.ErrNotExist) {
+		return writeRecord(marker, ref)
+	} else if err != nil {
+		return err
+	}
+	var saved imageRef
+	if err := readRecord(marker, &saved); err != nil {
+		return err
+	}
+	if !sameImage(saved, ref) {
+		return errors.New("publication record changed")
+	}
+	return nil
 }
 
 func sameImage(a, b imageRef) bool {

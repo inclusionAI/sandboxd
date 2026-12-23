@@ -11,6 +11,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRetainedSharedSourceDirectory(t *testing.T) {
+	c := testCatalog(t)
+	path := filepath.Join(c.roots.rw, "base")
+	publishFixture(t, c, "src", path, "G0")
+	in, err := prepareAutomaticImage(filepath.Join(path, checkpointImageName))
+	require.NoError(t, err)
+	defer in.close()
+	require.NoError(t, c.acquire("child", in))
+	var o owner
+	require.NoError(t, readRecord(c.ownerPath("child"), &o))
+	var p copyProvider
+	defer p.close()
+	require.NoError(t, c.candidates(o, &p))
+	require.Len(t, p.files, 1)
+	require.Len(t, p.Candidates, 2)
+	require.Equal(t, p.Candidates[0].DirFD, p.Candidates[1].DirFD)
+	require.NotEqual(t, p.Candidates[0].Role, p.Candidates[1].Role)
+	o.Origin.Digest = "invalid"
+	var bad copyProvider
+	defer bad.close()
+	require.Error(t, c.candidates(o, &bad))
+}
+
 func TestRetainedCandidatesAfterHeadAdvance(t *testing.T) {
 	c := testCatalog(t)
 	path := filepath.Join(c.roots.rw, "base")
@@ -111,4 +134,27 @@ func TestRetainedStoppedReplyLost(t *testing.T) {
 	n, err = c.collect()
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+}
+
+func TestRetainedFailedMarkerDoesNotExposeLinks(t *testing.T) {
+	c := testCatalog(t)
+	_, slot, err := c.reserve("writer", true)
+	require.NoError(t, err)
+	writeCompletedFixture(t, c, slot, "G1")
+	path := filepath.Join(c.roots.rw, "public")
+	require.NoError(t, os.Mkdir(path, 0700))
+	marker := filepath.Join(c.hidden(slot), "runsc", refFile)
+	require.NoError(t, writeRecord(marker, imageRef{Slot: slot, Generation: "wrong"}))
+	_, err = c.expose(slot, path)
+	require.ErrorContains(t, err, "publication record changed")
+	entries, err := os.ReadDir(path)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	n, err := c.collect()
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.NoError(t, os.Remove(marker))
+	ref, err := c.expose(slot, path)
+	require.NoError(t, err)
+	require.NoError(t, c.promote("writer", ref))
 }

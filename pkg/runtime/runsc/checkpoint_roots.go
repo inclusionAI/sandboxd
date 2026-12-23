@@ -83,7 +83,9 @@ func openCheckpointDir(path string, dev *uint64) (int, error) {
 		unix.Close(fd)
 		return -1, fmt.Errorf("checkpoint mount changed at %q", path)
 	}
-	*dev = uint64(st.Dev)
+	if *dev == 0 {
+		*dev = uint64(st.Dev)
+	}
 	return fd, nil
 }
 

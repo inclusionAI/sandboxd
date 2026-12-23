@@ -786,7 +786,13 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 	}
 	a := &automaticImage{dir: dfd}
 	for i, name := range []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
-		fd, err := unix.Openat(dfd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+		// A publisher only needs the manifest bytes. Keep the other
+		// identities pinned without opening additional data streams.
+		if !warm && i > 0 {
+			flags = unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW
+		}
+		fd, err := unix.Openat(dfd, name, flags, 0)
 		if i == 4 && errors.Is(err, unix.ENOENT) {
 			break
 		}
