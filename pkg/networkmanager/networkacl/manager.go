@@ -278,6 +278,9 @@ type Manager struct {
 	grantStop     chan struct{}
 	grantStopOnce sync.Once
 	grantWG       sync.WaitGroup
+
+	// Entries outlive a failed publish until repair or endpoint cleanup.
+	stagedPeers sync.Map // ifindex -> []domainPolicyKey
 }
 
 func New(config Config) (*Manager, error) {
@@ -1115,13 +1118,9 @@ func (m *Manager) collectDynamicState(ifindex int, generation, retiredTCP, activ
 	domains := deleteMatching(m.objects.DomainPolicies, func(k *domainPolicyKey, _ *domainPolicyValue) bool {
 		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
 	})
-	epochs := deleteMatching(m.objects.PeerEpochs, func(k *domainPolicyKey, _ *uint64) bool {
-		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
-	})
-	pending := deleteMatching(m.objects.UpdatingPeers, func(k *domainPolicyKey, _ *uint8) bool {
-		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
-	})
-	return errors.Join(carryErr, connections, fragments, domains, epochs, pending)
+	// A cookie alone cannot authorize a packet. Once the matching flows
+	// and fragments are gone, leave unused cookies to the bounded LRU.
+	return errors.Join(carryErr, connections, fragments, domains, m.clearPeerBarrier(uint32(ifindex)))
 }
 
 func (m *Manager) removePolicyMapLocked(ifindex int) error {
@@ -1636,14 +1635,21 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	// Stage the entire set before a single policy write activates the barrier.
 	// A reverse update after a failure keeps the full barrier until repaired.
 	if active.UpdateBarrier == 0 {
-		for i, key := range changed {
+		// Retry a failed cleanup before staging a different set.
+		if err := m.clearPeerBarrier(index); err != nil {
+			return err
+		}
+		if len(changed) != 0 {
+			m.stagedPeers.Store(index, changed)
+		}
+		for _, key := range changed {
 			if err := m.objects.UpdatingPeers.Put(&key, uint8(1)); err != nil {
-				return errors.Join(fmt.Errorf("stage DNS peer barrier: %w", err), m.clearPeerBarrier(changed[:i]))
+				return errors.Join(fmt.Errorf("stage DNS peer barrier: %w", err), m.clearPeerBarrier(index))
 			}
 		}
 		active.UpdateBarrier = barrierPeers
 		if err := m.objects.Policies.Update(index, &active, ebpf.UpdateExist); err != nil {
-			return errors.Join(fmt.Errorf("install DNS peer barrier: %w", err), m.clearPeerBarrier(changed))
+			return errors.Join(fmt.Errorf("install DNS peer barrier: %w", err), m.clearPeerBarrier(index))
 		}
 	}
 
@@ -1660,10 +1666,10 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 		}
 	}
 	if publishErr := m.objects.Policies.Update(index, &active, ebpf.UpdateExist); publishErr != nil {
-		// The scoped barrier is still live. Its keys must stay in the map.
+		// The scoped barrier is still live. Keep its exact keys for repair.
 		return errors.Join(err, fmt.Errorf("publish DNS update: %w", publishErr))
 	}
-	return errors.Join(err, m.clearPeerBarrier(changed))
+	return errors.Join(err, m.clearPeerBarrier(index))
 }
 
 const (
@@ -1679,10 +1685,17 @@ func deletePeerKey(table *ebpf.Map, key domainPolicyKey) error {
 	return err
 }
 
-func (m *Manager) clearPeerBarrier(changed []domainPolicyKey) error {
+func (m *Manager) clearPeerBarrier(index uint32) error {
+	staged, ok := m.stagedPeers.Load(index)
+	if !ok {
+		return nil
+	}
 	var err error
-	for _, key := range changed {
+	for _, key := range staged.([]domainPolicyKey) {
 		err = errors.Join(err, deletePeerKey(m.objects.UpdatingPeers, key))
+	}
+	if err == nil {
+		m.stagedPeers.Delete(index)
 	}
 	return err
 }

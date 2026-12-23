@@ -720,9 +720,13 @@ func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	check(out, first, pass)
 	check(in, reply, pass)
 
+	// Simulate a failed publish, then retire and reuse this exact generation.
+	require.NoError(t, manager.objects.UpdatingPeers.Put(key, uint8(1)))
+	manager.stagedPeers.Store(uint32(1), []domainPolicyKey{key})
 	require.NoError(t, manager.deleteDynamicStateLocked(1, active.Generation, 0))
-	var epoch uint64
-	require.ErrorIs(t, manager.objects.PeerEpochs.Lookup(key, &epoch), ebpf.ErrKeyNotExist)
+	var pending uint8
+	require.ErrorIs(t, manager.objects.UpdatingPeers.Lookup(key, &pending), ebpf.ErrKeyNotExist)
+	// The cookie may remain, but it carries no authorization by itself.
 	check(in, reply, drop)
 	check(out, tail, drop)
 }
