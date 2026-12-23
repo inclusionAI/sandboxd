@@ -896,6 +896,11 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		}
 	}
 	if attach {
+		// The policy is pinned, but replacement classifiers start with an
+		// empty UPDATING_PEERS map. Protect both directions before handoff.
+		if err := m.promotePeerBarrier(key, &active); err != nil {
+			return err
+		}
 		// Keep staged maps on partial attachment until lifecycle cleanup.
 		if err := m.attachLocked(next); err != nil {
 			return err

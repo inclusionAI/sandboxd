@@ -555,6 +555,52 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
+func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
+	host := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "aclrestore0"}}
+	require.NoError(t, netlink.LinkAdd(host))
+	defer netlink.LinkDel(host)
+	old := persistedEntry{
+		IfIndex: host.Index, HostVeth: host.Name, Generation: 1, IP: "10.88.0.2",
+		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
+			EgressDefaultAction: actionAllow, Rules: []TrafficRule{{PeerDomain: "blocked.example", Action: actionDeny}},
+		}},
+	}
+	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1), ownedQdiscs: make(map[int]struct{})}
+	require.NoError(t, m.loadBPF())
+	active, err := compileBPFPolicy(old)
+	require.NoError(t, err)
+	active.UpdateBarrier = barrierPeers
+	index := uint32(host.Index)
+	peer := domainPolicyKey{Generation: old.Generation, IfIndex: index, PeerIP: ipv4Value(net.ParseIP("192.0.2.21"))}
+	require.NoError(t, m.objects.UpdatingPeers.Put(peer, uint8(1)))
+	require.NoError(t, m.objects.Policies.Put(index, active))
+	require.NoError(t, m.attachLocked(old))
+	initial := assertACLFilterCount(t, host, 2)
+	require.NoError(t, m.objects.close())
+
+	// The new classifiers have an empty UPDATING_PEERS map. Fail staging
+	// after replacing the filters so the pinned generation stays active.
+	m = &Manager{bridgeIP: m.bridgeIP}
+	require.NoError(t, m.loadBPF())
+	defer m.objects.close()
+	defer m.objects.Policies.Delete(index)
+	var flag uint8
+	require.ErrorIs(t, m.objects.UpdatingPeers.Lookup(peer, &flag), ebpf.ErrKeyNotExist)
+	next := old
+	next.Generation++
+	next.DomainGrants = []persistedDomainGrant{{IP: "invalid", ExpiresAt: time.Now().Add(time.Minute).UnixNano()}}
+	require.ErrorContains(t, m.applyLocked(old, next, reconcileEndpoint), "stage derived domain grants")
+	require.NotEqual(t, initial, assertACLFilterCount(t, host, 2))
+	require.NoError(t, m.objects.Policies.Lookup(index, &active))
+	require.Equal(t, old.Generation, active.Generation)
+	require.Equal(t, uint8(barrierAll), active.UpdateBarrier)
+	next.DomainGrants = nil
+	require.NoError(t, m.applyLocked(old, next, reconcileEndpoint))
+	require.NoError(t, m.objects.Policies.Lookup(index, &active))
+	require.Equal(t, next.Generation, active.Generation)
+	require.Zero(t, active.UpdateBarrier)
+}
+
 func TestIntegrationSuccessfulRecoveryClearsExistingDomainBarrier(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	_ = os.RemoveAll(pinRoot)
