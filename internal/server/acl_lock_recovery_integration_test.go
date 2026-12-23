@@ -7,7 +7,14 @@ package server
 
 import (
 	"context"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager/networkacl"
+	"golang.org/x/sys/unix"
+	"net"
+	"os"
+	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -202,8 +209,19 @@ func TestIntegrationACLRecoveryRejectsProxyOnKata(t *testing.T) {
 	_, err := f.service.sandboxManager.RuntimeInventory(config.RuntimeNameRunsc, time.Second)
 	require.NoError(t, err)
 	// A valid V2 extension must not enroll a running Kata sandbox in selective delivery.
+	proxy := aclProxyPolicy()
+	_, err = f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id, NetworkPolicy: proxy})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, err.Error(), "unsupported runtime")
+	// The original unconditional replacement API remains available.
+	response, err := f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id})
+	require.NoError(t, err)
+	require.Equal(t, &runtime.SetNetworkPolicyResponse{}, response)
+}
+
+func aclProxyPolicy() *runtime.NetworkPolicy {
 	deny := runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_DENY
-	proxy := &runtime.NetworkPolicy{SchemaVersion: 2, Traffic: &runtime.TrafficPolicy{
+	return &runtime.NetworkPolicy{SchemaVersion: 2, Traffic: &runtime.TrafficPolicy{
 		IngressDefaultAction: deny, EgressDefaultAction: deny,
 		Rules: []*runtime.TrafficRule{{
 			Action:    runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_ALLOW,
@@ -213,11 +231,64 @@ func TestIntegrationACLRecoveryRejectsProxyOnKata(t *testing.T) {
 			Delivery:  runtime.TrafficDelivery_PROXY.Enum(),
 		}},
 	}}
-	_, err = f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id, NetworkPolicy: proxy})
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.Contains(t, err.Error(), "selective egress unavailable")
-	// The original unconditional replacement API remains available.
-	response, err := f.service.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id})
+
+}
+
+func TestIntegrationACLRecoverySelectiveAdmission(t *testing.T) {
+	f := newACLStartFixture(t, config.NatBackendIptables)
+	f.policy = aclProxyPolicy()
+	s := f.service
+	t.Run("runsc pending", func(t *testing.T) {
+		require.Equal(t, codes.Unavailable, status.Code(<-f.launch(t, "sbox-pending-runsc", config.RuntimeNameRunsc)))
+	})
+	t.Run("runc unavailable", func(t *testing.T) {
+		err := <-f.launch(t, "sbox-cold-runc", config.RuntimeNameRunc)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.ErrorContains(t, err, "listener")
+	})
+	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+		var sockErr error
+		if err := raw.Control(func(fd uintptr) { sockErr = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1) }); err != nil {
+			return err
+		}
+		return sockErr
+	}}
+	ln, err := lc.Listen(f.ctx, "tcp4", "0.0.0.0:0")
 	require.NoError(t, err)
-	require.Equal(t, &runtime.SetNetworkPolicyResponse{}, response)
+	t.Cleanup(func() { _ = ln.Close() })
+	require.NoError(t, s.aclMgr.Close())
+	mgr, err := networkacl.New(networkacl.Config{Backend: config.NatBackendIptables, BridgeIP: s.interfaceMgr.BridgeIp, BridgeName: networkmanager.BridgeName, Store: f.db, SelectiveEgressPort: uint16(ln.Addr().(*net.TCPAddr).Port)})
+	require.NoError(t, err)
+	s.aclMgr = mgr
+	list, err := s.ListAvailableRuntimes(f.ctx, &runtime.ListAvailableRuntimesRequest{})
+	require.NoError(t, err)
+	ready := map[string]bool{}
+	for _, info := range list.Runtimes {
+		ready[info.RuntimeClass] = info.SelectiveEgressV1
+	}
+	require.True(t, ready[config.RuntimeNameRunc])
+	require.False(t, ready[config.RuntimeNameRunsc])
+	require.False(t, ready[config.RuntimeNameKata])
+	const id = "sbox-selective-runc"
+	call, done := f.start(t, id, config.RuntimeNameRunc)
+	call.finish <- nil
+	require.NoError(t, <-done)
+	update := func(policy *runtime.NetworkPolicy) error {
+		_, err := s.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id, NetworkPolicy: policy})
+		return err
+	}
+	require.NoError(t, update(nil))
+	require.NoError(t, update(f.policy))
+	require.NoError(t, ln.Close())
+	require.Eventually(t, func() bool { return !s.aclMgr.SelectiveReady() }, 10*time.Second, 100*time.Millisecond)
+	require.NoError(t, update(nil))
+	name := filepath.Join(s.config.RootDir, "containers", id, "sandbox-files", "resolv.conf")
+	before, err := os.ReadFile(name)
+	require.NoError(t, err)
+	err = update(f.policy)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "listener")
+	after, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }
