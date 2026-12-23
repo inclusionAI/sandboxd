@@ -46,6 +46,13 @@ type CheckpointHandler interface {
 	Restore(context.Context, StartConfig) error
 }
 
+// OrphanGenerationReconciler cleans up unpublished generation directories (and
+// any remote pins they created) that have neither published sandbox metadata
+// nor native runtime state after a crash before runtime creation.
+type OrphanGenerationReconciler interface {
+	ReconcileOrphanGenerations(ctx context.Context, activeIDs map[string]bool) error
+}
+
 // CheckpointRestoreCapabilities describes the optional application-facing
 // handoff interface exposed inside a restored sandbox. Empty paths mean the
 // runtime supports transparent checkpoint/restore without application help.

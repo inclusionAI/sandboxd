@@ -85,11 +85,20 @@ func (m *Manager) recoverRuntimeStates() {
 // Called only inside runsc's single in-flight poll. A failed cleanup is retried
 // on the next successful inventory, before runsc can be advertised again.
 func (m *Manager) reconcileStoppedRunscStates(ctx context.Context, handler svc.Handler, states []*svc.State) error {
+	activeIDs := make(map[string]bool)
+	for _, id := range m.sandboxes.Keys() {
+		activeIDs[id] = true
+	}
 	for _, state := range states {
-		if state == nil || !config.IsValidSandboxID(state.ID) || m.sandboxes.Has(state.ID) {
+		if state == nil {
+			continue
+		}
+		if !config.IsValidSandboxID(state.ID) || m.sandboxes.Has(state.ID) {
+			activeIDs[state.ID] = true
 			continue
 		}
 		if state.Status != svc.SandboxStatusExited || state.InitProcessPid > 0 {
+			activeIDs[state.ID] = true
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -99,6 +108,11 @@ func (m *Manager) reconcileStoppedRunscStates(ctx context.Context, handler svc.H
 			return fmt.Errorf("delete stopped orphan runsc sandbox %s: %w", state.ID, err)
 		}
 		logrus.Infof("retired stopped orphan runsc sandbox %s during startup recovery", state.ID)
+	}
+	if reconciler, ok := handler.(svc.OrphanGenerationReconciler); ok {
+		if err := reconciler.ReconcileOrphanGenerations(ctx, activeIDs); err != nil {
+			return err
+		}
 	}
 	return nil
 }

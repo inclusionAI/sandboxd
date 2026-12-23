@@ -63,16 +63,18 @@ type Client struct {
 }
 
 type Options struct {
-	ExtraArgs          []string
-	Platform           string
-	FilestoreDir       string
-	OverlayTmpfsSize   string
-	DebugLogPath       string
-	IgnoreCgroups      bool
-	PlatformDevicePath string
-	CheckpointDirectIO bool
-	BackgroundRestore  bool
-	ReflinkFilestores  bool
+	checkpointRoots     checkpointRoots
+	MemoryDirtyTracking bool
+	ExtraArgs           []string
+	Platform            string
+	FilestoreDir        string
+	OverlayTmpfsSize    string
+	DebugLogPath        string
+	IgnoreCgroups       bool
+	PlatformDevicePath  string
+	CheckpointDirectIO  bool
+	BackgroundRestore   bool
+	ReflinkFilestores   bool
 }
 
 type StartArgs struct {
@@ -649,6 +651,9 @@ func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
 }
 
 func openRestoreFiles(imagePath string) ([]*os.File, bool, error) {
+	if err := rejectIncomplete(filepath.Dir(imagePath)); err != nil {
+		return nil, false, err
+	}
 	image, err := os.Open(imagePath)
 	if err != nil {
 		return nil, false, fmt.Errorf("open checkpoint image: %w", err)

@@ -282,6 +282,12 @@ func (r *Handler) Restore(
 	if err != nil {
 		return err
 	}
+	if client, ok := r.runsc.(*Client); ok {
+		config.CheckpointDir, err = client.Options.checkpointRoots.restoreDir(config.CheckpointDir)
+		if err != nil {
+			return err
+		}
+	}
 	adoptDir, err := filestoreRestoreDirectory(config.CheckpointDir)
 	if err != nil {
 		return fmt.Errorf("validate runsc checkpoint filestores: %w", err)
