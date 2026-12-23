@@ -74,7 +74,10 @@ func writePrivateJSON(path string, value any, mode os.FileMode) error {
 	}
 	_, writeErr := file.Write(data)
 	syncErr := file.Sync()
-	return errors.Join(writeErr, syncErr, file.Close())
+	if err := errors.Join(writeErr, syncErr, file.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }
 
 func applyDinDStorage(request *runtime.StartRequest, extra map[string]json.RawMessage, layout *dindLayout) error {
@@ -196,6 +199,32 @@ func (h *sandboxService) configureDinDRequest(request *runtime.StartRequest, che
 	return &record, nil
 }
 
+// Stage outside records so a crash during the write cannot expose partial JSON.
+// Publish without replacement before Pending becomes durable. GC can see the
+// record immediately, but must take the same lease lock and recheck its links.
+func (h *sandboxService) publishDinDStart(ctx context.Context, record *dindRecord) (finish func(), published bool, err error) {
+	root := h.config.DinDStateRoot()
+	id := record.CollectionID
+	staged := filepath.Join(root, "leases", id+".json")
+	if err := writePrivateJSON(staged, record, 0600); err != nil {
+		return nil, false, err
+	}
+	defer os.Remove(staged)
+	records := filepath.Join(root, "records")
+	finish, err = h.pinDinDOperation(ctx, id, func() error {
+		if err := os.Link(staged, filepath.Join(records, id+".json")); err != nil {
+			return err
+		}
+		published = true
+		dir, err := os.Open(records)
+		if err != nil {
+			return err
+		}
+		return errors.Join(dir.Sync(), dir.Close())
+	})
+	return finish, published, err
+}
+
 // Create the collection and pull images only after Start has admitted the
 // restore, reserved its ID and validated the target directory.
 func (h *sandboxService) prepareDinDCollection(ctx context.Context, record *dindRecord, checkpointDir string) (func(), error) {
@@ -226,7 +255,6 @@ func (h *sandboxService) prepareDinDCollection(ctx context.Context, record *dind
 	if !config.IsValidSandboxID(record.SandboxID) {
 		return nil, fmt.Errorf("missing reserved DinD sandbox ID")
 	}
-	var finish func()
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return nil, err
@@ -243,10 +271,6 @@ func (h *sandboxService) prepareDinDCollection(ctx context.Context, record *dind
 		return nil, err
 	}
 	discard := func() {
-		_ = os.Remove(filepath.Join(root, "records", id+".json"))
-		if finish != nil {
-			finish()
-		}
 		_ = unix.Unmount(collection, 0)
 		_ = os.RemoveAll(collection)
 	}
@@ -277,22 +301,23 @@ func (h *sandboxService) prepareDinDCollection(ctx context.Context, record *dind
 		discard()
 		return nil, err
 	}
-	// Publish only after pinning. Before publication GC cannot see the
-	// collection, so a failed start must also remove its anchor.
-	var err error
-	finish, err = h.pinDinDOperation(ctx, id)
-	if err == nil {
-		err = writePrivateJSON(filepath.Join(root, "records", id+".json"), record, 0600)
-	}
-	if err != nil {
+	finish, published, err := h.publishDinDStart(ctx, record)
+	if err != nil && !published {
 		discard()
 		return nil, errors.Join(err, os.Remove(filepath.Join(root, "leases", id)))
 	}
+	// Once visible, even a failed pin must go through fenced collection.
 	rollback := func() {
-		finish()
+		if finish != nil {
+			finish()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, _ = h.collectDinDCollection(ctx, id)
+	}
+	if err != nil {
+		rollback()
+		return nil, err
 	}
 	for chain, image := range saved.Images {
 		if err := h.imageMod.RestoreDinD(id, chain, image); err != nil {

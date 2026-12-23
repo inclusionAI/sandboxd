@@ -220,7 +220,7 @@ func TestGuestPullDigestConversionEligibility(t *testing.T) {
 			h.imageMod = mod
 			id := strings.Repeat("f", 32)
 			require.NoError(t, h.dindLeases().Create(id))
-			unpin, err := h.pinDinDOperation(t.Context(), id)
+			unpin, err := h.pinDinDOperation(t.Context(), id, nil)
 			require.NoError(t, err)
 			defer unpin()
 

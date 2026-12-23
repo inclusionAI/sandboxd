@@ -594,7 +594,7 @@ func TestDinDInterruptedPublication(t *testing.T) {
 			require.NoError(t, os.MkdirAll(filepath.Join(root, "records"), 0700))
 			require.NoError(t, writePrivateJSON(filepath.Join(root, "records", record.CollectionID+".json"), record, 0600))
 			require.NoError(t, h.dindLeases().Create(record.CollectionID))
-			_, err := h.pinDinDOperation(t.Context(), record.CollectionID)
+			_, err := h.pinDinDOperation(t.Context(), record.CollectionID, nil)
 			require.NoError(t, err)
 			bundle := filepath.Join(h.config.RootDir, "containers", id)
 			require.NoError(t, os.MkdirAll(bundle, 0700))
@@ -680,4 +680,165 @@ func TestDinDXPURollbackRetainsPendingAttempt(t *testing.T) {
 	handler.fail = false
 	h.reapFailedXPUStarts()
 	require.NoFileExists(t, path)
+}
+
+// Restart from disk without running the failed Start's rollback.
+func TestDinDStartPublication(t *testing.T) {
+	for _, stage := range []string{"partial", "conflict", "cancel", "before-pin", "pending", "live", "missing", "corrupt", "mismatch"} {
+		t.Run(stage, func(t *testing.T) {
+			h := newTestService(t, nil)
+			h.sandboxManager.Stop()
+			ctx := t.Context()
+			root := h.config.DinDStateRoot()
+			id := strings.Repeat("a", 32)
+			record := testDinDRecord(id, "sbox-publish")
+			path := filepath.Join(root, "records", id+".json")
+			staged := filepath.Join(root, "leases", id+".json")
+			pending := filepath.Join(root, "pending")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+			require.NoError(t, h.dindLeases().Create(id))
+			restarted := &sandboxService{config: h.config}
+			switch stage {
+			case "partial":
+				require.NoError(t, os.WriteFile(staged, []byte("{"), 0600))
+				_, published, err := h.publishDinDStart(ctx, &record)
+				require.ErrorIs(t, err, os.ErrExist)
+				require.False(t, published)
+				require.Empty(t, mustReadPending(t, pending))
+				require.NoFileExists(t, path)
+				require.NoError(t, validateDinDRecords(root))
+				require.NoError(t, restarted.recoverPendingDinDStarts(ctx))
+				return
+			case "conflict":
+				other := testDinDRecord(id, "sbox-other")
+				require.NoError(t, writePrivateJSON(path, other, 0600))
+			case "cancel":
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			case "before-pin":
+				// Force the pending link to fail after the record becomes visible.
+				require.NoError(t, os.Remove(pending))
+			}
+			_, published, err := h.publishDinDStart(ctx, &record)
+			require.NoFileExists(t, staged)
+			switch stage {
+			case "conflict", "cancel":
+				require.Error(t, err)
+				require.False(t, published)
+				require.Empty(t, mustReadPending(t, pending))
+				if stage == "conflict" {
+					got, err := readDinDRecord(root, id)
+					require.NoError(t, err)
+					require.Equal(t, "sbox-other", got.SandboxID)
+				} else {
+					require.NoFileExists(t, path)
+				}
+				return
+			case "before-pin":
+				require.Error(t, err)
+				require.True(t, published)
+				require.NoError(t, validateDinDRecords(root))
+				require.NoError(t, restarted.recoverPendingDinDStarts(ctx))
+				collected, err := h.dindLeases().Collect(ctx, id, func() error { return os.Remove(path) })
+				require.NoError(t, err)
+				require.True(t, collected)
+				require.NoFileExists(t, filepath.Join(root, "leases", id))
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, published)
+			require.Len(t, mustReadPending(t, pending), 1)
+			got, err := readDinDRecord(root, id)
+			require.NoError(t, err)
+			require.Equal(t, record, got)
+			switch stage {
+			case "missing", "corrupt", "mismatch":
+				switch stage {
+				case "missing":
+					require.NoError(t, os.Remove(path))
+				case "mismatch":
+					require.NoError(t, os.Remove(path))
+					other := testDinDRecord(strings.Repeat("b", 32), record.SandboxID)
+					require.NoError(t, writePrivateJSON(path, other, 0600))
+				case "corrupt":
+					require.NoError(t, os.WriteFile(path, []byte("{"), 0600))
+				}
+				require.Error(t, restarted.recoverPendingDinDStarts(ctx))
+				require.Len(t, mustReadPending(t, pending), 1)
+				return
+			case "live":
+				_, err := h.claimDinDSandbox(ctx, &record)
+				require.NoError(t, err)
+				bundle := filepath.Join(h.config.RootDir, "containers", record.SandboxID)
+				require.NoError(t, os.MkdirAll(bundle, 0700))
+				data, err := proto.Marshal(&runtime.SandboxMetadata{ID: record.SandboxID, RuntimeHandler: "runsc", DindCollectionID: id})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(bundle, config.SandboxMetaFile), data, 0600))
+			}
+			require.NoError(t, validateDinDRecords(root))
+			require.NoError(t, restarted.recoverPendingDinDStarts(ctx))
+			require.NoError(t, restarted.recoverPendingDinDStarts(ctx))
+			require.Empty(t, mustReadPending(t, pending))
+			collected, err := restarted.dindLeases().Collect(ctx, id, func() error { return os.Remove(path) })
+			require.NoError(t, err)
+			require.Equal(t, stage != "live", collected)
+			if stage == "live" {
+				require.FileExists(t, path)
+				require.NoError(t, restarted.dindLeases().VerifyPin(ctx, id, filepath.Join(h.ownerDirectory(record.SandboxID), record.ownerFile())))
+			}
+		})
+	}
+}
+
+func mustReadPending(t *testing.T, path string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(path)
+	require.NoError(t, err)
+	return entries
+}
+
+// A crash before publication leaves no record for startup GC to enumerate.
+// A retry reserves the same sandbox ID but owns a different lease.
+func TestDinDRetryAfterStagedRecord(t *testing.T) {
+	ctx := t.Context()
+	h := newTestService(t, nil)
+	defer h.sandboxManager.Stop()
+	root := h.config.DinDStateRoot()
+	first := testDinDRecord(strings.Repeat("a", 32), "sbox-retry")
+	staged := filepath.Join(root, "leases", first.CollectionID+".json")
+	anchor := filepath.Join(root, "leases", first.CollectionID)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "records"), 0700))
+	require.NoError(t, h.dindLeases().Create(first.CollectionID))
+	require.NoError(t, writePrivateJSON(staged, first, 0600))
+
+	require.NoError(t, validateDinDRecords(root))
+	require.NoError(t, h.recoverPendingDinDStarts(ctx))
+	require.NoError(t, h.recoverDinDCollections(ctx))
+	require.FileExists(t, staged)
+	require.FileExists(t, anchor)
+
+	retry := testDinDRecord(strings.Repeat("b", 32), first.SandboxID)
+	id := retry.CollectionID
+	require.NoError(t, h.dindLeases().Create(id))
+	finish, published, err := h.publishDinDStart(ctx, &retry)
+	require.NoError(t, err)
+	require.True(t, published)
+	release, err := h.claimDinDSandbox(ctx, &retry)
+	require.NoError(t, err)
+	finish()
+	collected, err := h.collectDinDCollection(ctx, id)
+	require.NoError(t, err)
+	require.False(t, collected)
+	release()
+
+	// Exercise real lease retirement with file-only cleanup in place of unmounts.
+	path := filepath.Join(root, "records", id+".json")
+	collected, err = h.dindLeases().Collect(ctx, id, func() error { return os.Remove(path) })
+	require.NoError(t, err)
+	require.True(t, collected)
+	require.NoFileExists(t, path)
+	require.NoFileExists(t, filepath.Join(root, "leases", id))
+	require.FileExists(t, anchor)
+	require.FileExists(t, staged)
 }

@@ -110,11 +110,22 @@ func (s Store) lock(ctx context.Context, id string, allowRetired bool, mode int)
 // Pin creates a new durable reference while fenced against retirement. An
 // existing path belongs to another acquisition and is never adopted.
 func (s Store) Pin(ctx context.Context, id, path string) error {
+	return s.PinAfter(ctx, id, path, nil)
+}
+
+// PinAfter runs publish under the retirement lock before creating the pin.
+// If pinning fails after publication, only Collect may retire the collection.
+func (s Store) PinAfter(ctx context.Context, id, path string, publish func() error) error {
 	f, err := s.Lock(ctx, id, false)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if publish != nil {
+		if err := publish(); err != nil {
+			return err
+		}
+	}
 	if err := os.Link(s.anchor(id), path); err != nil {
 		return fmt.Errorf("pin managed collection (requires the same local filesystem and a fresh owner): %w", err)
 	}

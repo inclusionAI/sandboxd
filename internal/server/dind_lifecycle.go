@@ -272,13 +272,13 @@ func dindOwnerName(sandboxID string) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func (h *sandboxService) pinDinDOperation(ctx context.Context, id string) (func(), error) {
+func (h *sandboxService) pinDinDOperation(ctx context.Context, id string, publish func() error) (func(), error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(h.config.DinDStateRoot(), "pending", id+"."+hex.EncodeToString(nonce[:]))
-	if err := h.dindLeases().Pin(ctx, id, path); err != nil {
+	if err := h.dindLeases().PinAfter(ctx, id, path, publish); err != nil {
 		return nil, err
 	}
 	return func() {
