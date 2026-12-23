@@ -207,5 +207,5 @@ func (h *sandboxService) aclBinding(id string) (networkacl.Binding, error) {
 	if network.Interface == nil || network.Interface.Name == "" {
 		return networkacl.Binding{}, fmt.Errorf("sandbox %s network endpoint is missing", id)
 	}
-	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: network.Interface.Name}, nil
+	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: network.Interface.Name, GuestMAC: network.GuestHardwareAddr()}, nil
 }

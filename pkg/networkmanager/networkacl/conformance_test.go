@@ -599,9 +599,13 @@ func (f *aclConformanceFixture) assertActiveTCPInvalidated(t *testing.T, update 
 
 func (f *aclConformanceFixture) assertActiveTCP(t *testing.T, update func(), survives bool) {
 	t.Helper()
+	f.assertActiveTCPTo(t, net.JoinHostPort(f.topology.remoteIP.String(), "18080"), update, survives)
+}
+
+func (f *aclConformanceFixture) assertActiveTCPTo(t *testing.T, address string, update func(), survives bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	address := net.JoinHostPort(f.topology.remoteIP.String(), "18080")
 	command := aclHelperCommand(ctx, f.topology.sandboxNamespace, "tcp-session", address, 64)
 	stdin, err := command.StdinPipe()
 	require.NoError(t, err)

@@ -721,6 +721,11 @@ func (b *iptablesBackend) compileRulesForSandbox(
 	replyMark := aclConnectionMarkSpec(replyRole)
 	selective := policy.RequiresProxy()
 	if b.steering != nil && !selective {
+		// A new outbound SYN can reuse a former proxy tuple. Clear just
+		// its retired path bit, never the opposite endpoint's ACL role.
+		if direction == directionEgress {
+			rules = append(rules, []string{"-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "--ctdir", "ORIGINAL", "-j", "CONNMARK", "--set-xmark", fmt.Sprintf("0/0x%x", proxyBit)})
+		}
 		retired := aclConnectionMarkSpec(aclConnectionSourceBit | proxyBit)
 		rules = append(rules, []string{"-p", "tcp", "!", "--syn", "-m", "connmark", "--mark", retired, "-j", "DROP"})
 	}

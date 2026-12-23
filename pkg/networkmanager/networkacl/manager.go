@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +62,7 @@ type Binding struct {
 	SandboxID string
 	IP        net.IP
 	HostVeth  string
+	GuestMAC  net.HardwareAddr
 }
 
 type persistedEntry struct {
@@ -73,6 +73,7 @@ type persistedEntry struct {
 	Revision     uint64                 `json:"revision,omitempty"`
 	IP           string                 `json:"ip"`
 	HostVeth     string                 `json:"host_veth"`
+	GuestMAC     net.HardwareAddr       `json:"guest_mac,omitempty"`
 	IfIndex      int                    `json:"ifindex"`
 	Generation   uint64                 `json:"generation"`
 	Policy       Policy                 `json:"policy"`
@@ -383,7 +384,7 @@ func New(config Config) (*Manager, error) {
 		)
 	}
 	if config.SelectiveEgressPort != 0 {
-		manager.steering = &steering{bridgeOnly: manager.controlBridge != 0, useIPTables: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		manager.steering = &steering{controlPort: config.BridgeControlPort, bridgeOnly: manager.controlBridge != 0, useIPTables: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
 		if manager.iptables != nil {
 			manager.iptables.steering = manager.steering
 			manager.iptables.syncPort = manager.syncDeliveryPort
@@ -395,7 +396,9 @@ func New(config Config) (*Manager, error) {
 			return nil, fmt.Errorf("initialize selective delivery: %w", err)
 		}
 		manager.steering.healthy.Store(manager.steering.probe())
-		manager.grantWG.Go(manager.monitorSteering)
+	}
+	if manager.steering != nil || manager.controlBridge != 0 {
+		manager.grantWG.Go(func() { manager.monitorSteering(config.BridgeName, config.BridgeControlPort) })
 	}
 	manager.grantWG.Add(1)
 	go manager.sweepDomainGrants()
@@ -505,6 +508,7 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		oldEntry := entry
 		entry.IP = binding.IP.String()
 		entry.HostVeth = binding.HostVeth
+		entry.GuestMAC = binding.GuestMAC
 		entry.IfIndex = link.Attrs().Index
 		entry.Orphaned = false
 		entry.Incarnation = uuid.NewString()
@@ -564,13 +568,12 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		m.sourceIndex[entry.IP] = sandboxID
 	}
 	if m.controlBridge != 0 {
-		var batch strings.Builder
-		batch.WriteString("flush set ip sd_control sources\n")
-		for ip := range m.sourceIndex {
-			fmt.Fprintf(&batch, "add element ip sd_control sources { %s }\n", ip)
-		}
 		m.mu.Unlock()
-		err := nft(batch.String())
+		// Exclusive lifecycle access keeps the registration set stable.
+		sources, err := m.controlSources()
+		if err == nil {
+			err = nft("flush set ip sd_control sources\n" + sources)
+		}
 		m.mu.Lock()
 		if err != nil {
 			return fmt.Errorf("restore bridge control sources: %w", err)
@@ -638,7 +641,7 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 			}
 			continue
 		}
-		entry := persistedEntry{Incarnation: uuid.NewString(), Revision: 1, IP: binding.IP.String(), HostVeth: binding.HostVeth, IfIndex: link.Attrs().Index, Policy: policy, KernelPolicyAbsent: policy.Empty()}
+		entry := persistedEntry{Incarnation: uuid.NewString(), Revision: 1, IP: binding.IP.String(), HostVeth: binding.HostVeth, GuestMAC: binding.GuestMAC, IfIndex: link.Attrs().Index, Policy: policy, KernelPolicyAbsent: policy.Empty()}
 		if policy.RequiresProxy() {
 			entry.tcpNames = &tcpNames{}
 		}
@@ -728,7 +731,7 @@ func (m *Manager) SetPolicy(sandboxID string, policy Policy) error {
 
 func (m *Manager) rollbackApplyLocked(old, attempted persistedEntry) error {
 	if m.iptables != nil {
-		return m.iptables.rollback(old, attempted)
+		return errors.Join(m.iptables.rollback(old, attempted), m.updateFDB(attempted, old))
 	}
 	return m.applyLocked(attempted, old, replacePolicy)
 }
@@ -827,13 +830,14 @@ func (m *Manager) cleanupEntryLocked(sandboxID string, entry persistedEntry) err
 
 func (m *Manager) cleanupKernel(entry persistedEntry) error {
 	if m.iptables != nil {
-		return m.iptables.cleanup(entry)
+		return errors.Join(m.iptables.cleanup(entry), m.updateFDB(entry, persistedEntry{}))
 	}
 	m.clearTCPUpdate(entry)
 
 	return errors.Join(
 		m.removePolicyMapLocked(entry.IfIndex),
 		m.detachLocked(entry),
+		m.updateFDB(entry, persistedEntry{}),
 		m.deleteRulesLocked(entry.IfIndex, 0),
 		m.deleteDynamicStateLocked(entry.IfIndex, 0, 0),
 	)
@@ -847,6 +851,9 @@ const (
 )
 
 func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
+	if err := m.updateFDB(old, next); err != nil {
+		return fmt.Errorf("update selective bridge forwarding: %w", err)
+	}
 	if m.iptables != nil {
 		next.tcpNames.observe(next.DomainGrants)
 		return m.iptables.apply(old, next)

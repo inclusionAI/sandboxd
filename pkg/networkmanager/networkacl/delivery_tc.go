@@ -52,6 +52,46 @@ func matchesDelivery(f *netlink.Flower, bridge int, ip net.IP) bool {
 		redirected && redirect.MirredAction == netlink.TCA_INGRESS_REDIR && redirect.Ifindex == bridge
 }
 
+// Redirected packets bypass bridge learning. Pin the assigned guest MAC
+// while TC owns the path, then let the bridge learn it normally again.
+// The bridge also removes the entry when the port disappears.
+func (m *Manager) updateFDB(old, next persistedEntry) error {
+	pin := next.Policy.RequiresProxy()
+	e := next
+	if !pin {
+		if !old.Policy.RequiresProxy() {
+			return nil
+		}
+		e = old
+	}
+	if m.steering == nil || len(e.GuestMAC) == 0 {
+		return nil
+	}
+	link, err := netlink.LinkByIndex(e.IfIndex)
+	if err != nil {
+		var missing netlink.LinkNotFoundError
+		if !pin && (errors.As(err, &missing) || errors.Is(err, unix.ENODEV)) {
+			return nil
+		}
+		return err
+	}
+	if link.Attrs().Name != e.HostVeth || link.Attrs().MasterIndex != int(m.steering.ifIndex) {
+		if !pin {
+			return nil
+		}
+		return fmt.Errorf("unexpected bridge port %s", e.HostVeth)
+	}
+	n := &netlink.Neigh{Family: unix.AF_BRIDGE, LinkIndex: e.IfIndex, Flags: netlink.NTF_MASTER, State: netlink.NUD_NOARP, HardwareAddr: e.GuestMAC}
+	if pin {
+		return netlink.NeighSet(n)
+	}
+	err = netlink.NeighDel(n)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	return err
+}
+
 // Called under the endpoint operation guard or exclusive restore. Never
 // replace a foreign filter, or follow a recycled port name to a new ifindex.
 func (m *Manager) syncDeliveryPort(entry persistedEntry, enable bool) error {
@@ -84,6 +124,7 @@ func (m *Manager) syncDeliveryPort(entry persistedEntry, enable bool) error {
 	if err != nil {
 		return err
 	}
+	found := false
 	for _, candidate := range filters {
 		if candidate.Attrs().Priority != deliveryFilterPriority {
 			continue
@@ -95,13 +136,14 @@ func (m *Manager) syncDeliveryPort(entry persistedEntry, enable bool) error {
 			}
 			continue
 		}
-		if enable {
-			return nil
-		}
 		if f.Handle == ownedDeliveryHandle {
 			m.qdiscMu.Lock()
 			m.ownedQdiscs[entry.IfIndex] = struct{}{}
 			m.qdiscMu.Unlock()
+		}
+		if enable {
+			found = true
+			continue
 		}
 		if err := m.deleteFilter(f); err != nil && !errors.Is(err, unix.ENOENT) {
 			return err
@@ -109,6 +151,9 @@ func (m *Manager) syncDeliveryPort(entry persistedEntry, enable bool) error {
 	}
 	if !enable {
 		return m.removeOwnedQdiscLocked(link)
+	}
+	if found {
+		return nil
 	}
 	owned, err := m.ensureEndpointClsact(link)
 	if err != nil {

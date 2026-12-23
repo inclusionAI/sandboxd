@@ -17,8 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/coreos/go-iptables/iptables"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/store"
+	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -42,6 +44,7 @@ type steering struct {
 	ifIndex     uint32
 	healthy     atomic.Bool
 	useIPTables bool
+	controlPort uint16
 	bridgeOnly  bool
 }
 
@@ -133,18 +136,14 @@ add rule ip sd_delivery input %[6]s ip daddr %[3]s meta l4proto { tcp, udp } th 
 // nor a delivered proxy mark may fall through to the main routing table.
 func (s *steering) fallback(action string) error {
 	args := []string{"-4", "rule", action, "priority", strconv.Itoa(deliveryPriority + 1)}
-	if !s.useIPTables {
-		args = append(args, "iif", s.bridge)
-	}
+	args = append(args, "iif", s.bridge)
 	_, err := runNetworkTool("", "ip", append(args, "fwmark", "0x02000000/0x03000000", "prohibit")...)
 	return err
 }
 
 func (s *steering) deliveryRule() *netlink.Rule {
 	r := netlink.NewRule()
-	if !s.useIPTables {
-		r.IifName = s.bridge
-	}
+	r.IifName = s.bridge
 	r.Family = unix.AF_INET
 	r.Table = deliveryTable
 	r.Priority = deliveryPriority
@@ -305,6 +304,26 @@ func ownedTables() (string, error) {
 	return batch.String(), nil
 }
 
+// Port publishing uses a wildcard PREROUTING DNAT rule. Only packets
+// already accepted by TPROXY must retain their original destination.
+func (s *steering) protectProxyDestination(enable bool) error {
+	if !s.useIPTables {
+		return nil
+	}
+	ipt, err := iptables.New()
+	if err != nil {
+		return err
+	}
+	rule := []string{"-i", s.bridge, "-p", "tcp", "-m", "mark", "--mark", "0x06000000/0x07000000", "-m", "comment", "--comment", "sandboxd selective v1", "-j", "ACCEPT"}
+	if enable {
+		if exists, err := ipt.Exists("nat", "PREROUTING", rule...); err != nil || exists {
+			return err
+		}
+		return ipt.Insert("nat", "PREROUTING", 1, rule...)
+	}
+	return ipt.DeleteIfExists("nat", "PREROUTING", rule...)
+}
+
 func (s *steering) installRules(batch string, recovering bool) error {
 	route, err := deliveryRoute()
 	if err != nil {
@@ -351,7 +370,13 @@ func (s *steering) installRules(batch string, recovering bool) error {
 			return err
 		}
 	}
-	if err = nft(batch + s.rules()); err != nil {
+	if err = s.protectProxyDestination(true); err == nil {
+		err = nft(batch + s.rules())
+	}
+	if err != nil {
+		if !recovering {
+			err = errors.Join(err, s.protectProxyDestination(false))
+		}
 		if !prev.rule {
 			err = errors.Join(err, netlink.RuleDel(s.deliveryRule()))
 		}
@@ -395,19 +420,28 @@ func (s *steering) close() error {
 			return err
 		}
 	}
+	if err := s.protectProxyDestination(false); err != nil {
+		return err
+	}
 	if s.db != nil {
 		return s.db.StoreRaw(steeringOwnerKey, nil)
 	}
 	return nil
 }
 
-func (m *Manager) monitorSteering() {
+func (m *Manager) monitorSteering(bridge string, control uint16) {
 	s := m.steering
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			if s == nil {
+				if !controlReady(bridge, m.bridgeIP.String(), control, 0) {
+					logrus.Warn("bridge control guard is unavailable")
+				}
+				continue
+			}
 			portsReady := m.reconcileDeliveryPorts()
 			s.healthy.Store(portsReady && s.probe())
 		case <-m.grantStop:
@@ -436,8 +470,7 @@ func (s *steering) probe() bool {
 		if !bridgeAddress(link, s.gateway) {
 			return false
 		}
-		guard, err := runNetworkTool("", "nft", "-n", "-s", "list", "chain", "ip", "sd_control", "input")
-		if err != nil || !strings.Contains(guard, fmt.Sprintf("ip daddr %s tcp dport %d counter drop", s.gateway, s.port)) {
+		if !controlReady(s.bridge, s.gateway, s.controlPort, s.port) {
 			return false
 		}
 	} else {

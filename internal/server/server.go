@@ -1891,6 +1891,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			SandboxID: sandboxID,
 			IP:        preparedResources.network.Ip,
 			HostVeth:  preparedResources.network.Interface.Name,
+			GuestMAC:  preparedResources.network.GuestHardwareAddr(),
 		}, networkPolicy)
 		if err != nil {
 			return &runtime.StartResponse{
