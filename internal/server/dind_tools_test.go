@@ -38,7 +38,7 @@ func TestDinDToolsRestoreIdentity(t *testing.T) {
 	configureDinD(&h.config)
 	admit := func(cp string) (*managedRecord, error) {
 		return h.configureManagedRuntime(&runtime.StartRequest{
-			Runtime: "runsc", ExtraConfig: `{"dind":true}`, Labels: map[string]string{"adx.tenant_id": "trusted"},
+			Runtime: "runsc", WritableLayerLimitBytes: 8 << 30, ExtraConfig: `{"dind":true,"dockerStorageMB":4096}`, Labels: map[string]string{"adx.tenant_id": "trusted"},
 		}, cp)
 	}
 	writeDinDTestTools(t, dir, "bridge A")
@@ -86,4 +86,48 @@ func TestDinDToolsDirectorySeparation(t *testing.T) {
 	}
 	_, err := verifyDinDTools(dir, dir+"-state")
 	require.NoError(t, err)
+}
+
+func TestDinDStorage(t *testing.T) {
+	h := &sandboxService{}
+	h.config.RootDir = t.TempDir()
+	h.config.DinD = &config.DinDConfig{AllowedTenants: []string{"trusted"}}
+	configureDinD(&h.config)
+	request := func(extra string) *runtime.StartRequest {
+		return &runtime.StartRequest{
+			Runtime: "runsc", WritableLayerLimitBytes: 56 << 30,
+			ExtraConfig: extra, Labels: map[string]string{"adx.tenant_id": "trusted"},
+		}
+	}
+
+	const extra = `{"dind":true,"dockerStorageMB":49152,"custom":9007199254740993,"fileBackedTmpfsMounts":[{"target":"/data","sizeMB":512}]}`
+	req := request(extra)
+	record, err := h.configureManagedRuntime(req, "")
+	require.NoError(t, err)
+	require.Equal(t, uint64(56<<30), req.WritableLayerLimitBytes)
+	require.Contains(t, req.ExtraConfig, `"custom":9007199254740993`)
+	require.JSONEq(t, `{"dind":true,"dockerStorageMB":49152,"custom":9007199254740993,"fileBackedTmpfsMounts":[{"target":"/data","sizeMB":512},{"target":"/var/lib/akernel-image-snapshots","sizeMB":49152}]}`, req.ExtraConfig)
+	require.Zero(t, h.config.ManagedRuntimeProfiles[dindCollection].WritableMB)
+
+	checkpoint := t.TempDir()
+	other := request(strings.Replace(extra, "49152", "32768", 1))
+	changed, err := h.configureManagedRuntime(other, checkpoint)
+	require.NoError(t, err)
+	require.NotEqual(t, record.ProfileDigest, changed.ProfileDigest)
+	data := fmt.Sprintf(`{"version":1,"images":{},"tenant_id":"trusted","profile":"@dind","profile_digest":%q}`, record.ProfileDigest)
+	require.NoError(t, os.WriteFile(filepath.Join(checkpoint, extraImagesFile), []byte(data), 0600))
+	_, err = h.prepareManagedRuntime(t.Context(), changed, checkpoint)
+	require.ErrorContains(t, err, "invalid extra image metadata")
+
+	for _, invalid := range []string{
+		`{"dind":true}`, `{"dockerStorageMB":1024}`, `{"dind":false,"dockerStorageMB":1}`,
+		`{"dind":true,"dockerStorageMB":null}`, `{"dind":true,"dockerStorageMB":0}`,
+		`{"dind":true,"dockerStorageMB":-1}`, `{"dind":true,"dockerStorageMB":1.5}`,
+		`{"dind":true,"dockerStorageMB":"4096"}`, `{"dind":true,"dockerStorageMB":57344}`,
+		`{"dind":true,"dockerStorageMB":17592186044416}`,
+		`{"dind":true,"dockerStorageMB":1024,"fileBackedTmpfsMounts":{}}`,
+	} {
+		_, err := h.configureManagedRuntime(request(invalid), "")
+		require.Error(t, err, invalid)
+	}
 }

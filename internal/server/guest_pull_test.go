@@ -87,13 +87,10 @@ allowed_tenants = ["trusted"]
 	require.NoError(t, err)
 	require.Empty(t, schemes)
 	req := &runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"dind":true}`}
-	key, err := managedProfileSelection(req)
-	require.NoError(t, err)
-	require.Equal(t, dindCollection, key)
 	_, err = h.configureManagedRuntime(req, "")
 	require.ErrorContains(t, err, "not authorized")
 	req.ExtraConfig = `{"dind":"false"}`
-	_, err = managedProfileSelection(req)
+	_, err = h.configureManagedRuntime(req, "")
 	require.ErrorContains(t, err, "boolean")
 
 	h.interfaceMgr = &networkmanager.InterfaceManager{BridgeIp: net.ParseIP("10.88.0.1")}
@@ -127,7 +124,7 @@ tools_dir = %q
 	h.config.RootDir = t.TempDir()
 	configureDinD(&h.config)
 	request := func() *runtime.StartRequest {
-		return &runtime.StartRequest{Runtime: "runsc", ExtraConfig: `{"dind":true}`, Labels: map[string]string{"adx.tenant_id": "trusted"}}
+		return &runtime.StartRequest{Runtime: "runsc", WritableLayerLimitBytes: 8 << 30, ExtraConfig: `{"dind":true,"dockerStorageMB":4096}`, Labels: map[string]string{"adx.tenant_id": "trusted"}}
 	}
 	var previous *managedRecord
 	for _, checkpoint := range []string{"", t.TempDir()} {

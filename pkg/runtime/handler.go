@@ -89,8 +89,6 @@ type StartRequestValidator interface {
 }
 
 type StartConfig struct {
-	// DinD is set only after admission of the standalone DinD profile.
-	DinD                    bool
 	ID                      string
 	Hostname                string
 	Command                 []string

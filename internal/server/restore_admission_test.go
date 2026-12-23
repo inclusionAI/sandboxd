@@ -14,6 +14,7 @@ import (
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/inclusionAI/sandboxd/pkg/volumemanager"
 	"github.com/pelletier/go-toml"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -42,6 +43,8 @@ func TestRestoreAdmissionQueueDoesNotReserveIDOrPrepareFilesystem(t *testing.T) 
 	handler := newCheckpointTestHandler()
 	s := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: handler})
 	s.config.RuntimeConfig.Runsc.RestoreConcurrency = 1
+	s.config.RuntimeConfig.FilestoreDir = t.TempDir()
+	s.volumeMgr = volumemanager.NewModule(s.config.RuntimeConfig.FilestoreDir, "", false, 1)
 	s.config.ManagedRuntimeRoot = t.TempDir()
 	s.config.DinD = &config.DinDConfig{AllowedTenants: []string{"allowed"}}
 	configureDinD(&s.config)
@@ -52,7 +55,7 @@ func TestRestoreAdmissionQueueDoesNotReserveIDOrPrepareFilesystem(t *testing.T) 
 	defer cancel()
 	request := &runtime.StartRequest{
 		SandboxID: "sbox-restore-queued", Runtime: config.RuntimeNameRunsc,
-		ExtraConfig: `{"dind":true}`, Labels: map[string]string{"adx.tenant_id": "allowed"},
+		WritableLayerLimitBytes: 8 << 30, ExtraConfig: `{"dind":true,"dockerStorageMB":4096}`, Labels: map[string]string{"adx.tenant_id": "allowed"},
 		Network:        "none",
 		Rootfs:         &runtime.RootfsConfig{Type: runtime.RootfsSrcType_LOCAL, Source: &runtime.RootfsConfig_Path{Path: t.TempDir()}},
 		CheckpointInfo: &runtime.CheckpointInfo{CheckpointDir: t.TempDir()},
