@@ -15,7 +15,6 @@
 package distillfs
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -25,6 +24,7 @@ import (
 	"regexp"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -64,12 +64,16 @@ type Manager interface {
 	ListDaemons() []DaemonInfo
 	SetDaemonReferenced(daemonID string, referenced bool)
 	ReconcileRecoveredDaemons() error
+	StopMaintenance()
 }
 
 type manager struct {
-	chunkDBSize string
-	mu          sync.RWMutex
-	ctx         context.Context
+	chunkDBSize       string
+	mu                sync.RWMutex
+	ctx               context.Context
+	maintenanceCtx    context.Context
+	cancelMaintenance context.CancelFunc
+	workers           sync.WaitGroup
 
 	binPath          string
 	root             string
@@ -100,7 +104,10 @@ type ChunkDBStats struct {
 		OldestEpochSecs int64 `json:"oldest_epoch_secs"`
 	} `json:"access_time"`
 	Chunks struct {
-		TotalCount int64 `json:"total_count"`
+		RepairProgress  string `json:"repair_progress"`
+		TotalCount      int64  `json:"total_count"`
+		IndexIncomplete bool   `json:"index_incomplete"`
+		TrimPending     bool   `json:"trim_pending"`
 	} `json:"chunks"`
 	Readers struct {
 		Current      int64 `json:"current"`
@@ -108,10 +115,11 @@ type ChunkDBStats struct {
 		StaleCleared int64 `json:"stale_cleared"`
 	} `json:"readers"`
 	Storage struct {
-		FreeSizeBytes  int64  `json:"free_size_bytes"`
-		TotalSizeBytes int64  `json:"total_size_bytes"`
-		UsagePercent   string `json:"usage_percent"`
-		UsedSizeBytes  int64  `json:"used_size_bytes"`
+		AllocatedSizeBytes int64  `json:"allocated_size_bytes"`
+		FreeSizeBytes      int64  `json:"free_size_bytes"`
+		TotalSizeBytes     int64  `json:"total_size_bytes"`
+		UsagePercent       string `json:"usage_percent"`
+		UsedSizeBytes      int64  `json:"used_size_bytes"`
 	} `json:"storage"`
 }
 
@@ -169,9 +177,20 @@ func NewManager(config *ManagerConfig) (Manager, error) {
 		return nil, fmt.Errorf("failed to load existed daemons: %w", err)
 	}
 	mgr.addExistingDaemonsToCgroup()
-	go mgr.gcWorker()
-	go mgr.chunkDBCleanupWorker()
+	mgr.startMaintenance(chunkDBInterval)
 	return mgr, nil
+}
+
+// Daemons can survive a module restart. Cancel only the background workers.
+func (mgr *manager) startMaintenance(interval time.Duration) {
+	mgr.maintenanceCtx, mgr.cancelMaintenance = context.WithCancel(mgr.ctx)
+	mgr.workers.Go(mgr.gcWorker)
+	mgr.workers.Go(func() { mgr.chunkDBCleanupWorker(interval) })
+}
+
+func (mgr *manager) StopMaintenance() {
+	mgr.cancelMaintenance()
+	mgr.workers.Wait()
 }
 
 func (mgr *manager) daemonList() []*Daemon {
@@ -757,7 +776,12 @@ func (mgr *manager) gcWorker() {
 	gcTicker := time.NewTicker(2 * time.Minute)
 	defer gcTicker.Stop()
 
-	for range gcTicker.C {
+	for {
+		select {
+		case <-mgr.maintenanceCtx.Done():
+			return
+		case <-gcTicker.C:
+		}
 		mgr.mu.RLock()
 		total := len(mgr.daemons)
 		recovering := mgr.recovered != nil
@@ -889,26 +913,81 @@ func (mgr *manager) ListDaemons() []DaemonInfo {
 	return infos
 }
 
-// checkChunkDBStats runs 'distill_fs stats-chunk' and returns the parsed stats
-func (mgr *manager) checkChunkDBStats() (*ChunkDBStats, error) {
-	chunkDBDir := filepath.Join(mgr.root, "chunk_db")
-	cmd := exec.Command(mgr.binPath, chunkDBArgs("stats-chunk", chunkDBDir, mgr.chunkDBSize)...)
+// Maintenance commands are serialized by the worker. Bound both the wait and
+// captured output so a wedged writer or repeated LMDB errors cannot exhaust it.
+const (
+	chunkDBInterval     = 30 * time.Second
+	chunkDBStatsTimeout = 10 * time.Second
+	chunkDBGCTimeout    = 3 * time.Minute
+	chunkDBOutputLimit  = 16 << 10
+)
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+type commandOutput struct {
+	tail      []byte
+	truncated bool
+}
 
+func (b *commandOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	if excess := len(b.tail) + n - chunkDBOutputLimit; excess > 0 {
+		b.truncated = true
+		if n >= chunkDBOutputLimit {
+			b.tail = b.tail[:0]
+			p = p[n-chunkDBOutputLimit:]
+		} else {
+			b.tail = b.tail[:copy(b.tail, b.tail[excess:])]
+		}
+	}
+	b.tail = append(b.tail, p...)
+	return n, nil
+}
+
+func (mgr *manager) runChunkDB(command string, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(mgr.maintenanceCtx, timeout)
+	defer cancel()
+	args := chunkDBArgs(command, filepath.Join(mgr.root, "chunk_db"), mgr.chunkDBSize)
+	cmd := exec.CommandContext(ctx, mgr.binPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		// A wrapper may leave children holding the database or output pipes.
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = time.Second
+	var stdout, stderr commandOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("failed to run stats-chunk: %w, stderr: %s", err, stripANSI(stderr.String()))
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return nil, fmt.Errorf("%s: %w, stderr: %s, stdout: %s", command, err, stripANSI(string(stderr.tail)), stripANSI(string(stdout.tail)))
 	}
+	if command == "stats-chunk" && stdout.truncated {
+		return nil, fmt.Errorf("stats-chunk output exceeds %d bytes, tail=%q", chunkDBOutputLimit, outputSnippet(stdout.tail))
+	}
+	return stdout.tail, nil
+}
 
+func outputSnippet(out []byte) string {
+	return stripANSI(string(out[max(0, len(out)-512):]))
+}
+
+func (mgr *manager) checkChunkDBStats() (*ChunkDBStats, error) {
+	out, err := mgr.runChunkDB("stats-chunk", chunkDBStatsTimeout)
+	if err != nil {
+		return nil, err
+	}
 	var stats ChunkDBStats
-	if err := json.Unmarshal(stdout.Bytes(), &stats); err != nil {
-		return nil, fmt.Errorf("failed to parse stats-chunk output: %w, stdout: %s, stderr: %s", err, stripANSI(stdout.String()), stripANSI(stderr.String()))
+	if err := json.Unmarshal(out, &stats); err != nil {
+		return nil, fmt.Errorf("parse stats-chunk output: %w, tail=%q", err, outputSnippet(out))
 	}
-
-	logrus.Debugf("stats-chunk: %s", formatChunkDBStats(&stats))
-
+	s := stats.Storage
+	if s.TotalSizeBytes <= 0 || s.UsedSizeBytes < 0 || s.UsedSizeBytes > s.TotalSizeBytes {
+		return nil, fmt.Errorf("invalid ChunkDB usage %d/%d", s.UsedSizeBytes, s.TotalSizeBytes)
+	}
 	return &stats, nil
 }
 
@@ -939,67 +1018,98 @@ func formatChunkDBStats(stats *ChunkDBStats) string {
 	newestTime := time.Unix(stats.AccessTime.NewestEpochSecs, 0).Format("2006-01-02 15:04:05")
 	oldestTime := time.Unix(stats.AccessTime.OldestEpochSecs, 0).Format("2006-01-02 15:04:05")
 
-	return fmt.Sprintf("chunks=%d, readers=%d/%d(stale_cleared=%d), usage=%s%%, used=%s, free=%s, total=%s, access_time=[%s ~ %s]",
+	return fmt.Sprintf("chunks=%d, index_incomplete=%t, trim_pending=%t, readers=%d/%d(stale_cleared=%d), usage=%s%%, used=%s, allocated=%s, free=%s, total=%s, access_time=[%s ~ %s]",
 		stats.Chunks.TotalCount,
+		stats.Chunks.IndexIncomplete,
+		stats.Chunks.TrimPending,
 		stats.Readers.Current,
 		stats.Readers.Max,
 		stats.Readers.StaleCleared,
 		stats.Storage.UsagePercent,
 		formatBytes(stats.Storage.UsedSizeBytes),
+		formatBytes(stats.Storage.AllocatedSizeBytes),
 		formatBytes(stats.Storage.FreeSizeBytes),
 		formatBytes(stats.Storage.TotalSizeBytes),
 		oldestTime,
 		newestTime)
 }
 
-// gcChunkDB runs 'distill_fs gc-chunk' to clean up the ChunkDB
 func (mgr *manager) gcChunkDB() error {
-	chunkDBDir := filepath.Join(mgr.root, "chunk_db")
-	cmd := exec.Command(mgr.binPath, chunkDBArgs("gc-chunk", chunkDBDir, mgr.chunkDBSize)...)
+	_, err := mgr.runChunkDB("gc-chunk", chunkDBGCTimeout)
+	return err
+}
 
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to run gc-chunk: %w, output: %s", err, stripANSI(string(output)))
+// One schedule per worker. Only consecutive stalled passes back off.
+type chunkDBSchedule struct {
+	stalled int
+	delay   time.Duration
+}
+
+func (s *chunkDBSchedule) retry(interval time.Duration, err error) time.Duration {
+	if err == nil {
+		s.delay = 0
+		return interval
 	}
+	s.delay = min(5*time.Minute, max(interval, 2*s.delay))
+	return s.delay
+}
 
-	logrus.Infof("gc-chunk completed successfully, output: %s", stripANSI(string(output)))
+func (mgr *manager) maintainChunkDB(schedule *chunkDBSchedule) error {
+	stalled := schedule.stalled
+	schedule.stalled = 0
+	before, err := mgr.checkChunkDBStats()
+	if err != nil {
+		return err
+	}
+	// Match distill-fs's 80% threshold without parsing rounded percentages.
+	s := before.Storage
+	if !before.Chunks.TrimPending && !before.Chunks.IndexIncomplete && s.UsedSizeBytes < s.TotalSizeBytes-s.TotalSizeBytes/5 {
+		logrus.Debugf("ChunkDB stats: %s", formatChunkDBStats(before))
+		return nil
+	}
+	start := time.Now()
+	if err := mgr.gcChunkDB(); err != nil {
+		return err
+	}
+	after, err := mgr.checkChunkDBStats()
+	if err != nil {
+		return err
+	}
+	if after.Chunks.IndexIncomplete || after.Chunks.TrimPending {
+		// Healthy repair can advance the cursor without freeing any pages.
+		if after.Storage.UsedSizeBytes >= s.UsedSizeBytes && after.Chunks.TotalCount >= before.Chunks.TotalCount &&
+			after.Chunks.RepairProgress == before.Chunks.RepairProgress &&
+			after.Chunks.TrimPending == before.Chunks.TrimPending && after.Chunks.IndexIncomplete == before.Chunks.IndexIncomplete {
+			schedule.stalled = stalled + 1
+			if schedule.stalled >= 3 {
+				return fmt.Errorf("ChunkDB maintenance pending without progress for %d passes: %s", schedule.stalled, formatChunkDBStats(after))
+			}
+		}
+		logrus.Infof("ChunkDB maintenance pending, will resume next pass: %s", formatChunkDBStats(after))
+		return nil
+	}
+	if !before.Chunks.IndexIncomplete && !before.Chunks.TrimPending && after.Storage.UsedSizeBytes >= s.UsedSizeBytes {
+		return fmt.Errorf("ChunkDB GC made no net progress in %s: %s", time.Since(start), formatChunkDBStats(after))
+	}
+	logrus.Infof("ChunkDB GC completed in %s, before=%d bytes, after: %s", time.Since(start), s.UsedSizeBytes, formatChunkDBStats(after))
 	return nil
 }
 
-// chunkDBCleanupWorker periodically checks ChunkDB usage and triggers cleanup when needed
-func (mgr *manager) chunkDBCleanupWorker() {
-	ticker := time.NewTicker(10 * time.Minute)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		stats, err := mgr.checkChunkDBStats()
-		if err != nil {
-			logrus.Errorf("failed to check ChunkDB stats: %v", err)
-			continue
-		}
-
-		// Log the stats
-		logrus.Infof("ChunkDB stats: %s", formatChunkDBStats(stats))
-
-		// Parse usage percentage and check if cleanup is needed
-		var usagePercent float64
-		if _, err := fmt.Sscanf(stats.Storage.UsagePercent, "%f", &usagePercent); err != nil {
-			logrus.Errorf("failed to parse usage percent '%s': %v", stats.Storage.UsagePercent, err)
-			continue
-		}
-
-		if usagePercent > 80 {
-			logrus.Warnf("ChunkDB usage (%.2f%%) exceeds 80%%, triggering cleanup", usagePercent)
-			if err := mgr.gcChunkDB(); err != nil {
-				logrus.Errorf("failed to cleanup ChunkDB: %v", err)
-			} else {
-				logrus.Infof("ChunkDB cleanup completed successfully")
-
-				// Check stats again after cleanup
-				if newStats, err := mgr.checkChunkDBStats(); err == nil {
-					logrus.Infof("ChunkDB stats after cleanup: %s", formatChunkDBStats(newStats))
-				}
+func (mgr *manager) chunkDBCleanupWorker(interval time.Duration) {
+	var schedule chunkDBSchedule
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-mgr.maintenanceCtx.Done():
+			return
+		case <-timer.C:
+			err := mgr.maintainChunkDB(&schedule)
+			delay := schedule.retry(interval, err)
+			if err != nil && mgr.maintenanceCtx.Err() == nil {
+				logrus.Warnf("ChunkDB maintenance failed, retrying in %s: %v", delay, err)
 			}
+			timer.Reset(delay)
 		}
 	}
 }

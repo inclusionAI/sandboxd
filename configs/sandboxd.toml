@@ -150,6 +150,8 @@ root = "/var/lib/sandboxd/image-manager"
 # Zero-reference TTL for OCI layers and lowerdirs. Omit for 30m; use "0s"
 # to disable time-based eviction while retaining disk-pressure GC.
 # oci_zero_ref_ttl = "30m"
+# Upgrade distill-fs first. The watchdog expects GC at 80% and the
+# index_incomplete and trim_pending fields from stats-chunk.
 distill_fs_bin = "/usr/local/bin/distill_fs"
 # Requires a distill-fs release with --chunk-db-size support. Omit to use
 # the distill-fs default. All processes sharing the database must agree.
