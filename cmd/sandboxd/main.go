@@ -58,6 +58,13 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "checkpoint-store" {
+		if err := runsc.ManageCheckpointStore(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == runsc.RestoreObserverCommand {
 		if err := runsc.ObserveRestoreCreate(os.Args[2:], os.NewFile(3, "ready"), os.NewFile(4, "exit")); err != nil {
 			fmt.Fprintln(os.Stderr, err)
