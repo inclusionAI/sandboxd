@@ -7,8 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,7 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This exercises the actual Unix management endpoint, registry clients, OCI
+// This exercises native collection ownership, registry clients, OCI
 // extraction and kernel overlay mount. Run via make managed-registry-test in a
 // private mount namespace whose private hosts file resolves registry-http.test.
 func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
@@ -101,69 +99,28 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer worker.Close()
-			dir, err := os.MkdirTemp("", "r4-sock-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer os.RemoveAll(dir)
-			socket := filepath.Join(dir, "image.sock")
 			shared := NewSharedOCIService(worker)
-			endpoint, err := ListenManagement(socket, shared, client)
-			if err != nil {
-				t.Fatal(err)
-			}
+			endpoint := NewManagement(shared)
 			defer endpoint.Close()
-			transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-			}}
-			defer transport.CloseIdleConnections()
-			httpClient := &http.Client{Transport: transport, Timeout: 30 * time.Second}
-			post := func(path string, data any) (int, []byte) {
-				t.Helper()
-				body, _ := json.Marshal(data)
-				response, err := httpClient.Post("http://unix"+path, "application/json", bytes.NewReader(body))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer response.Body.Close()
-				payload, err := io.ReadAll(response.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return response.StatusCode, payload
-			}
-			// Metadata's per-call insecure flag alone must not implicitly change mounts.
-			status, payload := post("/registry_metadata", map[string]any{"reference": reference, "kind": "manifests", "insecure": true})
-			if status != 200 {
-				t.Fatalf("metadata %d: %s", status, payload)
-			}
-			status, payload = post("/oci_mount", map[string]string{"image_url": reference, "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+			// Reading metadata with an insecure hint must not change mount transport.
+			_, _, err = client.Metadata(t.Context(), reference, "manifests", true)
+			require.NoError(t, err)
+			first, second := strings.Repeat("a", 32), strings.Repeat("b", 32)
+			response, err := endpoint.AcquireOwner(t.Context(), first, reference)
 			if !enabled {
-				if status != 500 {
-					t.Fatalf("default unexpectedly accepted HTTP: %d %s", status, payload)
-				}
+				require.Error(t, err)
 				return
 			}
-			if status != 200 {
-				t.Fatalf("mount %d: %s", status, payload)
-			}
-			var response OCIMountResponse
-			if err = json.Unmarshal(payload, &response); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			data, err := os.ReadFile(filepath.Join(response.MountPath, "witness"))
 			if err != nil || string(data) != content {
 				t.Fatalf("real mounted data: %q %v", data, err)
 			}
 			// Idempotent preparation holds one owner; separate owners and an
 			// ordinary rootfs must survive each other's independent deletion.
-			status, payload = post("/oci_mount", map[string]string{"image_url": reference, "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
-			if status != 200 {
-				t.Fatalf("repeat %d: %s", status, payload)
-			}
-			status, payload = post("/oci_mount", map[string]string{"image_url": reference, "owner": strings.Repeat("b", 32)})
-			if status != 200 {
-				t.Fatalf("second owner %d: %s", status, payload)
+			for _, owner := range []string{first, second} {
+				_, err := endpoint.AcquireOwner(t.Context(), owner, reference)
+				require.NoError(t, err)
 			}
 			if _, err := shared.MountOCI(context.Background(), &OCIMountRequest{ImageURL: reference}); err != nil {
 				t.Fatal(err)
@@ -182,17 +139,15 @@ func TestManagedHTTPRegistryMountIntegration(t *testing.T) {
 			if mounts, err := manager.ListMountedDetails(); err != nil || len(mounts) != 0 {
 				t.Fatalf("last rootfs release leaked: %v %v", mounts, err)
 			}
-			status, payload = post("/oci_mount", map[string]string{"image_url": reference, "owner": strings.Repeat("c", 32)})
-			if status != 200 {
-				t.Fatalf("fresh owner %d: %s", status, payload)
-			}
+			_, err = endpoint.AcquireOwner(t.Context(), strings.Repeat("c", 32), reference)
+			require.NoError(t, err)
 			endpoint.Close()
 			mounts, err := manager.ListMountedDetails()
 			if err != nil || len(mounts) != 0 {
 				t.Fatalf("mount leaked: %v %v", mounts, err)
 			}
 
-			// Without a management socket, rootfs and volume caches both call
+			// Without DinD, rootfs and volume caches both call
 			// the worker directly. A later Nydus publication must not switch
 			// the provider while the first owner still holds the OCI mount.
 			t.Run("shared-oci", func(t *testing.T) {

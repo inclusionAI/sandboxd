@@ -11,7 +11,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,14 +31,14 @@ func (h *sandboxService) dindAddress() string {
 }
 
 func (h *sandboxService) trustedLocalEndpoints() []string {
-	if h.config.SelectiveEgressPort != 0 && h.config.HasGuestPulls() {
+	if h.config.SelectiveEgressPort != 0 && h.config.DinD.GuestPullsEnabled() {
 		return append(slices.Clone(h.config.TrustedLocalEndpoints), h.dindAddress())
 	}
 	return h.config.TrustedLocalEndpoints
 }
 
 func (h *sandboxService) startGuestPull() error {
-	if !h.config.HasGuestPulls() {
+	if !h.config.DinD.GuestPullsEnabled() {
 		return nil
 	}
 	if h.interfaceMgr == nil || h.interfaceMgr.BridgeIp.To4() == nil {
@@ -88,31 +87,27 @@ func (h *sandboxService) startGuestPull() error {
 	return nil
 }
 
-func (h *sandboxService) pullProfile(token string) (string, config.ManagedRuntimeProfile, bool) {
+func (h *sandboxService) pullPolicy(token string) (string, *config.DinDConfig, bool) {
 	id, _, _ := strings.Cut(token, ".")
-	record, err := h.managedRecordForCollection(id)
-	if err != nil || record.LifecycleVersion != managedLifecycleVersion {
-		return "", config.ManagedRuntimeProfile{}, false
+	record, err := h.dindRecordForCollection(id)
+	if h.config.DinD == nil || err != nil {
+		return "", nil, false
 	}
 	hash := sha256.Sum256([]byte(token))
-	profile := h.config.ManagedRuntimeProfiles[record.Profile]
-	// Build profiles retain their session-scoped artifact permissions.
-	if !profile.DinD {
-		profile.RepositoryPrefix = record.RepositoryPrefix
-	}
-	return id, profile, subtle.ConstantTimeCompare([]byte(record.TokenSHA256), []byte(hex.EncodeToString(hash[:]))) == 1 &&
-		slices.Contains(profile.AllowedTenants, record.TenantID)
+	policy := h.config.DinD
+	return id, policy, subtle.ConstantTimeCompare([]byte(record.TokenSHA256), []byte(hex.EncodeToString(hash[:]))) == 1 &&
+		slices.Contains(policy.AllowedTenants, record.TenantID)
 }
 
 func (h *sandboxService) guestPull(w http.ResponseWriter, r *http.Request) {
-	id, profile, ok := h.pullProfile(r.Header.Get("X-Akernel-Token"))
+	id, policy, ok := h.pullPolicy(r.Header.Get("X-Akernel-Token"))
 	if !ok {
 		http.Error(w, "invalid collection", http.StatusForbidden)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), profile.PullTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), policy.PullTimeout)
 	defer cancel()
-	body, media, err := h.resolveGuestPull(ctx, r, id, profile)
+	body, media, err := h.resolveGuestPull(ctx, r, id, policy)
 	if err != nil {
 		var upstream *transport.Error
 		switch {
@@ -149,8 +144,8 @@ var (
 )
 
 // Rebuild the reference instead of forwarding guest headers or credentials.
-func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, owner string, profile config.ManagedRuntimeProfile) ([]byte, string, error) {
-	lease, err := h.managedLeases().ReadLock(ctx, owner)
+func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, owner string, policy *config.DinDConfig) ([]byte, string, error) {
+	lease, err := h.dindLeases().ReadLock(ctx, owner)
 	if err != nil {
 		return nil, "", errNoCollection
 	}
@@ -163,7 +158,7 @@ func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, 
 		if err != nil || chain.Algorithm() != digest.SHA256 {
 			return nil, "", errBadPull
 		}
-		return nil, "", h.prepareDinD(ctx, owner, chain.String(), profile, false)
+		return nil, "", h.prepareDinD(ctx, owner, chain.String(), policy.OCIFallbackOnNydusError, false)
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/v2/")
 	if path == "" {
@@ -197,17 +192,15 @@ func (h *sandboxService) resolveGuestPull(ctx context.Context, r *http.Request, 
 	if err != nil || ref.Context().RegistryStr() != registry.Name() {
 		return nil, "", errBadPull
 	}
-	if !profile.DinD && (host != profile.Registry || !strings.HasPrefix(key, "sha256:") ||
-		profile.RepositoryPrefix == "" || !strings.HasPrefix(repo, profile.RepositoryPrefix) ||
-		filepath.Clean(repo) != repo) {
-		return nil, "", errNoCollection
-	}
-	convert := profile.DinD && host == profile.Registry && !slices.Contains(dockerHubAuthorities, registry.Name())
-	return h.imageMod.DinDMetadata(ctx, owner, ref, blob, convert)
+	return h.imageMod.DinDMetadata(ctx, owner, ref, blob, allowGuestConversion(policy, host, registry.Name()))
 }
 
-func (h *sandboxService) prepareDinD(ctx context.Context, owner, chain string, profile config.ManagedRuntimeProfile, live bool) error {
-	return h.imageMod.PrepareDinD(ctx, owner, chain, profile.OCIFallbackOnNydusError, func(backend string) error {
-		return h.bindManagedImage(ctx, owner, chain, backend, live)
+func allowGuestConversion(policy *config.DinDConfig, host, registry string) bool {
+	return policy != nil && policy.Registry != "" && host == policy.Registry && !slices.Contains(dockerHubAuthorities, registry)
+}
+
+func (h *sandboxService) prepareDinD(ctx context.Context, owner, chain string, fallback, live bool) error {
+	return h.imageMod.PrepareDinD(ctx, owner, chain, fallback, func(backend string) error {
+		return h.bindDinDImage(ctx, owner, chain, backend, live)
 	})
 }

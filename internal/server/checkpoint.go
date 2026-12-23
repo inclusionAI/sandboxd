@@ -63,6 +63,12 @@ func (h *sandboxService) Checkpoint(
 		)
 	}
 
+	checkpointCtx, cancel := context.WithTimeout(
+		ctx,
+		time.Duration(request.TimeoutSeconds)*time.Second,
+	)
+	defer cancel()
+
 	sandbox, err := h.sandboxManager.Get(request.ID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
@@ -103,15 +109,13 @@ func (h *sandboxService) Checkpoint(
 	}
 	defer h.finishCheckpoint(request.ID)
 
+	if _, err := h.dindOwnerPin(checkpointCtx, request.ID, sandbox.Metadata); err != nil {
+		return nil, errord.ToGRPC(err)
+	}
 	directory, err := prepareCheckpointOutputDirectory(request.CheckpointDir)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
-	checkpointCtx, cancel := context.WithTimeout(
-		ctx,
-		time.Duration(request.TimeoutSeconds)*time.Second,
-	)
-	defer cancel()
 	cgroupPath := ""
 	var resources *runtime.LinuxSandboxResources
 	if config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
@@ -126,10 +130,10 @@ func (h *sandboxService) Checkpoint(
 			resources = sandbox.Status.Get().Resources
 		}
 	}
-	release, err := h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.Labels[managedCollectionLabel], directory.path)
+	release, err := h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.GetDindCollectionID(), directory.path)
 	if err != nil {
 		cleanupErr := directory.cleanup()
-		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare managed runtime checkpoint: %w", err), cleanupErr))
+		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare DinD checkpoint: %w", err), cleanupErr))
 	}
 	captureStarted := time.Now()
 	captureErr := h.withTransientFirecrackerCheckpointMemory(

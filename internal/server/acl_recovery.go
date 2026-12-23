@@ -5,7 +5,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
@@ -177,6 +179,12 @@ func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, r
 			continue
 		}
 		binding, err := h.aclBinding(id)
+		if errors.Is(err, os.ErrNotExist) && current.Metadata.Labels[xpuStartPendingLabel] == "true" {
+			// XPU may be interrupted before config.json. Keep the existing
+			// lease until the failed-start reaper completes Delete.
+			retained[id] = true
+			continue
+		}
 		if err != nil {
 			if retained[id] {
 				// Missing/corrupt endpoint metadata does not authorize dropping
