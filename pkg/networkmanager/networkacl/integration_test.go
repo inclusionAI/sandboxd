@@ -508,7 +508,6 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 		TrafficEnabled: 1, IngressDefaultAction: actionAllow, EgressDefaultAction: actionAllow,
 	}
 	require.NoError(t, manager.objects.Policies.Update(&ifindex, &active, ebpf.UpdateAny))
-	require.NoError(t, manager.objects.DomainPolicies.Close())
 	entry := persistedEntry{
 		IP: "10.88.0.2", IfIndex: int(ifindex), Generation: 1,
 		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
@@ -526,12 +525,33 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 	}
 	empty := entry
 	empty.DomainGrants = nil
+	require.NoError(t, manager.applyDomainGrantsLocked(empty, entry))
+	require.NoError(t, manager.applyDomainGrantsLocked(entry, empty))
+
+	// Fail the rollback that should restore a still-valid DENY.
+	domains, err := manager.objects.DomainPolicies.Clone()
+	require.NoError(t, err)
+	require.NoError(t, manager.objects.DomainPolicies.Close())
 	require.Error(t, manager.applyDomainGrantsLocked(empty, entry))
+	manager.objects.DomainPolicies = domains
 
 	var retained policyV3Value
 	require.NoError(t, manager.objects.Policies.Lookup(&ifindex, &retained))
 	assert.Equal(t, uint8(1), retained.UpdateBarrier)
 	assert.Equal(t, uint64(1), retained.Generation)
+
+	// A successful update for another peer must repair the missing DENY.
+	next := entry
+	other := entry.DomainGrants[0]
+	other.IP = "192.0.2.22"
+	next.DomainGrants = append(next.DomainGrants, other)
+	require.NoError(t, manager.applyDomainGrantsLocked(entry, next))
+	require.NoError(t, manager.objects.Policies.Lookup(ifindex, &retained))
+	require.Zero(t, retained.UpdateBarrier)
+	key := domainPolicyKey{Generation: entry.Generation, IfIndex: ifindex, PeerIP: ipv4Value(net.ParseIP(entry.DomainGrants[0].IP))}
+	var restored domainPolicyValue
+	require.NoError(t, domains.Lookup(key, &restored))
+	require.Equal(t, uint8(actionDeny), restored.Rules[0].Action)
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 

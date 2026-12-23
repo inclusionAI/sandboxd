@@ -1639,9 +1639,24 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 		if err := m.clearPeerBarrier(index); err != nil {
 			return err
 		}
-		if len(changed) != 0 {
-			m.stagedPeers.Store(index, changed)
+	} else {
+		// A failed rollback may have left a peer inconsistent even when
+		// its desired rule has not changed in this update.
+		if err := m.promotePeerBarrier(index, &active); err != nil {
+			return err
 		}
+		if staged, ok := m.stagedPeers.Load(index); ok {
+			for _, key := range staged.([]domainPolicyKey) {
+				if previousValues[key] == nextValues[key] {
+					changed = append(changed, key)
+				}
+			}
+		}
+	}
+	if len(changed) != 0 {
+		m.stagedPeers.Store(index, changed)
+	}
+	if active.UpdateBarrier == 0 {
 		for _, key := range changed {
 			if err := m.objects.UpdatingPeers.Put(&key, uint8(1)); err != nil {
 				return errors.Join(fmt.Errorf("stage DNS peer barrier: %w", err), m.clearPeerBarrier(index))
@@ -1666,16 +1681,30 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 		}
 	}
 	if publishErr := m.objects.Policies.Update(index, &active, ebpf.UpdateExist); publishErr != nil {
-		// The scoped barrier is still live. Keep its exact keys for repair.
+		// The barrier is still live. Keep its exact keys for repair.
 		return errors.Join(err, fmt.Errorf("publish DNS update: %w", publishErr))
 	}
-	return errors.Join(err, m.clearPeerBarrier(index))
+	if err != nil {
+		return err
+	}
+	return m.clearPeerBarrier(index)
 }
 
 const (
 	barrierAll   = 1
 	barrierPeers = 2 // BARRIER_PEERS in networkacl.bpf.c
 )
+
+func (m *Manager) promotePeerBarrier(index uint32, active *policyV3Value) error {
+	if active.UpdateBarrier != barrierPeers {
+		return nil
+	}
+	active.UpdateBarrier = barrierAll
+	if err := m.objects.Policies.Update(index, active, ebpf.UpdateExist); err != nil {
+		return fmt.Errorf("promote DNS peer barrier: %w", err)
+	}
+	return nil
+}
 
 func deletePeerKey(table *ebpf.Map, key domainPolicyKey) error {
 	err := table.Delete(&key)
