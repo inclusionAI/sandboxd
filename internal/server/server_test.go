@@ -368,11 +368,12 @@ func TestListAvailableRuntimes(t *testing.T) {
 	assert.Equal(t, []*runtime.RuntimeInfo{
 		{
 			RuntimeClass:              "firecracker",
+			SupportsHostPathCreation:  true,
 			SupportsCheckpointRestore: true,
 			CheckpointHandoffPath:     firecrackerproto.CheckpointHandoffPath,
 			RestoreEnvPath:            firecrackerproto.RestoreEnvPath,
 		},
-		{RuntimeClass: "other"},
+		{RuntimeClass: "other", SupportsHostPathCreation: true},
 	}, resp.Runtimes)
 }
 

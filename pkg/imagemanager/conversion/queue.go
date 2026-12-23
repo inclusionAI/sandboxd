@@ -30,13 +30,16 @@ import (
 const NydusSuffix = "_nydus_v3"
 
 type Config struct {
-	Enabled           bool   `toml:"enabled" json:"enabled"`
-	BuildkitEndpoint  string `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
-	BuildkitTokenFile string `toml:"buildkit_token_file" json:"buildkitTokenFile"`
+	BuildkitAPIVersion         string   `toml:"buildkit_api_version" json:"buildkitApiVersion"`
+	DigestReferrerRepositories []string `toml:"digest_referrer_repositories" json:"digestReferrerRepositories"`
+	Enabled                    bool     `toml:"enabled" json:"enabled"`
+	BuildkitEndpoint           string   `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
+	BuildkitTokenFile          string   `toml:"buildkit_token_file" json:"buildkitTokenFile"`
 }
 
 type Queue struct {
 	endpoint  string
+	v2        bool
 	tokenFile string
 	client    http.Client
 	ctx       context.Context
@@ -53,6 +56,13 @@ func New(cfg Config) (*Queue, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
+	version := cfg.BuildkitAPIVersion
+	if version == "" {
+		version = "v1"
+	}
+	if version != "v1" && version != "v2" {
+		return nil, errors.New("invalid BuildKit API version")
+	}
 	u, err := url.Parse(cfg.BuildkitEndpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
 		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
@@ -67,7 +77,8 @@ func New(cfg Config) (*Queue, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	q := &Queue{
-		endpoint:  u.JoinPath("v1/conversions").String(),
+		endpoint:  u.JoinPath(version, "conversions").String(),
+		v2:        version == "v2",
 		tokenFile: cfg.BuildkitTokenFile,
 		client: http.Client{
 			Timeout:       10 * time.Second,
@@ -97,7 +108,18 @@ func (q *Queue) EnqueueMissing(image string, probeErr error) {
 		!imageregistry.MissingManifest(probeErr, tag.Context().Tag(tag.TagStr()+NydusSuffix)) {
 		return
 	}
-	key := tag.Name()
+	q.enqueue(tag.Name())
+}
+
+// EnqueueDigest is called only after a complete, successful referrers
+// lookup on a trusted repository. The v1 API only accepts source tags.
+func (q *Queue) EnqueueDigest(source name.Digest) {
+	if q != nil && q.v2 && q.ctx.Err() == nil {
+		q.enqueue(source.Name())
+	}
+}
+
+func (q *Queue) enqueue(key string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if until, _ := q.recent.Peek(key); q.pending[key] || time.Now().Before(until) {

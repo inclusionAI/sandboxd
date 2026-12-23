@@ -37,11 +37,10 @@ func TestV010WireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(wire)
-	// Rolled for the additive WaitResponse.exit_reason (4) and
-	// SandboxStatus.exit_reason (17) fields and their shared enum, including runtime-only stops.
+	// Additive HostPath creation on Mount (4, 5) and RuntimeInfo (7).
 	// RuntimeInfo field 5 remains reserved after reverting OCI mount reporting.
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "fd04f2b404f41cad0572cd69087f269bb95d1dc3126ad259127fda5635c52bc8"
+	const want = "b8d120b1497ba30f90818290b0d52537e9dd87cd5651da5da8fcc531bd2074dd"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}
@@ -195,5 +194,47 @@ func TestExitReasonLegacyWireCompatibility(t *testing.T) {
 				t.Fatalf("legacy round trip changed existing fields: got %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestHostPathLegacyWireCompatibility(t *testing.T) {
+	file := protodesc.ToFileDescriptorProto(File_api_runtime_v1_sandbox_api_proto)
+	for _, msg := range file.MessageType {
+		msg.Field = slices.DeleteFunc(msg.Field, func(f *descriptorpb.FieldDescriptorProto) bool {
+			return (msg.GetName() == "Mount" && (f.GetNumber() == 4 || f.GetNumber() == 5)) ||
+				(msg.GetName() == "RuntimeInfo" && f.GetNumber() == 7)
+		})
+	}
+	legacyFile, err := protodesc.NewFile(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, original := range []proto.Message{
+		&Mount{Type: "bind", Target: "/logs", Source: &Mount_HostPath{HostPath: "/data/logs"}},
+		&RuntimeInfo{RuntimeClass: "runsc", SupportsCheckpointRestore: true},
+	} {
+		current := proto.Clone(original)
+		switch m := current.(type) {
+		case *Mount:
+			m.CreateIfMissing = true
+			m.CreateOptions = &HostPathCreateOptions{Mode: 0750}
+		case *RuntimeInfo:
+			m.SupportsHostPathCreation = true
+		}
+		wire, err := proto.Marshal(current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := dynamicpb.NewMessage(legacyFile.Messages().ByName(current.ProtoReflect().Descriptor().Name()))
+		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(wire, legacy); err != nil {
+			t.Fatal(err)
+		}
+		wire, err = proto.Marshal(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := proto.Unmarshal(wire, current); err != nil || !proto.Equal(current, original) {
+			t.Fatalf("legacy round trip: got %v, want %v: %v", current, original, err)
+		}
 	}
 }

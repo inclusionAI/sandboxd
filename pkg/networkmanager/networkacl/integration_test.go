@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"sync/atomic"
@@ -27,7 +28,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestIntegrationV2IgnoresLegacyConnectionMapABI(t *testing.T) {
+func TestIntegrationV3IgnoresLegacyConnectionMapABI(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	require.NoError(t, rlimit.RemoveMemlock())
 	require.NoError(t, os.RemoveAll(pinRoot))
@@ -54,6 +55,69 @@ func TestIntegrationV2IgnoresLegacyConnectionMapABI(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+// A pre-delivery daemon may leave these pinned maps behind. Freeze the V2
+// ABI here instead of deriving it from the structs being tested.
+func TestIntegrationUpgradeV2PinsToV3(t *testing.T) {
+	require.NoError(t, ensureBPFFS())
+	require.NoError(t, rlimit.RemoveMemlock())
+	require.NoError(t, os.RemoveAll(pinRoot))
+	require.NoError(t, os.MkdirAll(pinRoot, 0700))
+	t.Cleanup(func() { _ = os.RemoveAll(pinRoot) })
+
+	for _, spec := range []ebpf.MapSpec{
+		{Name: "POLICY_V2_MAP", Type: ebpf.Hash, KeySize: 4, ValueSize: 6168, MaxEntries: 4096},
+		{Name: "DOMAIN_V2_MAP", Type: ebpf.Hash, KeySize: 16, ValueSize: 6152, MaxEntries: 262144, Flags: unix.BPF_F_NO_PREALLOC},
+		{Name: "CONN_V2_MAP", Type: ebpf.LRUHash, KeySize: 24, ValueSize: 16, MaxEntries: 131072},
+		{Name: "FRAGMENT_MAP", Type: ebpf.LRUHash, KeySize: 24, ValueSize: 8, MaxEntries: 65536},
+	} {
+		old, err := ebpf.NewMap(&spec)
+		require.NoError(t, err)
+		if spec.Name == "FRAGMENT_MAP" {
+			require.NoError(t, old.Put(fragmentKey{Generation: 1, Protocol: 6}, ^uint64(0)))
+		}
+		require.NoError(t, old.Pin(pinRoot+"/"+spec.Name))
+		require.NoError(t, old.Close())
+	}
+
+	topo := newACLConformanceTopology(t)
+	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18080")
+	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18081")
+	binding := Binding{SandboxID: "upgrade", IP: topo.sandboxIP, HostVeth: topo.sandboxHostVeth}
+	host, err := netlink.LinkByName(binding.HostVeth)
+	require.NoError(t, err)
+	// Restore an existing domain grant without a new DNS lookup or a delivery field.
+	raw := fmt.Sprintf(`{"entries":{"upgrade":{
+		"ip":%q,"host_veth":%q,"ifindex":%d,"generation":1,
+		"policy":{"schema_version":2,"traffic":{"ingress_default_action":2,"egress_default_action":2,"mode":2,
+			"rules":[{"action":1,"directions":"Ag==","protocol":6,"peer_domain":"service.example","peer_port_first":18080,"peer_port_last":18080,"priority":100}]}},
+		"domain_grants":[{"question":"service.example","ip":%q,"expires_at_unix_nano":%d,"rule_index":0}]
+	}}}`, binding.IP.String(), binding.HostVeth, host.Attrs().Index, topo.remoteIP.String(), time.Now().Add(time.Minute).UnixNano())
+	db := store.NewMockStore()
+	require.NoError(t, db.StoreRaw(stateStoreKey, []byte(raw)))
+	m, err := New(Config{BridgeIP: topo.gatewayIP, Store: db, DisableProxy: true})
+	require.NoError(t, err)
+	defer m.Close()
+	require.NoError(t, m.Restore(map[string]Binding{binding.SandboxID: binding}))
+	var active policyV3Value
+	require.NoError(t, m.objects.Policies.Lookup(uint32(host.Attrs().Index), &active))
+	require.Equal(t, uint64(2), active.Generation)
+	f := aclConformanceFixture{topology: topo}
+	f.assertTCP(t, topo.remoteIP, 18080, true)
+	f.assertTCP(t, topo.remoteIP, 18081, false)
+	require.FileExists(t, pinRoot+"/FRAGMENT_MAP")
+	require.FileExists(t, pinRoot+"/FRAGMENT_V3_MAP")
+	require.Equal(t, uint32(16), m.objects.Fragments.ValueSize())
+	var fragment fragmentValue
+	require.ErrorIs(t, m.objects.Fragments.Lookup(fragmentKey{Generation: 1, Protocol: 6}, &fragment), ebpf.ErrKeyNotExist)
+	for _, name := range []string{"POLICY", "DOMAIN", "CONN"} {
+		require.FileExists(t, pinRoot+"/"+name+"_V2_MAP")
+		require.FileExists(t, pinRoot+"/"+name+"_V3_MAP")
+	}
+	require.NoError(t, m.Remove(binding.SandboxID))
+	require.NoError(t, m.Close())
+	require.NoDirExists(t, pinRoot)
+}
+
 func TestIntegrationDataplane(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	require.NoError(t, rlimit.RemoveMemlock())
@@ -76,13 +140,13 @@ func TestIntegrationDataplane(t *testing.T) {
 	require.NoError(t, objects.Config.Update(&configKey, &configValue, ebpf.UpdateAny))
 
 	ifindex := uint32(1) // SCHED_CLS test-run uses the initial netns loopback.
-	policy := policyV2Value{
+	policy := policyV3Value{
 		Generation: 1, SandboxIP: ipv4Value(sandboxIP),
 		TrafficEnabled: 1, IngressDefaultAction: actionDeny, EgressDefaultAction: actionDeny,
 	}
 	require.NoError(t, objects.Policies.Update(&ifindex, &policy, ebpf.UpdateAny))
 	policy.RuleCount = 1
-	policy.Rules[0] = policyV2Rule{
+	policy.Rules[0] = policyV3Rule{
 		PeerIP: ipv4Value(proxyIP), PeerPrefix: 32, Priority: defaultRulePriority,
 		PeerPortFirst: 8080, PeerPortLast: 8080, Directions: directionEgress,
 		Protocol: 6, Action: actionAllow,
@@ -98,7 +162,7 @@ func TestIntegrationDataplane(t *testing.T) {
 
 	// A broader deny wins over the exact allow.
 	policy.RuleCount = 2
-	policy.Rules[1] = policyV2Rule{
+	policy.Rules[1] = policyV3Rule{
 		PeerIP: ipv4Value(proxyIP), PeerPrefix: 32, Priority: defaultRulePriority,
 		Directions: directionEgress, Protocol: 6, Action: actionDeny,
 	}
@@ -127,12 +191,12 @@ func TestIntegrationDataplane(t *testing.T) {
 	// beats a narrower deny; DENY wins after the priorities are tied.
 	policy.DNSEnabled = 0
 	policy.RuleCount = 2
-	policy.Rules[0] = policyV2Rule{
+	policy.Rules[0] = policyV3Rule{
 		PeerIP: ipv4Value(net.ParseIP("192.0.2.0")), PeerPrefix: 24,
 		PeerPortFirst: 440, PeerPortLast: 450, Priority: 200,
 		Directions: directionEgress, Protocol: 6, Action: actionAllow,
 	}
-	policy.Rules[1] = policyV2Rule{
+	policy.Rules[1] = policyV3Rule{
 		PeerIP: ipv4Value(remoteIP), PeerPrefix: 32,
 		PeerPortFirst: 443, PeerPortLast: 443, Priority: 100,
 		Directions: directionEgress, Protocol: 6, Action: actionDeny,
@@ -215,18 +279,18 @@ func TestIntegrationStatefulConnectionsAndFragments(t *testing.T) {
 	sandboxIP := net.ParseIP("10.88.0.2").To4()
 	remoteIP := net.ParseIP("192.0.2.10").To4()
 	ifindex := uint32(1)
-	policy := policyV2Value{
+	policy := policyV3Value{
 		Generation: 1, SandboxIP: ipv4Value(sandboxIP), TrafficEnabled: 1,
 		IngressDefaultAction: actionDeny, EgressDefaultAction: actionDeny,
 		Mode: policyModeStateful,
 	}
 	policy.RuleCount = 2
-	policy.Rules[0] = policyV2Rule{
+	policy.Rules[0] = policyV3Rule{
 		Priority: defaultRulePriority, Directions: directionIngress, Protocol: 6,
 		SandboxPortFirst: 50090, SandboxPortLast: 50090,
 		MatchFlags: ruleMatchPeerAny, Action: actionAllow,
 	}
-	policy.Rules[1] = policyV2Rule{
+	policy.Rules[1] = policyV3Rule{
 		PeerIP: ipv4Value(remoteIP), PeerPrefix: 32, Priority: defaultRulePriority,
 		PeerPortFirst: 443, PeerPortLast: 443, Directions: directionEgress,
 		Protocol: 6, Action: actionAllow,
@@ -251,6 +315,12 @@ func TestIntegrationStatefulConnectionsAndFragments(t *testing.T) {
 	ret, _, err = objects.EgressProgram.Test(outboundSYN)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(0), ret)
+	firstTCP, tailTCP := tcpFragments(outboundSYN)
+	for _, fragment := range [][]byte{firstTCP, tailTCP} {
+		ret, _, err = objects.EgressProgram.Test(fragment)
+		require.NoError(t, err)
+		require.Zero(t, ret, "ordinary stateful ACL accepts TCP fragments")
+	}
 	pathMTU := makeICMPError(remoteIP, sandboxIP, 3, 4, outboundSYN)
 	ret, _, err = objects.IngressProgram.Test(pathMTU)
 	require.NoError(t, err)
@@ -264,7 +334,7 @@ func TestIntegrationStatefulConnectionsAndFragments(t *testing.T) {
 
 	policy.Generation = 3
 	policy.RuleCount = 1
-	policy.Rules[0] = policyV2Rule{
+	policy.Rules[0] = policyV3Rule{
 		PeerIP: ipv4Value(remoteIP), PeerPrefix: 32, Priority: defaultRulePriority,
 		PeerPortFirst: 9000, PeerPortLast: 9000, Directions: directionEgress,
 		Protocol: 17, Action: actionAllow,
@@ -284,7 +354,7 @@ func TestIntegrationStatefulConnectionsAndFragments(t *testing.T) {
 	assert.Equal(t, uint32(2), ret, "an out-of-order fragment fails closed")
 }
 
-func TestIntegrationStagesV2PolicyBeforePartialAttach(t *testing.T) {
+func TestIntegrationStagesV3PolicyBeforePartialAttach(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	_ = os.RemoveAll(pinRoot)
 	veth := &netlink.Veth{
@@ -319,20 +389,20 @@ func TestIntegrationStagesV2PolicyBeforePartialAttach(t *testing.T) {
 		}},
 	}
 	// Force the second FilterReplace to fail after the egress program has
-	// attached. The partially attached v2 program must still find a staged
+	// attached. The partially attached V3 program must still find a staged
 	// policy rather than taking the unrestricted no-policy path.
 	require.NoError(t, manager.objects.IngressProgram.Close())
-	require.Error(t, manager.applyLocked(persistedEntry{}, entry))
-	var active policyV2Value
+	require.Error(t, manager.applyLocked(persistedEntry{}, entry, reconcileEndpoint))
+	var active policyV3Value
 	require.NoError(t, manager.objects.Policies.Lookup(uint32(entry.IfIndex), &active))
 	assert.Equal(t, actionDeny, active.EgressDefaultAction)
 
 	require.NoError(t, manager.removePolicyMapLocked(entry.IfIndex))
 	require.NoError(t, manager.detachLocked(entry))
-	require.NoError(t, manager.deleteDynamicStateLocked(entry.IfIndex, 0))
+	require.NoError(t, manager.deleteDynamicStateLocked(entry.IfIndex, 0, 0))
 }
 
-func TestIntegrationFailedV2StagingPreservesLegacyPolicy(t *testing.T) {
+func TestIntegrationFailedV3StagingPreservesLegacyPolicy(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	_ = os.RemoveAll(pinRoot)
 	manager, err := New(Config{
@@ -366,10 +436,10 @@ func TestIntegrationFailedV2StagingPreservesLegacyPolicy(t *testing.T) {
 			ExpiresAt: now.Add(time.Minute).UnixNano(), RuleIndex: 0,
 		}},
 	}
-	require.Error(t, manager.applyLocked(persistedEntry{}, next))
+	require.Error(t, manager.applyLocked(persistedEntry{}, next, reconcileEndpoint))
 
-	var activeV2 policyV2Value
-	err = manager.objects.Policies.Lookup(&ifindex, &activeV2)
+	var activeV3 policyV3Value
+	err = manager.objects.Policies.Lookup(&ifindex, &activeV3)
 	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
 	var activeLegacy policyValue
 	require.NoError(t, manager.objects.LegacyPolicies.Lookup(&ifindex, &activeLegacy))
@@ -387,7 +457,7 @@ func TestIntegrationStagesDomainDeniesBeforePolicyActivation(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 
 	ifindex := uint32(4343)
-	active := policyV2Value{
+	active := policyV3Value{
 		Generation: 1, SandboxIP: ipv4Value(net.ParseIP("10.88.0.2")),
 		TrafficEnabled: 1, IngressDefaultAction: actionDeny, EgressDefaultAction: actionDeny,
 	}
@@ -414,13 +484,13 @@ func TestIntegrationStagesDomainDeniesBeforePolicyActivation(t *testing.T) {
 			ExpiresAt: now.Add(time.Minute).UnixNano(), RuleIndex: 0,
 		}},
 	}
-	require.Error(t, manager.applyLocked(persistedEntry{Generation: 1}, next))
+	require.Error(t, manager.applyLocked(persistedEntry{Generation: 1}, next, reconcileEndpoint))
 
-	var retained policyV2Value
+	var retained policyV3Value
 	require.NoError(t, manager.objects.Policies.Lookup(&ifindex, &retained))
 	assert.Equal(t, uint64(1), retained.Generation)
 	assert.Equal(t, actionDeny, retained.EgressDefaultAction)
-	require.NoError(t, manager.removeV2PolicyMapLocked(int(ifindex)))
+	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
 func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
@@ -433,7 +503,7 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 
 	ifindex := uint32(4393)
-	active := policyV2Value{
+	active := policyV3Value{
 		Generation: 1, SandboxIP: ipv4Value(net.ParseIP("10.88.0.2")),
 		TrafficEnabled: 1, IngressDefaultAction: actionAllow, EgressDefaultAction: actionAllow,
 	}
@@ -458,11 +528,11 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 	empty.DomainGrants = nil
 	require.Error(t, manager.applyDomainGrantsLocked(empty, entry))
 
-	var retained policyV2Value
+	var retained policyV3Value
 	require.NoError(t, manager.objects.Policies.Lookup(&ifindex, &retained))
 	assert.Equal(t, uint8(1), retained.UpdateBarrier)
 	assert.Equal(t, uint64(1), retained.Generation)
-	require.NoError(t, manager.removeV2PolicyMapLocked(int(ifindex)))
+	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
 func TestIntegrationSuccessfulRecoveryClearsExistingDomainBarrier(t *testing.T) {
@@ -475,7 +545,7 @@ func TestIntegrationSuccessfulRecoveryClearsExistingDomainBarrier(t *testing.T) 
 	t.Cleanup(func() { _ = manager.Close() })
 
 	ifindex := uint32(4394)
-	active := policyV2Value{
+	active := policyV3Value{
 		Generation: 1, SandboxIP: ipv4Value(net.ParseIP("10.88.0.2")),
 		TrafficEnabled: 1, IngressDefaultAction: actionDeny, EgressDefaultAction: actionDeny,
 		UpdateBarrier: 1,
@@ -490,11 +560,11 @@ func TestIntegrationSuccessfulRecoveryClearsExistingDomainBarrier(t *testing.T) 
 	}
 	require.NoError(t, manager.applyDomainGrantsLocked(entry, entry))
 
-	var recovered policyV2Value
+	var recovered policyV3Value
 	require.NoError(t, manager.objects.Policies.Lookup(&ifindex, &recovered))
 	assert.Zero(t, recovered.UpdateBarrier)
 	assert.Equal(t, uint64(1), recovered.Generation)
-	require.NoError(t, manager.removeV2PolicyMapLocked(int(ifindex)))
+	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
 func TestIntegrationExpiredDomainGrantDeletesDataplaneKey(t *testing.T) {
@@ -508,7 +578,7 @@ func TestIntegrationExpiredDomainGrantDeletesDataplaneKey(t *testing.T) {
 
 	ifindex := uint32(4401)
 	const generation = uint64(3)
-	active := policyV2Value{
+	active := policyV3Value{
 		Generation: generation, SandboxIP: ipv4Value(net.ParseIP("10.88.0.2")),
 		TrafficEnabled: 1, IngressDefaultAction: actionDeny, EgressDefaultAction: actionDeny,
 	}
@@ -545,7 +615,7 @@ func TestIntegrationExpiredDomainGrantDeletesDataplaneKey(t *testing.T) {
 	var retained domainPolicyValue
 	err = manager.objects.DomainPolicies.Lookup(&key, &retained)
 	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
-	require.NoError(t, manager.removeV2PolicyMapLocked(int(ifindex)))
+	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
 func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
@@ -581,7 +651,7 @@ func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
 	}
 	otherFragment := changedFragment
 	otherFragment.DestinationIP = otherPeer
-	fragmentState := ^uint64(0)
+	fragmentState := fragmentValue{ExpiresAt: ^uint64(0)}
 	require.NoError(t, manager.objects.Fragments.Update(&changedFragment, &fragmentState, ebpf.UpdateAny))
 	require.NoError(t, manager.objects.Fragments.Update(&otherFragment, &fragmentState, ebpf.UpdateAny))
 
@@ -592,7 +662,7 @@ func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
 	err = manager.objects.Connections.Lookup(&changedConnection, &retainedConnection)
 	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
 	require.NoError(t, manager.objects.Connections.Lookup(&otherConnection, &retainedConnection))
-	var retainedFragment uint64
+	var retainedFragment fragmentValue
 	err = manager.objects.Fragments.Lookup(&changedFragment, &retainedFragment)
 	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
 	require.NoError(t, manager.objects.Fragments.Lookup(&otherFragment, &retainedFragment))
@@ -625,7 +695,7 @@ func TestIntegrationManagerLifecycle(t *testing.T) {
 	require.NoError(t, manager.Register(Binding{
 		SandboxID: "sandbox-1", IP: net.ParseIP("10.88.0.2"), HostVeth: "acltest0",
 	}, policy))
-	assertACLFilterCount(t, host, 2)
+	initialIDs := assertACLFilterCount(t, host, 2)
 
 	// Closing with an active sandbox must preserve TC and pinned maps. This is
 	// also the state left by a killed daemon: the replacement manager reopens
@@ -644,9 +714,13 @@ func TestIntegrationManagerLifecycle(t *testing.T) {
 			SandboxID: "sandbox-1", IP: net.ParseIP("10.88.0.2"), HostVeth: "acltest0",
 		},
 	}))
-	assertACLFilterCount(t, host, 2)
+	// A pinned policy must not suppress installation of the new programs.
+	recoveredIDs := assertACLFilterCount(t, host, 2)
+	for i, id := range initialIDs {
+		require.NotEqual(t, id, recoveredIDs[i])
+	}
 	assert.Equal(t, uint64(2), manager.entries["sandbox-1"].Generation)
-	var restoredPolicy policyV2Value
+	var restoredPolicy policyV3Value
 	require.NoError(t, manager.objects.Policies.Lookup(uint32(host.Attrs().Index), &restoredPolicy))
 	assert.Equal(t, uint64(2), restoredPolicy.Generation)
 
@@ -702,10 +776,37 @@ func TestIntegrationManagerLifecycle(t *testing.T) {
 	}, policy))
 	assertACLFilterCount(t, host, 2)
 
+	// A legacy policy can be cleared and re-enabled on the same endpoint.
+	require.NoError(t, manager.SetPolicy("sandbox-2", Policy{}))
+	assertACLFilterCount(t, host, 0)
+	require.NoError(t, manager.SetPolicy("sandbox-2", policy))
+	attached := assertACLFilterCount(t, host, 2)
+
+	// A nonempty replacement must work with only the kernel's TC references.
+	require.NoError(t, manager.objects.EgressProgram.Close())
+	require.NoError(t, manager.objects.IngressProgram.Close())
+	v2 := Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
+		IngressDefaultAction: actionDeny, EgressDefaultAction: actionAllow, Mode: policyModeStateful,
+	}}
+	require.NoError(t, manager.SetPolicy("sandbox-2", v2))
+	require.Equal(t, attached, assertACLFilterCount(t, host, 2))
+	require.NoError(t, manager.objects.Policies.Lookup(uint32(host.Attrs().Index), &restoredPolicy))
+	require.Equal(t, uint8(actionAllow), restoredPolicy.EgressDefaultAction)
+
+	// A compilation error rolls back the previous generation without TC access.
+	invalid := Policy{Traffic: &TrafficPolicy{Rules: make([]TrafficRule, maxCompiledRules+1)}}
+	err = manager.SetPolicy("sandbox-2", invalid)
+	require.ErrorContains(t, err, "compiled traffic policy exceeds")
+	require.NotContains(t, err.Error(), "roll back network ACL update")
+	var retained policyV3Value
+	require.NoError(t, manager.objects.Policies.Lookup(uint32(host.Attrs().Index), &retained))
+	require.Equal(t, restoredPolicy, retained)
+	require.Equal(t, attached, assertACLFilterCount(t, host, 2))
+
 	// An empty replacement returns the sandbox to the zero-overhead path.
 	require.NoError(t, manager.SetPolicy("sandbox-2", Policy{}))
 	assertACLFilterCount(t, host, 0)
-	var value policyV2Value
+	var value policyV3Value
 	err = manager.objects.Policies.Lookup(uint32(host.Attrs().Index), &value)
 	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
 	require.NoError(t, manager.Remove("sandbox-2"))
@@ -863,20 +964,21 @@ func TestIntegrationRestorePreservesOrphanWhenKernelCleanupFails(t *testing.T) {
 	assert.True(t, stored.Orphaned)
 }
 
-func assertACLFilterCount(t *testing.T, link netlink.Link, expected int) {
+func assertACLFilterCount(t *testing.T, link netlink.Link, expected int) []int {
 	t.Helper()
-	count := 0
+	var ids []int
 	for _, parent := range []uint32{netlink.HANDLE_MIN_INGRESS, netlink.HANDLE_MIN_EGRESS} {
 		filters, err := netlink.FilterList(link, parent)
 		require.NoError(t, err)
 		for _, candidate := range filters {
 			if filter, ok := candidate.(*netlink.BpfFilter); ok &&
 				(filter.Name == "sd_acl_out" || filter.Name == "sd_acl_in") {
-				count++
+				ids = append(ids, filter.Id)
 			}
 		}
 	}
-	assert.Equal(t, expected, count)
+	require.Len(t, ids, expected)
+	return ids
 }
 
 func assertNamedFilterCount(t *testing.T, link netlink.Link, parent uint32, name string, expected int) {
@@ -1036,6 +1138,17 @@ func makeTCPPacketWithFlags(source, destination net.IP, sourcePort, destinationP
 	packet[46] = 0x50 // TCP data offset.
 	packet[47] = flags
 	return packet
+}
+
+// The first fragment carries 20 bytes of TCP header and four data bytes.
+// The next fragment starts at offset 3 (in units of eight bytes), with no ports.
+func tcpFragments(packet []byte) ([]byte, []byte) {
+	first := append(packet, 0, 0, 0, 0)
+	binary.BigEndian.PutUint16(first[16:18], 44)
+	binary.BigEndian.PutUint16(first[20:22], 0x2000)
+	tail := makeIPv4Packet(net.IP(packet[26:30]), net.IP(packet[30:34]), 6, 8)
+	binary.BigEndian.PutUint16(tail[20:22], 3)
+	return first, tail
 }
 
 func makeUDPFragment(source, destination net.IP, sourcePort, destinationPort, id, offset uint16, more bool) []byte {

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 )
 
 func managedTestService(t *testing.T) *sandboxService {
@@ -26,6 +29,20 @@ func managedTestService(t *testing.T) *sandboxService {
 			BuildkitEndpoint: "tcp://builder.internal:9094", BootstrapRoot: "/operator/runtime.img", AllowedTenants: []string{"allowed"}, WritableMB: 4096,
 		}},
 	}}}}
+}
+
+func TestGuestPullLocalEndpoint(t *testing.T) {
+	h := managedTestService(t)
+	h.interfaceMgr = &networkmanager.InterfaceManager{BridgeIp: net.IPv4(10, 88, 0, 1)}
+	h.config.SelectiveEgressPort = 19004
+	h.config.TrustedLocalEndpoints = []string{"10.88.0.1:19003"}
+	if got := h.trustedLocalEndpoints(); !slices.Equal(got, []string{"10.88.0.1:19003", h.dindAddress()}) {
+		t.Fatalf("missing GuestPull endpoint: %v", got)
+	}
+	h.config.ManagedRuntimeProfiles = nil
+	if got := h.trustedLocalEndpoints(); !slices.Equal(got, []string{"10.88.0.1:19003"}) {
+		t.Fatalf("unexpected GuestPull endpoint: %v", got)
+	}
 }
 
 func writeManagedAuthFixture(t *testing.T, data string) string {

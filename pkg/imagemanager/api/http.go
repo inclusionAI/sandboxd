@@ -96,6 +96,8 @@ func NewHttpWorker(cfg *HttpWorkerConfig) (*HttpWorker, error) {
 		nydusCache:  NewNydusImageCache(),
 		mountStore:  mountStore,
 		releases:    workqueue.NewTyped[string](),
+
+		referrerRepositories: cfg.Conversion.DigestReferrerRepositories,
 	}
 	w.reaper.Go(w.reapNydus)
 	return w, nil
@@ -113,10 +115,11 @@ type HttpWorker struct {
 	nydusCache  *NydusImageCache
 	mountStore  *MountStore
 
-	dindOperations  keyedlock.Locks
-	nydusOperations keyedlock.Locks
-	imageOperations keyedlock.Locks
-	imageRefs       sync.Map // requested URL -> imageRef, serialized by imageOperations
+	referrerRepositories []string
+	dindOperations       keyedlock.Locks
+	nydusOperations      keyedlock.Locks
+	imageOperations      keyedlock.Locks
+	imageRefs            sync.Map // requested URL -> imageRef, serialized by imageOperations
 }
 
 // Keep the selected provider until the last release. A Nydus URL may

@@ -47,7 +47,18 @@ type Config struct {
 	StoreDir string `json:"stateDir" toml:"storeDir"`
 }
 
+// HostPathRoot permits recursive directory creation on one exact worker mount.
+type HostPathRoot struct {
+	Path   string `toml:"path" json:"path"`
+	Source string `toml:"source" json:"source"`
+	FSType string `toml:"fs_type" json:"fsType"`
+	// FSRoot is the bind source within the filesystem. Empty means "/".
+	FSRoot string `toml:"fs_root" json:"fsRoot"`
+}
+
 type PluginConfig struct {
+	HostPathRoots []HostPathRoot `toml:"host_path_roots" json:"hostPathRoots,omitempty"`
+
 	NetworkConfig `toml:"network" json:"network"`
 
 	RuntimeConfig `toml:"runtime" json:"runtime"`
@@ -65,6 +76,8 @@ type PluginConfig struct {
 
 // DinDConfig grants image access without selecting a sandbox rootfs.
 type DinDConfig struct {
+	// ToolsDir, when set, is a deployment-owned directory mounted read-only at /__dind.
+	ToolsDir                string        `toml:"tools_dir" json:"toolsDir,omitempty"`
 	AllowedTenants          []string      `toml:"allowed_tenants" json:"allowedTenants"`
 	Registry                string        `toml:"registry" json:"registry"`
 	RegistryInsecure        bool          `toml:"registry_insecure" json:"registryInsecure"`
@@ -79,6 +92,9 @@ type ManagedRuntimeConfig struct {
 }
 
 type ManagedRuntimeProfile struct {
+	// Set only by [plugin.dind]. Keep the mount layout in the checkpoint fingerprint.
+	ToolsDir         string `toml:"-" json:"toolsDir,omitempty"`
+	ToolsDigest      string `toml:"-" json:"toolsDigest,omitempty"`
 	DinD             bool   `toml:"dind" json:"dind,omitempty"`
 	Image            string `toml:"image" json:"image"`
 	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
@@ -456,6 +472,11 @@ type NetworkConfig struct {
 	// proxy. It is disabled by default so existing nodes keep their current
 	// networking and resolver behavior.
 	EnableNetworkACL bool `toml:"enable_network_acl" json:"enableNetworkACL"`
+	// SelectiveEgressPort opts in to IPv4 TCP TPROXY on the sandbox bridge.
+	// Zero disables node steering. The listener must be owned by trusted Egress.
+	SelectiveEgressPort uint16 `toml:"selective_egress_port" json:"selectiveEgressPort"`
+	// Exact node-local TCP services reachable over ACL-authorized DIRECT paths.
+	TrustedLocalEndpoints []string `toml:"trusted_local_endpoints" json:"trustedLocalEndpoints"`
 
 	// DNSProxyConcurrencyLimit bounds DNS requests and TCP connections handled
 	// concurrently across all sandboxes. Zero selects the safe default.

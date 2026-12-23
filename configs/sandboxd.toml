@@ -30,6 +30,9 @@ enable_local_dnat = false
 # resolv.conf files and listens on sandbox0 TCP/UDP port 53. Drain the node
 # before changing this from false to true.
 enable_network_acl = false
+# Optional runsc IPv4 TCP delivery. Requires bpfnat, network ACL and a
+# trusted IP_TRANSPARENT listener in the bridge namespace. Zero disables.
+selective_egress_port = 0
 # Bound in-flight UDP requests and TCP connections before allocating handler
 # goroutines or upstream sockets. A zero value uses these defaults.
 dns_proxy_concurrency_limit = 256
@@ -164,6 +167,12 @@ cgroup_memory_limit = "0"
 # Immutable source tags are required when conversion is enabled.
 # Publish each new image version under a new tag.
 enabled = false
+# Select v2 for a durable entry supporting digest conversions. The default
+# v1 route is tag-only. Discovery also works with submissions disabled.
+# buildkit_api_version = "v2"
+# Only trust repositories with controlled writers. A subject alone does
+# not prove who built a referrer. No digest lookups are enabled by default.
+# digest_referrer_repositories = ["registry.example.org/team/app"]
 # buildkit_endpoint = "https://buildctl.example.com"
 # buildkit_token_file = "/etc/sandboxd/buildkit/token"
 

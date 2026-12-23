@@ -100,13 +100,43 @@ Runsc initializes platform-managed `/etc/hosts` as an ordinary `root:root`/`0644
 
 Sandboxd treats the mounts in `plugin.runtime.basic_spec` and `StartRequest.mounts` as two layers of mount declarations. An instance mount at the same container destination replaces the entire baseline entry, including its source, type and options. Options are not combined with baseline options. Each sandbox receives a private copy of the resulting OCI configuration; overrides never mutate the shared baseline.
 
-Destinations must be canonical absolute container paths, such as `/app/logs`. Empty or relative targets, trailing slashes other than `/`, repeated separators, NUL bytes and `.` or `..` components are rejected. Duplicate destinations within either layer are errors, including identical duplicates; a baseline entry and an instance entry may share a destination because that is an explicit override. Request validation runs before image preparation or resource allocation, and invalid baseline mounts fail loader initialization. These rules apply only to container destinations: host source paths keep their original resolution, including relative paths, symlinks and trailing separators.
+Destinations must be canonical absolute container paths, such as `/app/logs`. Empty or relative targets, trailing slashes other than `/`, repeated separators, NUL bytes and `.` or `..` components are rejected. Duplicate destinations within either layer are errors, including identical duplicates; a baseline entry and an instance entry may share a destination because that is an explicit override. Request validation runs before image preparation or resource allocation, and invalid baseline mounts fail loader initialization. Ordinary host source paths keep their original resolution. [HostPath creation and verified roots](#hostpath-directory-creation) have additional source restrictions.
 
 Effective mounts are emitted before their descendants. Traversal starts with unreplaced baseline entries, then instance entries; each retained entry first emits any retained ancestors. Entries otherwise keep their declaration order. Replacing `/app/logs` therefore preserves an independently declared `/app/logs/nested` mount, which is attached after the replacement parent and remains visible. A path such as `/app/logs-other` is not a descendant. This declarative model does not support using duplicate destinations to describe an ordered mount/remount program.
 
 For example, a baseline parent at `/app/logs` and read-only child at `/app/logs/nested`, plus an instance read-only or writable replacement parent, produce exactly two mounts: the replacement parent followed by the original child. The child stays read-only in either case. Platform-managed file ownership and resolver restrictions are validated separately; supplying an override does not bypass them.
 
 When upgrading custom base specs or callers that previously relied on duplicate destinations or noncanonical spellings, supply one canonical entry per layer. Caller-owned bind data remains external to checkpoints and must be rebound during restore; see [checkpoint compatibility](checkpoint-restore.md).
+
+## HostPath directory creation
+
+A trusted client may send `Mount.create_if_missing = true` for an absolute HostPath directory bind when the selected `RuntimeInfo.supports_host_path_creation` is true. Authorize the requested path before scheduling. The capability covers start and restore. It says nothing about which roots exist on the worker. With no matching root only the final directory can be created. Outside configured roots, an ordinary mount keeps its original behavior unless it binds a directory shared with a creation request.
+
+Sandboxd prepares each shared directory once, at the position of its first creation request. If a new parent needs explicit ownership or permissions, request the parent before its child. An earlier consumer of the child does not move its creation ahead of the parent. Existing directories keep their attributes on retries and restore.
+
+A non-creating bind may add trailing slashes to a creator's source. The creator must still use a normalized absolute directory path. Sandboxd does not collapse interior separators, resolve dot components or follow symlinks to match sources. Targets retain their original order, creation flags and mount options. For runsc, sandboxd normalizes an explicit `disable_file_handle_sharing` on each target after opening the shared directory.
+
+To allow missing parents, provision the storage mount first and add a separate entry per non-overlapping mount to the worker TOML. Example for a dedicated XFS filesystem mounted at its root
+
+```toml
+[[plugin.host_path_roots]]
+path = "/mnt/workload-logs"
+source = "/dev/mapper/workload"
+fs_type = "xfs"
+fs_root = "/"
+```
+
+Check the exact mount in sandboxd's mount namespace with `findmnt -M /mnt/workload-logs --nofsroot -no SOURCE,FSTYPE,FSROOT`. Pin the expected storage identity from deployment configuration. For a bind of a subdirectory set `fs_root` to that directory's path inside the filesystem. The default is `/`. Keep the root and path ancestors under operator control. Use a stable, distinct source name. Identical source, filesystem type and filesystem root cannot distinguish two interchangeable devices.
+
+Every request inside a configured root requires a normalized directory bind, even when creation is disabled. sandboxd checks the opened mount ID against the exact mountpoint and the three configured identity fields. An absent mount, a symlink, a non-directory or a nested mount fails the operation. The root is never created. Directory preparation uses Linux `openat2`, `statx(STATX_MNT_ID)`, `open_tree` and `move_mount`. Provide a compatible kernel (Linux 5.8+), mount privileges and a private worker mount namespace. A temporary bind pins only the requested directory for runtime setup, excluding nested mounts. It is detached after setup or rollback. Caller data survives failed starts and sandbox deletion.
+
+Reserve a private, operator-controlled `rootDir` and `storeDir` per worker. sandboxd stages binds under `rootDir/hostpath-staging` (0700). On kernels supporting `STATX_MNT_ID_UNIQUE` (Linux 6.8+), it records the boot ID and unique mount ID in the directory name before attaching each bind. Root verification still uses the ordinary ID from mountinfo.
+
+When restarting in the same mount namespace, sandboxd holds the metadata store lock and recovers stages before accepting starts. It removes empty staging directories and unmounts only idle binds whose boot and unique mount IDs both match. Older kernels still clean up live attempts, but ordinary mount IDs can be recycled. After a crash, sandboxd warns and leaves legacy, unverifiable, replaced or busy mounts for operator inspection. Independent runtime binds keep their data. Recovery never walks mounted contents or scans legacy `/run/sandboxd-hostpath-*` directories.
+
+False or omitted creation never makes a source. With creation enabled, new parents and the default leaf are created by sandboxd with 0755 subject to umask and filesystem inheritance. Optional `create_options` supply a new leaf's uid, gid and numeric permission bits (0000 through 0777). On a configured root the filesystem must support ownership changes and `renameat2(RENAME_NOREPLACE)` for these options. The winner publishes the initialized leaf atomically. Outside configured roots, creation options retain direct leaf initialization for compatibility. Existing directories keep their contents, ownership and modes. Creation does not serialize subsequent application writes.
+
+Upgrade sandboxd and the runtime adapter before granting access. Older adapters may prepare the leaf themselves, bypassing verification before the RPC. For rollback, revoke new access, drain dependent workloads, then remove the policy and restart the worker. Keep the mount in place while callers or checkpoints still depend on it.
 
 ## Resolver sources
 

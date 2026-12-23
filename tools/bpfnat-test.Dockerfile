@@ -14,6 +14,7 @@ RUN apt-get update && \
         iproute2 \
         ipset \
         iptables \
+        nftables \
         iputils-ping && \
     rm -rf /var/lib/apt/lists/*
 

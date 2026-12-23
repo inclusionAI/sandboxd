@@ -1,5 +1,9 @@
 # Checkpoint and restore
 
+## External HostPath directories
+
+Start with a checkpoint applies the same [HostPath root and creation policy](runtime.md#hostpath-directory-creation) as a fresh start. Resubmit the original external bind and creation intent. The temporary bind used during setup is private to that attempt. After a worker crash, automatic unmount requires an idle bind with a matching boot ID and unique mount ID. Inspect retained stages on older kernels before cleaning them up. Directory creation cannot recover lost contents or satisfy a runtime's requirement for the original open files. Keep the backing storage available for every dependent checkpoint.
+
 ## Experimental runtime image collections
 
 The optional `[plugin.image].management_socket` exposes immutable OCI image preparation to a trusted node runtime adapter over a private Unix socket (0700 parent, 0600 socket). It is never mounted into a sandbox. The adapter exports ROFS through an operator-owned read-only collection and registers its checked metadata with inner containerd; Docker lower content remains outside the writable checkpoint. Arbitrary sandbox host-path access is not authorized by this API.
@@ -12,7 +16,7 @@ Image acquire/release serializes per reference; unrelated images do not hold a g
 
 The runsc Start API accepts `extra_config` JSON with `fileBackedTmpfsMounts`, for example `{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":2048}]}`. Each mount uses a sandbox-owned anonymous filestore rather than guest-memory-backed file contents. This is intended for private Docker/containerd writable upper/work directories above shared read-only image roots; Dockerfiles and Compose definitions do not change.
 
-Mount quotas are reserved from `storage_mb` and must leave a positive root filesystem quota. Targets must be canonical absolute paths and cannot overlap reserved system paths, existing mounts or other managed targets. The source directory is an empty sandbox-owned mount identity, not caller-owned writable host storage. Runtime metadata persists the opt-in so checkpoints retain the same behavior across daemon restarts even if the node default is `full`.
+Mount quotas are deducted from the total writable-layer hard limit and must leave a positive root filesystem quota. Targets must be canonical absolute paths and cannot overlap reserved system paths, existing mounts or other managed targets. The source directory is an empty sandbox-owned mount identity, not caller-owned writable host storage. Runtime metadata persists the opt-in so checkpoints retain the same behavior across daemon restarts even if the node default is `full`.
 
 Checkpoints save all managed anonymous filestores with the existing reflink format and omit their file bytes from the guest memory-page stream. Restore requires the filestore manifest and clones the artifacts before adoption; source snapshots remain immutable across independent restored writers. The complete runtime bundle must support anonymous tmpfs mount hints and same-filesystem FICLONE. File backing can still incur page cache and cgroup memory charges. Guest process memory is saved separately and this feature does not implement incremental RAM snapshots. On Linux 5.10, the backing filestores and checkpoint destination must also be reached through the same mount; a second bind-mounted view can still fail FICLONE with EXDEV. Configure the checkpoint store directly beneath the filestore mount rather than binding it to a separate path, and verify a same-path clone before qualification.
 
@@ -591,14 +595,18 @@ allowed_tenants = ["trusted"]
 registry = "registry.example.com"
 ```
 
-Pass `extra_config={"dind": True}` at creation and on restore.
-This preserves the requested rootfs and adds one read-only bind at
+Pass `extra_config={"dind": true, "dockerStorageMB": 49152}` in the sandboxd Start request. The standalone DinD mode requires a positive integer in MiB for the Docker writable layer. Supply the same value on restore. The checkpoint profile binds this size to the saved layout.
+
+The Start request's `writable_layer_limit_bytes` includes the root filesystem and all file-backed mounts. For example, a 56 GiB hard limit with `dockerStorageMB=49152` and no other file-backed mounts leaves 8 GiB for the root filesystem. Scheduling and overcommit policy are handled separately.
+
+This preserves the requested rootfs and adds a read-only bind at
 `/opt/akernel-images`. The guest reads its token from `.metadata/token`.
 The generated `/etc/hosts` maps `sandboxd.akernel.internal` to the bridge.
 If you supply your own hosts file, include the mapping yourself. The
 private hosts file survives restore, so keep the same bridge address.
-Docker startup and writable storage belong to the guest. Collection
-state uses `<rootDir>/dind` unless a managed runtime root is configured.
+The guest starts Docker once. Sandboxd provisions a separate anonymous filestore at `/var/lib/akernel-image-snapshots`. Leave this path free of user mounts, including explicit `fileBackedTmpfsMounts`. Follow the [managed file-backed tmpfs](#managed-file-backed-tmpfs) requirements for reflink checkpoints and restore. Collection state uses `<rootDir>/dind` unless a managed runtime root is configured.
+
+Optionally set `[plugin.dind].tools_dir` to an immutable node directory such as `/opt/akernel/dind`, separate from the managed runtime root. Sandboxd mounts it read-only at `/__dind` and verifies the output of `sha256sum akernel-image-bridge start-docker containerd.toml daemon.json > SHA256SUMS` before creation and restore. Restore requires the same path and identical files. Keep the matching node image available until all its checkpoints expire. Leaving `tools_dir` unset uses guest-supplied tools. Checkpoints created without the Docker quota in the profile need their original node version.
 
 The existing managed tool profiles can still set `dind = true` to use
 their pinned image and writable storage. The two request modes are
@@ -620,8 +628,7 @@ not restrict the registries reachable through this service.
 
 Only tags on the configured private registry qualify for Nydus sibling
 lookup. Use immutable tags and trusted conversion outputs. The first
-pull can use the original OCI digest while conversion runs. Other
-registries and cold digest-only pulls use OCI.
+pull can use the original OCI digest while conversion runs. Other registries use OCI. For digest pulls in the configured private registry, an explicit [trusted repository list](oci-cache.md#optional-asynchronous-nydus-conversion) enables OCI Referrers discovery. Older checkpoints and unlisted repositories keep the OCI default.
 
 ### Checkpoint and restore of extra images
 
@@ -629,7 +636,7 @@ Finish Docker pulls before checkpointing. Sandboxd takes the collection lock thr
 
 When containerd reuses a layer prefix it can skip Prepare for an entire image. Restore registers that source without taking a mount reference. The first use prepares it on demand. For an eligible private image the saved tag allows the usual Nydus probe, which checks the source digest before selecting a sibling. If the tag moved or was deleted, the original source digest is used. Registry failures still follow the configured fallback policy.
 
-For an interrupted bind, the checkpoint records the pinned backend only if the export is mounted. Otherwise it keeps the source and any conversion tag for retry. Pending state stays local to the node.
+For an interrupted bind, the checkpoint records the pinned backend only if the export is mounted. Otherwise it keeps the source and the conversion tag or digest lookup flag for retry. An unprepared digest is checked against the restoring node’s current list of trusted repositories. Pending state stays local to the node.
 
 Each restore checks current tenant access and profile compatibility. After restore admission, ID reservation and target validation, sandboxd creates a fresh collection and binds the saved backends at their original chain paths before resuming runsc. Missing metadata or an unavailable backend fails restore. No tag lookup, conversion or OCI fallback is attempted for saved mounts. Docker and the snapshotter read the new collection credentials from the read-only mount. Do not start Docker again. Checkpoints with version 1 of `extra_images.json` remain readable. Older `managed-runtime.json` checkpoints require the original version and node state because they refer to node-local collections. Recovery and capture reject legacy `plan.json` collections. Drain old managed sandboxes and checkpoints before upgrading.
 
