@@ -15,7 +15,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -798,6 +797,62 @@ func (h *sandboxService) RegisterServer(server *grpc.Server) {
 	runtime.RegisterSandboxServiceServer(server, h)
 }
 
+// Only the runsc section opts into strict decoding. Find it even when a
+// mixed-case table name would be ignored by the general TOML decoder.
+func decodeNodeConfig(data []byte, cfg *config.Config) error {
+	tree, err := toml.LoadBytes(data)
+	if err != nil {
+		return err
+	}
+	if err := tree.Unmarshal(cfg); err != nil {
+		return err
+	}
+	tables := []*toml.Tree{tree}
+	for _, name := range []string{"plugin", "runtime", "runsc"} {
+		var next []*toml.Tree
+		for _, table := range tables {
+			for _, key := range table.Keys() {
+				if !strings.EqualFold(key, name) {
+					continue
+				}
+				child, ok := table.GetPath([]string{key}).(*toml.Tree)
+				if !ok {
+					return fmt.Errorf("%s: expected configuration table", key)
+				}
+				next = append(next, child)
+			}
+		}
+		tables = next
+	}
+	if len(tables) == 0 {
+		return nil
+	}
+	if len(tables) > 1 {
+		return errors.New("plugin.runtime.runsc: duplicate runsc configuration tables")
+	}
+	section := tables[0]
+	for _, key := range section.Keys() {
+		value := section.GetPath([]string{key})
+		switch value.(type) {
+		case *toml.Tree, []*toml.Tree:
+			return fmt.Errorf("plugin.runtime.runsc: unexpected sub-table %q", key)
+		}
+		if lower := strings.ToLower(key); lower != key {
+			if section.HasPath([]string{lower}) {
+				return fmt.Errorf("plugin.runtime.runsc: duplicate option %q", key)
+			}
+			section.SetPath([]string{lower}, value)
+			if err := section.DeletePath([]string{key}); err != nil {
+				return err
+			}
+		}
+	}
+	if err := toml.NewDecoder(strings.NewReader(section.String())).Strict(true).Decode(&cfg.RuntimeConfig.Runsc); err != nil {
+		return fmt.Errorf("plugin.runtime.runsc: %w", err)
+	}
+	return nil
+}
+
 // NewSandboxService creates a new sandbox service.
 // root is the working root directory; configPath is the path to config.toml.
 // resetStateIfPodChanged wipes persisted state when sandboxd starts in a
@@ -903,7 +958,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	cfg.RuntimeConfig.FilestoreOvercommitRatio = config.DefaultFilestoreOvercommitRatio
 	if configBytes, err := os.ReadFile(configPath); err != nil {
 		return nil, err
-	} else if err := toml.NewDecoder(bytes.NewReader(configBytes)).Decode(&cfg); err != nil {
+	} else if err := decodeNodeConfig(configBytes, &cfg); err != nil {
 		return nil, err
 	}
 	if err := validateHostPathRoots(cfg.HostPathRoots); err != nil {

@@ -230,6 +230,9 @@ func TestHandlerValidatesReflinkMode(t *testing.T) {
 	cfg := config.Config{RootDir: filepath.Join(t.TempDir(), "root")}
 	cfg.RuntimeConfig.FilestoreDir = t.TempDir()
 	cfg.RuntimeConfig.Runsc.CheckpointMode = "reflink"
+	if err := probeReflink(cfg.RuntimeConfig.FilestoreDir); err != nil {
+		t.Skipf("requires reflink: %v", err)
+	}
 	h, err := NewHandler(cfg, "runsc", nil)
 	if err != nil {
 		t.Fatal(err)

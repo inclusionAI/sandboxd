@@ -86,8 +86,34 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		return nil, fmt.Errorf("configure runsc: %w", err)
 	}
 	root := cfg.RootDir
-	if err := validateExtraArgs(cfg.RuntimeConfig.Runsc.ExtraArgs); err != nil {
+	rc := cfg.RuntimeConfig.Runsc
+	incremental := checkpointMode == "incremental"
+	if incremental && platform != config.RunscPlatformSystrap {
+		return nil, errors.New("incremental checkpoints require systrap")
+	}
+	if rc.MemoryDirtyTracking && !incremental {
+		return nil, errors.New("memory_dirty_tracking requires incremental checkpoints")
+	}
+	if !incremental && (rc.CheckpointRWRoot != "" || rc.CheckpointRORoot != "") {
+		return nil, errors.New("checkpoint roots require incremental checkpoints")
+	}
+	roots, err := newCheckpointRoots(rc.CheckpointRWRoot, rc.CheckpointRORoot)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCreateFlags(rc.ExtraArgs, rc.RestoreMapUnit); err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	if err := checkRunscIncrementalFlags(context.Background(), bin, incremental, rc.MemoryDirtyTracking, rc.LazyDemandOnly, rc.RestoreMapUnit > 0); err != nil {
+		return nil, err
+	}
+	if checkpointMode != "full" {
+		if err := probeReflink(filestoreDir); err != nil {
+			return nil, fmt.Errorf("filestore FICLONE probe: %w", err)
+		}
+	}
+	if err := recoverGenerationCaches(filestoreDir); err != nil {
+		return nil, err
 	}
 	runscRoot := filepath.Join(root, config.RuntimeNameRunsc)
 	if err := os.MkdirAll(runscRoot, 0711); err != nil {
@@ -105,15 +131,20 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 
 	return &Handler{
 		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:           platform,
-			FilestoreDir:       filestoreDir,
-			OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:       runscLogPath,
-			IgnoreCgroups:      cfg.DisableCgroup,
-			CheckpointDirectIO: cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:  cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			ReflinkFilestores:  checkpointMode == "reflink",
+			ExtraArgs:             cfg.RuntimeConfig.Runsc.ExtraArgs,
+			Platform:              platform,
+			FilestoreDir:          filestoreDir,
+			OverlayTmpfsSize:      cfg.RuntimeConfig.OverlayTmpfsSize,
+			DebugLogPath:          runscLogPath,
+			IgnoreCgroups:         cfg.DisableCgroup,
+			CheckpointDirectIO:    cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+			BackgroundRestore:     cfg.RuntimeConfig.Runsc.BackgroundRestore,
+			ReflinkFilestores:     checkpointMode == "reflink",
+			IncrementalFilestores: incremental,
+			MemoryDirtyTracking:   rc.MemoryDirtyTracking,
+			checkpointRoots:       roots,
+			LazyDemandOnly:        rc.LazyDemandOnly,
+			RestoreMapUnit:        rc.RestoreMapUnit,
 		}),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
@@ -195,6 +226,7 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 
 	startArgs := StartArgs{
 		ManagedFilestores: managedFilestores,
+		ReadonlyRootfs:    ociSpec != nil && ociSpec.Root != nil && ociSpec.Root.Readonly,
 		ID:                config.ID,
 		BundleDir:         bundlePath,
 		UserStdout:        config.Stdout,
@@ -370,6 +402,7 @@ func (r *Handler) Restore(
 	startArgs := StartArgs{
 		ObserveRestoreExit: true,
 		ManagedFilestores:  managedFilestores,
+		ReadonlyRootfs:     ociSpec != nil && ociSpec.Root != nil && ociSpec.Root.Readonly,
 		ID:                 config.ID,
 		BundleDir:          bundlePath,
 		UserStdout:         config.Stdout,
@@ -387,6 +420,12 @@ func (r *Handler) Restore(
 	}
 	start := time.Now()
 	if err := r.runsc.Create(ctx, startArgs); err != nil {
+		if errors.Is(err, errGenerationSetup) {
+			if cleanupNVProxyRootfs != nil {
+				err = errors.Join(err, cleanupNVProxyRootfs())
+			}
+			return err
+		}
 		return errors.Join(err, cleanupFailure())
 	}
 	imagePath := filepath.Join(config.CheckpointDir, checkpointImageName)

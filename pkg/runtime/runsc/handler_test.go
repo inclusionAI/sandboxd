@@ -54,6 +54,12 @@ func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
 				cfg := config.Config{RootDir: filepath.Join(base, "sandboxd", "root")}
 				cfg.RuntimeConfig.FilestoreDir = filepath.Join(base, "filestore")
 				cfg.RuntimeConfig.Runsc.CheckpointMode = mode
+				if mode == "reflink" {
+					cfg.RuntimeConfig.FilestoreDir = t.TempDir()
+					if err := probeReflink(cfg.RuntimeConfig.FilestoreDir); err != nil {
+						t.Skipf("requires reflink: %v", err)
+					}
+				}
 				cfg.RuntimeConfig.Runsc.CheckpointDirectIO = true
 				cfg.RuntimeConfig.Runsc.BackgroundRestore = background
 				handler, err := NewHandler(cfg, "/usr/local/bin/runsc", nil)
@@ -110,6 +116,85 @@ func TestNewRunscHandlerRejectsMissingFilestore(t *testing.T) {
 	assert.ErrorContains(t, err, "plugin.runtime.filestore_dir")
 }
 
+func TestNewRunscHandlerNormalizesRelativeFilestoreDir(t *testing.T) {
+	base := t.TempDir()
+	fsDir := filepath.Join(base, "rel-cache")
+	if err := os.MkdirAll(fsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeReflink(fsDir); err != nil {
+		t.Skipf("requires reflink: %v", err)
+	}
+	// Fake runsc that reports all required incremental flags and succeeds on create/delete.
+	bin := filepath.Join(base, "fake-runsc")
+	script := `#!/bin/sh
+case "$*" in
+  *"--help"*|*"flags"*)
+    printf '%s\n' \
+      --filestore-lazy-restore \
+      --filestore-parent-mountns \
+      --filestore-extent-snapshot \
+      --memory-dirty-tracking \
+      --memory-generation \
+      --memory-parent \
+      --resume-publish \
+      --restore-page-prefetch \
+      --restore-map-unit \
+      --skip-filestore-pages \
+      --filestore-snapshot-dir \
+      --filestore-adopt-dir
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(base)
+
+	cfg := config.Config{RootDir: filepath.Join(base, "root")}
+	cfg.RuntimeConfig.FilestoreDir = "rel-cache"
+	cfg.RuntimeConfig.Runsc.CheckpointMode = "incremental"
+	cfg.RuntimeConfig.Runsc.Platform = config.RunscPlatformSystrap
+
+	handler, err := NewHandler(cfg, bin, nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	client := handler.runsc.(*Client)
+	assert.True(t, filepath.IsAbs(handler.filestoreDir))
+	assert.Equal(t, fsDir, handler.filestoreDir)
+	assert.Equal(t, fsDir, client.Options.FilestoreDir)
+
+	for _, seeded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seeded=%t", seeded), func(t *testing.T) {
+			id := fmt.Sprintf("sbox-rel-%t", seeded)
+			bundle := filepath.Join(base, "bundle-"+id)
+			if err := os.MkdirAll(bundle, 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := client.Create(context.Background(), StartArgs{
+				ID:           id,
+				BundleDir:    bundle,
+				UserStdout:   filepath.Join(bundle, "out"),
+				UserStderr:   filepath.Join(bundle, "err"),
+				SeededRootfs: seeded,
+			})
+			assert.NoError(t, err)
+			inc, pending, err := handler.CheckpointState(id)
+			assert.NoError(t, err)
+			assert.True(t, inc, "main client must observe generation created by seeded=%t Create", seeded)
+			assert.False(t, pending)
+			// Direct Checkpoint must hit the incremental publication barrier.
+			assert.ErrorContains(t, client.Checkpoint(context.Background(), id, filepath.Join(base, "ckpt-"+id), false, false), "publication barrier")
+			// Delete must clean up the generation directory.
+			assert.NoError(t, client.Delete(context.Background(), id, true))
+			inc, _, err = handler.CheckpointState(id)
+			assert.NoError(t, err)
+			assert.False(t, inc, "Delete must remove generation state for seeded=%t", seeded)
+		})
+	}
+}
 func TestRunscHandlerDoesNotPrepareNVProxyRootfsForGenericSpecUpdates(t *testing.T) {
 	bundleRoot := t.TempDir()
 	bundlePath := filepath.Join(bundleRoot, "sbox-generic-updates")

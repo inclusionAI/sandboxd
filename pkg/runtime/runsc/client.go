@@ -63,18 +63,21 @@ type Client struct {
 }
 
 type Options struct {
-	checkpointRoots     checkpointRoots
-	MemoryDirtyTracking bool
-	ExtraArgs           []string
-	Platform            string
-	FilestoreDir        string
-	OverlayTmpfsSize    string
-	DebugLogPath        string
-	IgnoreCgroups       bool
-	PlatformDevicePath  string
-	CheckpointDirectIO  bool
-	BackgroundRestore   bool
-	ReflinkFilestores   bool
+	IncrementalFilestores bool
+	LazyDemandOnly        bool
+	RestoreMapUnit        uint64
+	checkpointRoots       checkpointRoots
+	MemoryDirtyTracking   bool
+	ExtraArgs             []string
+	Platform              string
+	FilestoreDir          string
+	OverlayTmpfsSize      string
+	DebugLogPath          string
+	IgnoreCgroups         bool
+	PlatformDevicePath    string
+	CheckpointDirectIO    bool
+	BackgroundRestore     bool
+	ReflinkFilestores     bool
 }
 
 type StartArgs struct {
@@ -89,6 +92,7 @@ type StartArgs struct {
 	// FilestoreAdoptDir is per-restore state, never a persistent global option.
 	FilestoreAdoptDir string
 	ManagedFilestores bool
+	ReadonlyRootfs    bool
 	Network           NetworkConfig
 }
 
@@ -107,10 +111,12 @@ func NewClientWithOptions(binary, rootDir string, options Options) *Client {
 	}
 }
 
+var errGenerationSetup = errors.New("create generation state")
+
 // Create performs the single required runsc binary exec. It intentionally uses
 // regular files for stdio so the boot/gofer processes do not inherit pipes held
 // by exec.Cmd, which can otherwise make create appear to hang.
-func (c *Client) Create(ctx context.Context, args StartArgs) error {
+func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 	if args.ID == "" {
 		return fmt.Errorf("container id is empty")
 	}
@@ -120,7 +126,7 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 	if c.Options.FilestoreDir == "" {
 		return fmt.Errorf("filestore directory is empty for %s", args.ID)
 	}
-	if err := validateExtraArgs(c.Options.ExtraArgs); err != nil {
+	if err := validateCreateFlags(c.Options.ExtraArgs, c.Options.RestoreMapUnit); err != nil {
 		return err
 	}
 	if args.SeededRootfs {
@@ -156,6 +162,12 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 		"-network=sandbox",
 	)
 	cmdArgs = append(cmdArgs, c.Options.ExtraArgs...)
+	if c.Options.LazyDemandOnly {
+		cmdArgs = append(cmdArgs, "--restore-page-prefetch=none")
+	}
+	if unit := c.Options.RestoreMapUnit; unit != 0 {
+		cmdArgs = append(cmdArgs, "--restore-map-unit="+strconv.FormatUint(unit, 10))
+	}
 	// Missing new metadata is only a legacy candidate. Strict validation must
 	// still reject its saved upper-tar annotation during Restore.
 	cmdArgs = append(cmdArgs, "--restore-spec-validation=enforce")
@@ -170,16 +182,35 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 		rootOverlay = RootFileOverlay(c.Options.FilestoreDir, c.Options.OverlayTmpfsSize)
 	}
 	cmdArgs = append(cmdArgs, "--overlay2="+rootOverlay)
-	if c.Options.ReflinkFilestores || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
+	incremental := c.Options.IncrementalFilestores && !args.ManagedFilestores && !args.ReadonlyRootfs
+	if args.ManagedFilestores && c.Options.checkpointRoots.rw != "" {
+		return errors.New("multiple managed filestores require a single reflink mount")
+	}
+	if incremental || c.Options.ReflinkFilestores || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
 		// Older kernels require identical mount objects for FICLONE. Fresh
 		// backing files must use the launcher's mount, like checkpoint files.
 		cmdArgs = append(cmdArgs, "--filestore-parent-mountns=true")
 	}
 	if args.FilestoreAdoptDir != "" {
-		cmdArgs = append(cmdArgs,
-			"--filestore-adopt-dir="+args.FilestoreAdoptDir,
-			"--filestore-clone-on-adopt=true",
-		)
+		cmdArgs = append(cmdArgs, "--filestore-adopt-dir="+args.FilestoreAdoptDir)
+		if incremental {
+			cmdArgs = append(cmdArgs, "--filestore-lazy-restore=lazy")
+		} else {
+			cmdArgs = append(cmdArgs, "--filestore-clone-on-adopt=true")
+		}
+	}
+	if incremental {
+		if c.Options.MemoryDirtyTracking {
+			cmdArgs = append(cmdArgs, "--memory-dirty-tracking=write-protect")
+		}
+		if err := c.createGenerationState(args.ID, args.FilestoreAdoptDir); err != nil {
+			return fmt.Errorf("%w: %w", errGenerationSetup, err)
+		}
+		defer func() {
+			if retErr != nil {
+				retErr = errors.Join(retErr, c.removeGenerationState(args.ID))
+			}
+		}()
 	}
 	cmdArgs = append(cmdArgs, "create")
 	cmdArgs = append(cmdArgs,
@@ -232,6 +263,20 @@ func RootFileOverlay(dir, size string) string {
 	return overlay + ",size=" + size
 }
 
+func validateCreateFlags(args []string, unit uint64) error {
+	if unit != 0 {
+		if unit < 4096 || unit > 1<<30 || unit&(unit-1) != 0 {
+			return fmt.Errorf("restore_map_unit must be zero or a power of two between 4096 and 1073741824 bytes")
+		}
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "--restore-map-unit=") {
+				return fmt.Errorf("restore_map_unit conflicts with --restore-map-unit in extra_args")
+			}
+		}
+	}
+	return validateExtraArgs(args)
+}
+
 // Extra arguments are flags, not shell text or runsc subcommands. Require
 // --name=value even for booleans, so a flag cannot consume a managed argument.
 func validateExtraArgs(args []string) error {
@@ -241,7 +286,7 @@ func validateExtraArgs(args []string) error {
 			return fmt.Errorf("invalid extra_args entry %q: use --name=value (including booleans)", arg)
 		}
 		switch name {
-		case "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
+		case "--memory-dirty-tracking", "--filestore-lazy-restore", "--restore-page-prefetch", "--root", "--platform", "--network", "--overlay2", "--ignore-cgroups", "--debug-log", "--bundle", "--filestore-adopt-dir", "--filestore-clone-on-adopt", "--filestore-parent-mountns", "--allow-rootfs-tar-annotation", "--restore-spec-validation":
 			return fmt.Errorf("extra_args cannot override sandboxd-managed flag %s", name)
 		}
 	}
@@ -460,6 +505,11 @@ func (c *Client) Checkpoint(
 		return fmt.Errorf("checkpoint image directory is empty for %s", id)
 	}
 
+	if active, err := c.hasGenerationState(id); err != nil {
+		return err
+	} else if active {
+		return errors.New("incremental checkpoint requires publication barrier")
+	}
 	args := append(c.globalArgs(), "checkpoint")
 	if compress {
 		args = append(args, "--compression=flate-best-speed")
@@ -507,7 +557,8 @@ func (c *Client) Checkpoint(
 }
 
 type restoreOpts struct {
-	payload filePayload `json:"-"`
+	MemoryGeneration string      `json:"memory_generation,omitempty"`
+	payload          filePayload `json:"-"`
 
 	HavePagesFile      bool
 	HaveDeviceFile     bool
@@ -575,7 +626,24 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 	opts := &restoreOpts{
 		payload:       filePayload{Files: files},
 		HavePagesFile: havePagesFile,
-		Background:    c.Options.BackgroundRestore,
+		Background:    c.Options.BackgroundRestore || c.Options.LazyDemandOnly,
+	}
+	if havePagesFile && c.Options.MemoryDirtyTracking && !args.ManagedFilestores {
+		root, err := os.OpenRoot(filepath.Dir(imagePath))
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		receipt, err := readCompleteMemoryReceipt(root)
+		if err != nil {
+			return err
+		}
+		if receipt.Memory != nil {
+			if err := receipt.validatePages(files[2]); err != nil {
+				return err
+			}
+			opts.MemoryGeneration = receipt.Generation
+		}
 	}
 	device, err := c.openPlatformDevice()
 	if err != nil {

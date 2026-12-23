@@ -79,14 +79,14 @@ func TestDefaultConfigUsesRunscSystrap(t *testing.T) {
 
 func TestRunscCheckpointMode(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
-		{"", "full"}, {"full", "full"}, {" Reflink ", "reflink"},
+		{"", "full"}, {"full", "full"}, {" Reflink ", "reflink"}, {"incremental", "incremental"},
 	} {
 		got, err := NormalizeRunscCheckpointMode(tc.input)
 		if err != nil || got != tc.want {
 			t.Fatalf("mode %q: got %q, %v; want %q", tc.input, got, err, tc.want)
 		}
 	}
-	for _, input := range []string{"incremental", "softdirty", "unknown"} {
+	for _, input := range []string{"softdirty", "unknown"} {
 		if _, err := NormalizeRunscCheckpointMode(input); err == nil {
 			t.Fatalf("accepted invalid runsc mode %q", input)
 		}

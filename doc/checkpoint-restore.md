@@ -99,6 +99,49 @@ Save and restore must use matching runtime builds. Drain sandboxes before replac
 
 Runsc checkpoints preserve managed `/etc/hosts` contents and existence, including empty or deleted files, without replay or regeneration for a new IP. For the writable layout, retain top-level `managed-hosts.json` and SHA-256-verified `rootfs-seed.tar` with the native checkpoint; the source sandbox may be deleted. Corrupt artifacts, incompatible layouts, checkpoint outputs overlapping the source bundle or another active output, and restore inputs overlapping the target bundle are rejected; output reservations last through cleanup. Old snapshots keep their original hosts layout; new-layout snapshots are not guaranteed to work with older sandboxd. Caller-owned mounts remain external.
 
+## Incremental runsc checkpoints
+
+Install a matching Systrap runsc bundle with lazy filestore adoption, extent snapshots and resumable publication. Use a local reflink-enabled XFS filestore and /usr/bin/python3 version 3.11 or later. Startup checks the configured runsc features and probes FICLONE for both reflink and incremental modes. KVM cannot use incremental mode. Unknown runsc configuration options are rejected.
+
+```toml
+[plugin.runtime.runsc]
+platform = "systrap"
+checkpoint_mode = "incremental"
+memory_dirty_tracking = true
+lazy_demand_only = true
+checkpoint_rw_root = "/mnt/checkpoints-rw"
+checkpoint_ro_root = "/mnt/checkpoints-ro"
+```
+
+Each successful RPC produces a complete checkpoint. Wait for success before making it visible to readers. Use a unique empty directory for each generation and never change published bytes in place. The daemon synchronizes incremental output even when `sync_output` is false. Local frozen files under `.generations` accelerate the next capture. Uncompressed checkpoints can inherit RAM pages when `memory_dirty_tracking` was enabled at instance creation. Changing that option on restart affects new instances. The optional `lazy_demand_only` setting disables page prefetch during background restore. Set `restore_map_unit` in bytes to a supported power of two or leave it zero for the runtime default.
+
+Configure both roots for two independent mounts of the same JuiceFS namespace. Publication uses RW and restore uses RO. Keep the mounts available across daemon restarts. **Never enable JuiceFS dirQuota on checkpoint_rw_root or .sandboxd-pins.** Cross-directory hard links are required. The daemon pins restored writable-layer data and available RAM on RW under `.sandboxd-pins/<node>/<uuid>` until Delete. A restored sandbox can outlive its public origin. Never remove or publish into that private subtree. A live capture holds an open RAM descriptor. A stopping capture may add one temporary link to its selected parent for retry. JuiceFS `--trash-days` can retain data and metadata even after unlink, so allow for that storage when sizing the volume.
+
+Read-only root filesystems without writable filestores use full checkpoints. Omit both roots for single-mount operation and retain public origins and required parents until their consumers finish. DinD and other instances with extra file-backed mounts use reflink-v1 and clone-on-adopt on this mount. Their live and saved filestores must share a reflink-capable mount. Dual-root mode rejects such instances.
+
+### Interrupted incremental publication
+
+A stopping incremental capture saves its sandbox ID, local image and frozen directory names, required RAM parent and auxiliary files under the local filestore before freeze. A failed publication returns `CHECKPOINT_PUBLISH_PENDING`. Keep the local volume, bundle, runtime state and all pending material. Delete is blocked before network cleanup. Retry Checkpoint with the same ID, a new empty directory and `leave_running=false`. The daemon confirms that runsc reports the source stopped, asks runsc to finish a receipted capture if necessary, then composes and synchronizes the output before advancing the local head. Missing completion evidence requires operator investigation. A successful retry immediately permits Delete. Losing the local disk, failure inside guest save, and losing the RPC reply after commit require caller-side reconciliation.
+
+To deliberately abandon an unrecoverable stopped capture, stop concurrent requests, inspect `pending.json` and confirm the ID and Frozen fields. Run the following as the daemon administrator with the absolute filestore directory and those exact values. Discard is irreversible. Follow it with normal Delete. If sandbox metadata is missing, restart the daemon after discard so startup recovery can retire the stopped orphan and release the ID.
+
+```sh
+state="$FILESTORE_DIR/.generations/$(printf %s "$ID" | sha256sum | cut -d' ' -f1)"
+(
+  flock -xn 3 || exit 1
+  cd "$state" || exit 1
+  python3 - "$ID" "$FROZEN" <<'PY'
+import json, os, sys
+with open("pending.json") as f:
+    p = json.load(f)
+if [p["ID"], p["Frozen"]] != sys.argv[1:]:
+    raise SystemExit("capture changed")
+os.unlink("pending.json")
+os.fsync(3)
+PY
+) 3<"$state"
+```
+
 ## Checkpoint output synchronization
 
 Runsc's per-execution host staging overlay first tries the Linux 5.10+ `volatile` mount option. After `EINVAL`, sandboxd checks compatibility on a separate lower-only overlay. It retries the sandbox mount without `volatile` only when that option fails on the probe and the same probe succeeds without it. The retry recreates the private staging directories and mount targets. If preparation fails, the error includes the initial mount failure. The upper directory holds disposable mount targets and host-hook output. On hosts without `volatile`, tearing down one overlay synchronizes the shared backing filesystem and can block behind other sandboxes' checkpoint writes. The guest writable filestore and checkpoint output have their own synchronization below. Normal preparation also replaces staging directories left by a host crash.
@@ -655,26 +698,3 @@ Managed profile Registry transport is operator-owned and keyed by the complete R
 ## Initial process identity
 
 Runtime snapshots preserve process credentials during checkpoint and restore. `StartRequest.process_user` configures the target OCI bundle user: fresh starts use it to launch a process, while restore resumes credentials from the runtime snapshot. Callers supply compatible target OCI configuration; runsc validates its User against the checkpoint spec. Omitting the field retains the configured base user. `SandboxStatus.process_user` reports that bundle configuration rather than observing credentials inside the resumed snapshot. Callers own business-identity and shared-storage configuration. See [initial process UID/GID](process-user.md) for fresh-start defaults and filesystem preparation.
-
-### Interrupted incremental publication
-
-A stopping incremental capture saves its sandbox ID, local image and frozen directory names, required RAM parent and auxiliary files under the local filestore before freeze. A failed publication returns `CHECKPOINT_PUBLISH_PENDING`. Keep the local volume, bundle, runtime state and all pending material. Delete is blocked before network cleanup. Retry Checkpoint with the same ID, a new empty directory and `leave_running=false`. The daemon confirms that runsc reports the source stopped, asks runsc to finish a receipted capture if necessary, then composes and synchronizes the output before advancing the local head. Missing completion evidence requires operator investigation. A successful retry immediately permits Delete. Losing the local disk, failure inside guest save, and losing the RPC reply after commit require caller-side reconciliation.
-
-To deliberately abandon an unrecoverable stopped capture, stop concurrent requests, inspect `pending.json` and confirm the ID and Frozen fields. Run the following as the daemon administrator with the absolute filestore directory and those exact values. Discard is irreversible. Follow it with normal Delete. If sandbox metadata is missing, restart the daemon after discard so startup recovery can retire the stopped orphan and release the ID.
-
-```sh
-state="$FILESTORE_DIR/.generations/$(printf %s "$ID" | sha256sum | cut -d' ' -f1)"
-(
-  flock -xn 3 || exit 1
-  cd "$state" || exit 1
-  python3 - "$ID" "$FROZEN" <<'PY'
-import json, os, sys
-with open("pending.json") as f:
-    p = json.load(f)
-if [p["ID"], p["Frozen"]] != sys.argv[1:]:
-    raise SystemExit("capture changed")
-os.unlink("pending.json")
-os.fsync(3)
-PY
-) 3<"$state"
-```

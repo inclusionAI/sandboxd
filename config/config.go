@@ -243,6 +243,12 @@ type RuntimeConfig struct {
 
 // RunscConfig contains options passed to the gVisor runsc adapter.
 type RunscConfig struct {
+	CheckpointRWRoot    string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
+	CheckpointRORoot    string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
+	MemoryDirtyTracking bool   `toml:"memory_dirty_tracking" json:"memoryDirtyTracking"`
+	LazyDemandOnly      bool   `toml:"lazy_demand_only" json:"lazyDemandOnly"`
+	RestoreMapUnit      uint64 `toml:"restore_map_unit" json:"restoreMapUnit"`
+
 	// RestoreConcurrency bounds simultaneous restore Start RPCs, including
 	// filesystem preparation. Omitted or zero disables throttling; valid
 	// positive values are 1..1024.
@@ -252,7 +258,7 @@ type RunscConfig struct {
 	// ExtraArgs supplies operator-owned runsc flags. Nil preserves --net-raw;
 	// an explicitly empty list disables that default.
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
-	// CheckpointMode selects full page serialization (the default) or reflink
+	// CheckpointMode selects full page serialization (default), incremental or reflink
 	// snapshots of writable filestores. Reflink requires a matching runsc bundle
 	// and a shared reflink-capable filesystem for live and saved filestores.
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
@@ -416,10 +422,10 @@ func NormalizeRunscCheckpointMode(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", "full":
 		return "full", nil
-	case "reflink":
-		return "reflink", nil
+	case "reflink", "incremental":
+		return strings.ToLower(strings.TrimSpace(value)), nil
 	default:
-		return "", fmt.Errorf("runsc checkpoint_mode must be full or reflink, got %q", value)
+		return "", fmt.Errorf("runsc checkpoint_mode must be full, reflink or incremental, got %q", value)
 	}
 }
 

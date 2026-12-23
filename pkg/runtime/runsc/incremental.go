@@ -544,7 +544,22 @@ func (r *Handler) PublishCheckpoint(ctx context.Context, cfg runtimecore.Checkpo
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	args := append(c.globalArgs(), "checkpoint", "--skip-filestore-pages")
+	args := c.globalArgs()
+	tracking := false
+	if !retry {
+		flag, err := os.ReadFile(filepath.Join(state, "tracking"))
+		if err != nil {
+			return err
+		}
+		tracking, err = strconv.ParseBool(string(flag))
+		if err != nil {
+			return err
+		}
+		if tracking {
+			args = append(args, "--memory-dirty-tracking=write-protect")
+		}
+	}
+	args = append(args, "checkpoint", "--skip-filestore-pages")
 	if origin != nil {
 		args = append(args, "--filestore-extent-snapshot")
 	}
@@ -578,18 +593,8 @@ func (r *Handler) PublishCheckpoint(ctx context.Context, cfg runtimecore.Checkpo
 		if cfg.LeaveRunning || p.ID != cfg.ID || filepath.Base(p.Frozen) != p.Frozen || !strings.HasPrefix(p.Frozen, "frozen-") || filepath.Base(p.Images) != p.Images || !strings.HasPrefix(p.Images, "images-") {
 			return errors.New("pending checkpoint mismatch")
 		}
-		states, err := r.List(ctx)
-		if err != nil {
+		if err := r.waitStopped(ctx, p.ID); err != nil {
 			return err
-		}
-		stopped := false
-		for _, s := range states {
-			if s != nil && s.ID == p.ID {
-				stopped = s.Status == runtimecore.SandboxStatusExited && s.InitProcessPid <= 0
-			}
-		}
-		if !stopped {
-			return errors.New("cannot confirm stopped checkpoint source")
 		}
 		if _, err := os.Lstat(filepath.Join(state, p.Images, "checkpoint.resume-publish.tmp")); err == nil {
 			args = append(args, "--resume-publish")
@@ -624,10 +629,6 @@ func (r *Handler) PublishCheckpoint(ctx context.Context, cfg runtimecore.Checkpo
 			return err
 		}
 		p.Frozen, p.Images = filepath.Base(frozen), filepath.Base(image)
-		tracking, err := os.ReadFile(filepath.Join(state, "tracking"))
-		if err != nil {
-			return err
-		}
 		if cfg.LeaveRunning {
 			args = append(args, "--leave-running")
 		}
@@ -638,7 +639,7 @@ func (r *Handler) PublishCheckpoint(ctx context.Context, cfg runtimecore.Checkpo
 			if c.Options.CheckpointDirectIO {
 				args = append(args, "--direct")
 			}
-			if string(tracking) == "true" {
+			if tracking {
 				p.Generation = uuid.NewString()
 				args = append(args, "--memory-generation="+p.Generation)
 				dir, err := memoryParentDir(state)
@@ -782,5 +783,85 @@ func (p capture) compose(ctx context.Context, state, frozen, image, dst string, 
 	}
 	fields["sandbox_id"] = p.ID
 	logrus.WithFields(fields).Info("composed incremental checkpoint")
+	return nil
+}
+
+func probeReflink(dir string) error {
+	src, err := os.CreateTemp(dir, ".clone-probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(src.Name())
+	defer src.Close()
+	dst, err := os.CreateTemp(dir, ".clone-probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(dst.Name())
+	defer dst.Close()
+	if _, err := src.Write([]byte{1}); err != nil {
+		return err
+	}
+	return unix.IoctlFileClone(int(dst.Fd()), int(src.Fd()))
+}
+
+// The CLI can exit before the dying sentry has disappeared from inventory.
+func (r *Handler) waitStopped(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		states, err := r.List(ctx)
+		if err != nil {
+			return err
+		}
+		for _, s := range states {
+			if s != nil && s.ID == id && s.Status == runtimecore.SandboxStatusExited && s.InitProcessPid <= 0 {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cannot confirm stopped source: %w", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func checkRunscIncrementalFlags(ctx context.Context, bin string, incremental, tracking, demand, unit bool) error {
+	if !incremental && !tracking && !demand && !unit {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	flags := make(map[string]bool)
+	// Top-level help lists only common flags. The checkpoint command
+	// prints its own options and exits with status 128.
+	for _, args := range [][]string{{"--help"}, {"flags"}, {"checkpoint", "--help"}} {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.CombinedOutput()
+		if err != nil && !(len(args) == 2 && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 128) {
+			return fmt.Errorf("probe runsc %v: %w", args, err)
+		}
+		for line := range strings.Lines(string(out)) {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+				flags[fields[0]] = true
+			}
+		}
+	}
+	for _, check := range []struct {
+		enabled bool
+		name    string
+	}{
+		{incremental, "filestore-lazy-restore"}, {incremental, "filestore-extent-snapshot"}, {incremental, "resume-publish"},
+		{incremental, "skip-filestore-pages"}, {incremental, "filestore-snapshot-dir"}, {incremental, "filestore-adopt-dir"},
+		{tracking, "memory-dirty-tracking"}, {tracking, "memory-generation"}, {tracking, "memory-parent"},
+		{demand, "restore-page-prefetch"}, {unit, "restore-map-unit"},
+	} {
+		if check.enabled && !flags["-"+check.name] && !flags["--"+check.name] {
+			return fmt.Errorf("runsc %s lacks required --%s", bin, check.name)
+		}
+	}
 	return nil
 }
