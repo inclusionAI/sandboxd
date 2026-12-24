@@ -150,7 +150,7 @@ state with the old binaries before switching.
 The name `incremental` stays the same. The old publisher and its wire
 format have been removed. Remove `memory_dirty_tracking`, install the
 matching bundle and start a fresh chain. The first capture is full.
-Use the [dual-view reference store](#dual-view-incremental-checkpoints) for two views. Runsc owns the
+For two views, configure [AgentDX execution holds](#dual-view-incremental-checkpoints). Runsc owns the
 generation and assembles a complete image. Firecracker is unchanged.
 
 ## Checkpoint output synchronization
