@@ -219,7 +219,7 @@ jobs:
             needs_kvm: false
           - name: runsc-kvm
             needs_kvm: true
-          - name: runsc-reflink
+          - name: runsc-full
             needs_kvm: false
             needs_reflink: true
             runner: ubuntu-24.04

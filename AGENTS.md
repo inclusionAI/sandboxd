@@ -67,7 +67,7 @@ Run the complete runtime compatibility suite on a nested-KVM host with:
 make e2e-runtime-suite
 ```
 
-The suite builds the project binaries once, assembles targeted runtime images, and tests runsc with systrap, runsc with KVM, runsc filestore reflinks, Kata, Firecracker, and runc. CI passes those binaries to eight independent matrix jobs. Both runsc platforms run the shared writable host-mount C/R regression. The separate runsc-reflink job uses Ubuntu 24.04 and an XFS fixture to test immutable filestore artifacts and independent restored targets. The Firecracker virtio-fs job runs it with EROFS and directory roots, using the manifest-pinned virtiofsd source; the full and incremental non-virtio-fs jobs remain separate. Keep the gVisor TAP contract, network ACL cases, and AKernel's shared manifest consumer in sync when changing this path.
+The suite builds the project binaries once, assembles targeted runtime images, and tests runsc with systrap, runsc with KVM, runsc explicit full checkpoints, Kata, Firecracker, and runc. CI passes those binaries to eight independent matrix jobs. Both runsc platforms run the shared writable host-mount C/R regression. The separate runsc-full job uses Ubuntu 24.04 and an XFS fixture to test immutable saved images and independent restored targets. The Firecracker virtio-fs job runs it with EROFS and directory roots, using the manifest-pinned virtiofsd source; the full and incremental non-virtio-fs jobs remain separate. Keep the gVisor TAP contract, network ACL cases, and AKernel's shared manifest consumer in sync when changing this path.
 
 # Checkpoint and Restore Contract
 

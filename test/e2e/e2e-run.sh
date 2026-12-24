@@ -479,7 +479,7 @@ EOF
     if [ -n "${RUNSC_CHECKPOINT_MODE:-}" ]; then
         e2e_runsc_checkpoint_mode_cfg="$(printf 'checkpoint_mode = "%s"' "${RUNSC_CHECKPOINT_MODE:-}")"
     fi
-    if [ "${RUNSC_CHECKPOINT_MODE:-}" = "reflink" ]; then
+    if [ "${RUNSC_CHECKPOINT_MODE:-}" = "auto" ]; then
         # Keep live and saved filestores on the same host XFS fixture;
         # the ordinary bounded ext4 filestore is a different filesystem.
         filestore_size_cfg='filestore_dir_size = ""'
@@ -983,6 +983,10 @@ run_checkpoint_restore_check() {
     local runtime="$1"
     local rootfs="$2"
     local suffix="${runtime}"
+    local compress=true
+    if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = auto ]; then
+        compress=false
+    fi
     local storage_mb=64
     if [ "${runtime}" = "runsc" ]; then
         suffix="${runtime}-${RUNSC_PLATFORM}"
@@ -1092,17 +1096,17 @@ run_checkpoint_restore_check() {
             --request-file "${request_file}" \
             --checkpoint-dir "${checkpoint_dir}" \
             --checkpoint-timeout-seconds 180 \
-            --compress=true \
+            --compress="${compress}" \
             --leave-running=true
         # Accept both the legacy v1 single-file archive and the v2 directory
         # layout (manifest.json + vmstate + memory + overlay.ext4).
-        if [ ! -s "${checkpoint_dir}/checkpoint.img" ] &&
+        if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = auto ]; then
+            jq -e '.version == 1 and (.generation | length > 0) and .root.file == "filestore-0"' \
+                "${checkpoint_dir}/runsc/manifest.json" >/dev/null ||
+                fail "${suffix} invalid automatic checkpoint"
+        elif [ ! -s "${checkpoint_dir}/checkpoint.img" ] &&
             [ ! -s "${checkpoint_dir}/manifest.json" ]; then
             fail "${suffix} checkpoint ${checkpoint_index} artifact is missing or empty"
-        fi
-        if [ "${runtime}" = "runsc" ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = "reflink" ]; then
-            jq -e '.filestores | length > 0' "${checkpoint_dir}/filestores/filestores.json" >/dev/null ||
-                fail "${suffix} checkpoint lacks filestore artifacts"
         fi
         if { [ "${runtime}" = "firecracker" ] || [ "${runtime}" = "firecracker-pvm" ]; } &&
             [ -s "${checkpoint_dir}/manifest.json" ]; then
@@ -1246,8 +1250,8 @@ run_checkpoint_restore_check() {
         run_firecracker_post_restore_chain \
             "${suffix}" "${checkpoint_root}" "${advanced}" "${request_file}"
     fi
-    if [ "${runtime}" = "runsc" ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = "reflink" ]; then
-        run_runsc_filestore_clone_check "${checkpoint_dir}" "${request_file}"
+    if [ "${runtime}" = "runsc" ] && [ -n "${RUNSC_CHECKPOINT_MODE:-}" ]; then
+        run_runsc_clone_check "${checkpoint_dir}" "${request_file}"
     fi
 
     if [ "${runtime}" = "runsc" ]; then
@@ -1412,12 +1416,16 @@ run_firecracker_stopped_checkpoint_check() {
 # Verify immutable reusable artifacts, independent writable clones, and another
 # checkpoint made from a restored sandbox. The caller also deletes all named
 # artifacts and checks that the original restored target still works.
-run_runsc_filestore_clone_check() {
+run_runsc_clone_check() {
     local checkpoint_dir="$1" request_file="$2"
     local clone_id="sbox-e2e-runsc-${RUNSC_PLATFORM}-filestore-clone"
     local restored_point="${checkpoint_dir}-after-restore"
     local before_hash after_hash
-    before_hash="$(sha256sum "${checkpoint_dir}"/filestores/filestore-*)"
+    local -a saved=("${checkpoint_dir}/checkpoint.img")
+    if [ "${RUNSC_CHECKPOINT_MODE}" = auto ]; then
+        saved=("${checkpoint_dir}"/runsc/*)
+    fi
+    before_hash="$(sha256sum "${saved[@]}")"
     checkpoint-restore --action restore --socket "${SOCKET}" \
         --target-id "${clone_id}" --request-file "${request_file}" \
         --checkpoint-dir "${checkpoint_dir}" >/dev/null
@@ -1426,12 +1434,12 @@ run_runsc_filestore_clone_check() {
     sbox_cmd exec "${clone_id}" /bin/sh -c 'echo clone > /var/filestore-clone-isolation'
     assert_eq "$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /var/filestore-clone-isolation)" \
         "original" "runsc restored clones have private writable state"
-    after_hash="$(sha256sum "${checkpoint_dir}"/filestores/filestore-*)"
+    after_hash="$(sha256sum "${saved[@]}")"
     assert_eq "${after_hash}" "${before_hash}" "runsc restore must not mutate filestore artifacts"
     sbox_cmd delete "${clone_id}"
     checkpoint-restore --action checkpoint --socket "${SOCKET}" \
         --sandbox-id "${SANDBOX_ID}" --checkpoint-dir "${restored_point}" \
-        --checkpoint-timeout-seconds 180 --leave-running=true
+        --checkpoint-timeout-seconds 180 --compress=false --leave-running=true
     checkpoint-restore --action restore --socket "${SOCKET}" \
         --target-id "${clone_id}" --request-file "${request_file}" \
         --checkpoint-dir "${restored_point}" >/dev/null
@@ -3139,7 +3147,7 @@ run_cgroup_disabled_checks() {
     SANDBOX_ID=""
 
     run_storage_quota_check
-    if [ "${RUNSC_CHECKPOINT_MODE}" = "reflink" ]; then
+    if [ -n "${RUNSC_CHECKPOINT_MODE}" ]; then
         run_checkpoint_restore_check runsc "${ROOTFS}"
     fi
 }

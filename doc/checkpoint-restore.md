@@ -132,7 +132,7 @@ The example assumes trusted immutable images. The private directory is operator-
 
 The adapter supplies the normal OCI bundle, TAP and managed host files. On restore it opens the commit marker, state and page files, then the optional root filestore against one pinned directory, and donates the descriptors to the runtime. Runsc validates the image, tracks the immutable origin and promotes its own incremental head. The published runtime image is under `runsc/`. Transfer the entire checkpoint directory, including daemon-owned files. Restore into a new instance before deleting the source. Deletion means unlinking files, never changing their contents.
 
-Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. The automatic policy enables tracking internally. Omit both roots for a single view. Multiple managed file-backed tmpfs mounts require other modes. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
+Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. The automatic policy enables tracking internally. Omit both roots for a single view. Managed file-backed tmpfs mounts require full mode. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
 
 ### Migrating from the experimental daemon publisher
 
@@ -159,7 +159,7 @@ Runsc's per-execution host staging overlay first tries the Linux 5.10+ `volatile
 sync_output = true
 ```
 
-The server synchronizes every regular file and directory, including the capture root's parent directory entry, after the runtime finishes capture and before acknowledging the Checkpoint RPC. In runsc reflink mode this includes the cloned files and manifest under `filestores/`. Symlinks and special files are rejected. A synchronization failure fails the RPC. When a sealed Firecracker checkpoint has an unconfirmed source stop, the server retains its output and lease. After a successful stopping capture, a synchronization error retains the only output and returns CHECKPOINT_OUTPUT_SYNC_INCOMPLETE. Live capture synchronization failures clean partial output. This cleanup does not roll back the runtime's checkpoint operation, so callers must reconcile source state. The request deadline and cancellation are checked between filesystem operations; an in-flight operating-system `fsync` cannot be interrupted. This option relies on the configured filesystem's persistence contract and does not configure storage replication.
+The server synchronizes every regular file and directory, including the capture root's parent directory entry, after the runtime finishes capture and before acknowledging the Checkpoint RPC. For managed file-backed tmpfs this includes the cloned files and manifest under `filestores/`. Symlinks and special files are rejected. A synchronization failure fails the RPC. When a sealed Firecracker checkpoint has an unconfirmed source stop, the server retains its output and lease. After a successful stopping capture, a synchronization error retains the only output and returns CHECKPOINT_OUTPUT_SYNC_INCOMPLETE. Live capture synchronization failures clean partial output. This cleanup does not roll back the runtime's checkpoint operation, so callers must reconcile source state. The request deadline and cancellation are checked between filesystem operations; an in-flight operating-system `fsync` cannot be interrupted. This option relies on the configured filesystem's persistence contract and does not configure storage replication.
 
 ## runsc background restore
 
@@ -297,7 +297,7 @@ artifact; checkpoint success is reported only after the manifest is published.
   requires the restore-established pagemap base and fails otherwise. An
   explicit `SoftDirty` requires a usable base.
 
-Runsc ignores this field; its optional filestore reflink mode is selected by node configuration instead.
+Runsc ignores this per-request field. The node selects full or auto.
 
 Lineage-loss rules: the VMM keeps its soft-dirty ledger in process memory, and
 an armed ledger writes only the window delta regardless of which base sandboxd

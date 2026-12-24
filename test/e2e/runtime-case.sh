@@ -71,12 +71,12 @@ case "${E2E_CASE}" in
         needs_kvm=1
         run_cgroup_disabled=0
         ;;
-    runsc-reflink)
+    runsc-full|runsc-auto)
         runtime=runsc
         platform=systrap
         needs_kvm=0
         run_cgroup_disabled=1
-        runsc_checkpoint_mode=reflink
+        runsc_checkpoint_mode=${E2E_CASE#runsc-}
         ;;
     kata|firecracker|firecracker-pvm)
         runtime="${E2E_CASE}"
@@ -108,7 +108,7 @@ case "${E2E_CASE}" in
         run_cgroup_disabled=0
         ;;
     *)
-        fail "E2E_CASE must be runsc-systrap, runsc-kvm, runsc-reflink, kata, firecracker, firecracker-incremental, firecracker-virtiofs, firecracker-pvm, firecracker-pvm-incremental, firecracker-pvm-virtiofs, or runc"
+        fail "E2E_CASE must be runsc-systrap, runsc-kvm, runsc-full, runsc-auto, kata, firecracker, firecracker-incremental, firecracker-virtiofs, firecracker-pvm, firecracker-pvm-incremental, firecracker-pvm-virtiofs, or runc"
         ;;
 esac
 
