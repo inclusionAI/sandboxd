@@ -155,7 +155,7 @@ func (h *sandboxService) recoverDinDStart(ctx context.Context, record dindRecord
 	if err != nil {
 		return err
 	}
-	if info.Sys().(*syscall.Stat_t).Nlink != uint64(2+len(owners)) {
+	if uint64(info.Sys().(*syscall.Stat_t).Nlink) != uint64(2+len(owners)) {
 		return fmt.Errorf("interrupted DinD start has an unknown reference")
 	}
 	spec, err := svc.LoadSpec(filepath.Join(bundle, config.SandboxSpecFile))
