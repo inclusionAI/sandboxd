@@ -29,7 +29,7 @@ import (
 )
 
 const filestoreCheckpointAnnotation = "sandbox.akernel.dev/filestore-checkpoint"
-const filestoreCheckpointFormat = "reflink-v1"
+const filestoreCheckpointFormat = "sidecar-v1"
 
 type fileBackedTmpfsMount struct {
 	Target string `json:"target"`
@@ -42,7 +42,7 @@ type runscStorageConfig struct {
 
 // The per-sandbox marker survives a sandboxd restart and does not change the
 // checkpoint behavior of unrelated sandboxes when the node default is full.
-func (c *Client) useReflinkCheckpoint(id string) (bool, error) {
+func (c *Client) useFilestoreSidecar(id string) (bool, error) {
 	data, err := os.ReadFile(c.stateFilePath(id))
 	if os.IsNotExist(err) {
 		return false, nil

@@ -190,13 +190,12 @@ func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 		cmdArgs = append(cmdArgs, incrementalModeFlag)
 	}
 	if c.Options.AutomaticCheckpoints || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
-		// Older kernels require identical mount objects for FICLONE. Fresh
-		// backing files must use the launcher's mount, like checkpoint files.
+		// Keep local backing files on the launcher's mount to allow
+		// range copies between the live layer and the capture workspace.
 		cmdArgs = append(cmdArgs, "--filestore-parent-mountns=true")
 	}
 	if args.FilestoreAdoptDir != "" {
 		cmdArgs = append(cmdArgs, "--filestore-adopt-dir="+args.FilestoreAdoptDir)
-		cmdArgs = append(cmdArgs, "--filestore-clone-on-adopt=true")
 	}
 	cmdArgs = append(cmdArgs, "create")
 	cmdArgs = append(cmdArgs,
@@ -503,11 +502,11 @@ func (c *Client) Checkpoint(
 	if leaveRunning {
 		args = append(args, "--leave-running")
 	}
-	reflink, err := c.useReflinkCheckpoint(id)
+	sidecar, err := c.useFilestoreSidecar(id)
 	if err != nil {
 		return err
 	}
-	if reflink {
+	if sidecar {
 		args = append(args,
 			"--skip-filestore-pages",
 			"--filestore-snapshot-dir="+filepath.Join(imageDir, filestoreDirectoryName),
@@ -528,7 +527,7 @@ func (c *Client) Checkpoint(
 		}
 		return fmt.Errorf("runsc checkpoint %s failed: %w: %s", id, err, strings.TrimSpace(string(output)))
 	}
-	if reflink {
+	if sidecar {
 		directory, err := filestoreRestoreDirectory(imageDir)
 		if err != nil {
 			return fmt.Errorf("validate runsc filestore checkpoint: %w", err)
