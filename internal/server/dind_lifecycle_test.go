@@ -412,7 +412,7 @@ func TestIntegrationDinDInterruptedStart(t *testing.T) {
 	hostname, err := os.Hostname()
 	require.NoError(t, err)
 	for _, pod := range []string{"same", "changed"} {
-		stages := []string{"pending", "owner-directory", "owner", "sandbox-directory", "published", "runtime-state", "unknown-link", "missing-published-owner"}
+		stages := []string{"pending", "owner-directory", "owner", "sandbox-directory", "published", "runtime-state", "unknown-link", "missing-published-owner", "delete-mounted", "delete-unmounted"}
 		if pod == "changed" {
 			stages = []string{"pending", "owner-directory", "owner", "sandbox-directory", "published", "unrelated-runtime-state", "unknown-link", "missing-published-owner", "mounted"}
 		}
@@ -480,6 +480,12 @@ func TestIntegrationDinDInterruptedStart(t *testing.T) {
 						require.NoError(t, h.sandboxManager.PersistMetadata(record.SandboxID, &runtime.SandboxMetadata{ID: record.SandboxID, RuntimeHandler: "runsc", DindCollectionID: record.CollectionID}))
 						require.NoError(t, h.sandboxManager.TrackPersistedSandbox(record.SandboxID))
 					}
+				case "delete-mounted", "delete-unmounted":
+					meta := &runtime.SandboxMetadata{ID: record.SandboxID, RuntimeHandler: "runsc", DindCollectionID: record.CollectionID}
+					require.NoError(t, h.sandboxManager.PersistMetadata(record.SandboxID, meta))
+					require.NoError(t, h.dindLeases().Pin(t.Context(), record.CollectionID, filepath.Join(root, "pending", record.CollectionID+".release")))
+					require.NoError(t, h.releaseDinDOwner(t.Context(), record.CollectionID, filepath.Join(ownerDir, record.ownerFile())))
+					h.config.DinD = nil // recovery must also work with new pulls disabled
 				case "missing-published-owner":
 					require.NoError(t, h.sandboxManager.PersistMetadata(record.SandboxID, &runtime.SandboxMetadata{ID: record.SandboxID, RuntimeHandler: "runsc", DindCollectionID: record.CollectionID}))
 					require.NoError(t, os.Remove(filepath.Join(ownerDir, record.ownerFile())))
@@ -494,7 +500,7 @@ func TestIntegrationDinDInterruptedStart(t *testing.T) {
 				case "unknown-link":
 					require.NoError(t, os.Link(filepath.Join(root, "leases", record.CollectionID), filepath.Join(t.TempDir(), "foreign")))
 				}
-				if !useChild && stage != "mounted" && (stage != "published" || pod == "changed") {
+				if !useChild && stage != "mounted" && stage != "delete-mounted" && (stage != "published" || pod == "changed") {
 					require.NoError(t, unix.Unmount(collection, 0))
 				}
 				var stampPath string
@@ -572,6 +578,11 @@ root = %q
 					require.NoError(t, err)
 					require.NoFileExists(t, recordPath)
 					require.NoDirExists(t, ownerDir)
+					if strings.HasPrefix(stage, "delete-") {
+						require.NoFileExists(t, filepath.Join(sandboxRoot, record.SandboxID, config.SandboxMetaFile))
+						require.NoError(t, h.deleteSandboxRuntime(t.Context(), record.SandboxID))
+						require.NoError(t, h.deleteSandboxRuntime(t.Context(), record.SandboxID))
+					}
 					_, _, err = h.initialACLBindings()
 					require.NoError(t, err)
 					_, err = h.sandboxManager.ReserveID(record.SandboxID)
@@ -841,4 +852,142 @@ func TestDinDRetryAfterStagedRecord(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(root, "leases", id))
 	require.FileExists(t, anchor)
 	require.FileExists(t, staged)
+}
+
+func TestDinDCollectionAfterSandboxIDReuse(t *testing.T) {
+	for _, stage := range []string{"ordinary", "same-target", "missing-spec", "original-bind", "subpath", "unknown-source", "missing-owner"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			h := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
+			id := "sbox-reused"
+			record := testDinDRecord(strings.Repeat("b", 32), id)
+			root := h.config.DinDStateRoot()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "records"), 0700))
+			path := filepath.Join(root, "records", record.CollectionID+".json")
+			require.NoError(t, writePrivateJSON(path, record, 0600))
+			require.NoError(t, h.dindLeases().Create(record.CollectionID))
+			_, err := h.claimDinDSandbox(ctx, &record)
+			require.NoError(t, err)
+			storeSandboxForDelete(t, h, id)
+			meta := &runtime.SandboxMetadata{ID: id, RuntimeHandler: "runsc", DindCollectionID: record.CollectionID}
+			require.NoError(t, h.sandboxManager.StoreMetadata(id, meta))
+
+			if stage == "missing-owner" {
+				require.NoError(t, os.Remove(filepath.Join(h.ownerDirectory(id), record.ownerFile())))
+				require.NoError(t, os.Remove(h.ownerDirectory(id)))
+			} else {
+				require.NoError(t, h.deleteSandboxRuntime(ctx, id))
+				_, err := h.sandboxManager.ReserveID(id)
+				require.NoError(t, err)
+				storeSandboxForDelete(t, h, id)
+				spec := filepath.Join(h.config.RootDir, "containers", id, config.SandboxSpecFile)
+				switch stage {
+				case "missing-spec":
+					require.NoError(t, os.Remove(spec))
+				case "original-bind", "subpath", "same-target", "unknown-source":
+					collection := filepath.Join(root, "collections", record.CollectionID)
+					source := map[string]string{
+						"original-bind":  collection,
+						"subpath":        filepath.Join(collection, "image"),
+						"same-target":    filepath.Join(h.config.RootDir, "unrelated"),
+						"unknown-source": "",
+					}[stage]
+					data := fmt.Sprintf(`{"linux":{},"mounts":[{"type":"bind","destination":%q,"source":%q}]}`, dindImagesTarget, source)
+					require.NoError(t, os.WriteFile(spec, []byte(data), 0600))
+				}
+			}
+			h.sandboxManager.Stop()
+			h.sandboxManager, err = sandbox.NewManager(h.config.RootDir, cmap.New[svc.Handler](), make(chan bool, 10), nil, 10)
+			require.NoError(t, err)
+			defer h.sandboxManager.Stop()
+			// Reaching the retirement fence exercises the real GC decision
+			// without requiring a privileged unmount or an image service.
+			_, err = h.collectDinDCollection(ctx, record.CollectionID)
+			fence := filepath.Join(root, "retired", record.CollectionID)
+			if stage == "ordinary" || stage == "same-target" {
+				require.FileExists(t, fence, "unexpected GC refusal: %v", err)
+			} else {
+				require.Error(t, err)
+				require.NoFileExists(t, fence)
+			}
+			_, err = h.sandboxManager.Get(id)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// Reopen the same files after runtime deletion, before metadata removal.
+func TestDinDInterruptedDelete(t *testing.T) {
+	for _, stage := range []string{"release-pin", "owner-directory", "owner-removed", "metadata-removed", "last-start-pin", "retry", "runtime-state", "wrong-link", "different-attempt"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			handler := &retryXPUStartDelete{}
+			h := newTestService(t, map[string]svc.Handler{"runsc": handler})
+			id := "sbox-interrupted-delete"
+			record := testDinDRecord(strings.Repeat("d", 32), id)
+			root := h.config.DinDStateRoot()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "records"), 0700))
+			require.NoError(t, writePrivateJSON(filepath.Join(root, "records", record.CollectionID+".json"), record, 0600))
+			require.NoError(t, h.dindLeases().Create(record.CollectionID))
+			_, err := h.claimDinDSandbox(ctx, &record)
+			require.NoError(t, err)
+			meta := &runtime.SandboxMetadata{ID: id, RuntimeHandler: "runsc", DindCollectionID: record.CollectionID}
+			storeSandboxForDelete(t, h, id)
+			require.NoError(t, h.sandboxManager.StoreMetadata(id, meta))
+			// A surviving state file stops Delete after its durable handoff.
+			rundir := filepath.Join(h.config.RootDir, "runsc")
+			require.NoError(t, os.MkdirAll(rundir, 0700))
+			state := filepath.Join(rundir, id+"_sandbox:"+id+".state")
+			require.NoError(t, os.WriteFile(state, nil, 0600))
+			require.ErrorContains(t, h.deleteSandboxRuntime(ctx, id), "cannot exclude")
+			pending := filepath.Join(root, "pending", record.CollectionID+".release")
+			require.NoError(t, h.dindLeases().VerifyPin(ctx, record.CollectionID, pending))
+			if stage != "runtime-state" {
+				require.NoError(t, os.Remove(state))
+			}
+			owner := filepath.Join(h.ownerDirectory(id), record.ownerFile())
+			if stage != "release-pin" && stage != "runtime-state" {
+				require.NoError(t, os.Remove(owner))
+				if stage != "owner-directory" {
+					require.NoError(t, os.Remove(h.ownerDirectory(id)))
+				}
+			}
+			metadata := filepath.Join(h.config.RootDir, "containers", id, config.SandboxMetaFile)
+			switch stage {
+			case "metadata-removed":
+				require.NoError(t, os.Remove(metadata))
+			case "last-start-pin":
+				_, err := h.pinDinDOperation(ctx, record.CollectionID, nil)
+				require.NoError(t, err)
+			case "wrong-link":
+				require.NoError(t, os.Remove(pending))
+				require.NoError(t, os.WriteFile(pending, nil, 0600))
+			case "different-attempt":
+				require.NoError(t, h.sandboxManager.PersistMetadata(id, &runtime.SandboxMetadata{ID: id, RuntimeHandler: "runsc"}))
+			case "retry":
+				handler.fail = true // completed runtime teardown must not run twice
+				require.NoError(t, h.deleteSandboxRuntime(ctx, id))
+				require.NoFileExists(t, pending)
+			}
+			h.sandboxManager.Stop()
+			err = h.recoverPendingDinDStarts(ctx)
+			if stage == "wrong-link" || stage == "runtime-state" || stage == "different-attempt" {
+				require.Error(t, err)
+				require.FileExists(t, pending)
+				require.FileExists(t, metadata)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, h.recoverPendingDinDStarts(ctx))
+			require.NoFileExists(t, pending)
+			require.NoFileExists(t, metadata)
+			require.NoFileExists(t, filepath.Join(h.config.RootDir, "containers", id, config.SandboxSpecFile))
+			require.NoDirExists(t, h.ownerDirectory(id))
+			h.sandboxManager, err = sandbox.NewManager(h.config.RootDir, h.serviceHandler, make(chan bool, 10), nil, 10)
+			require.NoError(t, err)
+			defer h.sandboxManager.Stop()
+			require.NoError(t, h.deleteSandboxRuntime(ctx, id))
+			require.NoError(t, h.deleteSandboxRuntime(ctx, id))
+		})
+	}
 }

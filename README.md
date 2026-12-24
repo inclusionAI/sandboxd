@@ -35,6 +35,8 @@ The `sbox` binary is an administrative CLI for managing sandboxes.
 
 ### NVIDIA GPU sandboxes
 
+GPU allocations cannot be combined with [DinD image access](doc/checkpoint-restore.md#on-demand-docker-image-access) on start or restore.
+
 GPU support is experimental. It supports gVisor runsc through nvproxy and
 native runc through the NVIDIA OCI prestart hook. The scheduler passes concrete
 node-local device IDs through

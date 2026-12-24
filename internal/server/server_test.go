@@ -1064,19 +1064,36 @@ func TestShutdownCompletesAfterSuccessfulDelete(t *testing.T) {
 	assert.False(t, s.Ready())
 }
 
-func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
-	if os.Getenv("SANDBOXD_RUN_CGROUP_INTEGRATION") != "1" {
-		t.Skip("set SANDBOXD_RUN_CGROUP_INTEGRATION=1 in an isolated cgroup v2 test environment")
-	}
+func newTestCgroupRoot(t *testing.T) string {
+	t.Helper()
 	const mountpoint = "/sys/fs/cgroup"
 	controls, err := os.ReadFile(filepath.Join(mountpoint, "cgroup.subtree_control"))
 	require.NoError(t, err)
 	for _, controller := range []string{"cpu", "memory"} {
 		require.Contains(t, strings.Fields(string(controls)), controller, "fixture requires pre-delegated controllers")
 	}
-	rootName := fmt.Sprintf("/sandboxd-shutdown-test-%d-%x", os.Getpid(), time.Now().UnixNano())
+	rootName := fmt.Sprintf("/sandboxd-cgroup-test-%d-%x", os.Getpid(), time.Now().UnixNano())
 	rootPath := filepath.Join(mountpoint, rootName)
 	require.NoError(t, os.Mkdir(rootPath, 0755), "fixture root must be new")
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(rootPath)
+		assert.NoError(t, err)
+		for _, entry := range entries {
+			if entry.IsDir() {
+				assert.NoError(t, os.Remove(filepath.Join(rootPath, entry.Name())))
+			}
+		}
+		assert.NoError(t, os.Remove(rootPath))
+	})
+
+	return rootName
+}
+
+func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
+	if os.Getenv("SANDBOXD_RUN_CGROUP_INTEGRATION") != "1" {
+		t.Skip("set SANDBOXD_RUN_CGROUP_INTEGRATION=1 in an isolated cgroup v2 test environment")
+	}
+	rootName := newTestCgroupRoot(t)
 	var manager *cgroupmanager.CgroupManager
 	var child *exec.Cmd
 	defer func() {
@@ -1087,20 +1104,11 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 		if manager != nil {
 			assert.NoError(t, manager.ShutDown())
 		}
-		entries, err := os.ReadDir(rootPath)
-		assert.NoError(t, err)
-		for _, entry := range entries {
-			if entry.IsDir() {
-				assert.NoError(t, os.Remove(filepath.Join(rootPath, entry.Name())))
-			}
-		}
-		assert.NoError(t, os.Remove(rootPath))
 	}()
-
 	db := store.NewStoreImp(filepath.Join(t.TempDir(), "leases.db"))
 	cfg := config.ResourceConfig{CgroupRootName: rootName, CgroupCacheSize: 1}
 	started := time.Now()
-	manager, err = cgroupmanager.NewCgroupManager(db, cfg, 1)
+	manager, err := cgroupmanager.NewCgroupManager(db, cfg, 1)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		_, idle := manager.Status()
@@ -1108,7 +1116,7 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	lease, err := manager.Allocate()
 	require.NoError(t, err)
-	leasePath := filepath.Join(mountpoint, lease)
+	leasePath := filepath.Join("/sys/fs/cgroup", lease)
 	fd, err := os.Open(leasePath)
 	require.NoError(t, err)
 	child = exec.Command("sleep", "30")

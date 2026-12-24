@@ -19,6 +19,7 @@ import (
 	"github.com/inclusionAI/sandboxd/internal/managedlease"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/moby/sys/mountinfo"
@@ -87,7 +88,7 @@ func (h *sandboxService) recoverPendingDinDStarts(ctx context.Context) error {
 	}
 	for _, entry := range entries {
 		id, nonce, ok := strings.Cut(entry.Name(), ".")
-		if !ok || !collectionIDPattern.MatchString(nonce) {
+		if !ok || (nonce != "release" && !collectionIDPattern.MatchString(nonce)) {
 			return fmt.Errorf("unknown pending DinD reference")
 		}
 		record, err := readDinDRecord(root, id)
@@ -98,7 +99,14 @@ func (h *sandboxService) recoverPendingDinDStarts(ctx context.Context) error {
 		if err := h.dindLeases().VerifyPin(ctx, id, path); err != nil {
 			return err
 		}
-		if err := h.recoverDinDStart(ctx, record, path); err != nil {
+		// Delete can overlap the last Start unpin. Its release pin sorts
+		// after every hex nonce, and supersedes the matching Start.
+		release := h.dindReleasePath(id)
+		if _, err := os.Lstat(release); path != release && !os.IsNotExist(err) {
+			if err := h.dindLeases().VerifyPin(ctx, id, release); err != nil {
+				return err
+			}
+		} else if err := h.resolveDinDPending(ctx, record, path, true); err != nil {
 			return fmt.Errorf("recover pending DinD sandbox %s: %w", record.SandboxID, err)
 		}
 		if err := os.Remove(path); err != nil {
@@ -108,7 +116,46 @@ func (h *sandboxService) recoverPendingDinDStarts(ctx context.Context) error {
 	return nil
 }
 
-func (h *sandboxService) recoverDinDStart(ctx context.Context, record dindRecord, pending string) error {
+func (h *sandboxService) dindReleasePath(id string) string {
+	return filepath.Join(h.config.DinDStateRoot(), "pending", id+".release")
+}
+
+func (h *sandboxService) completeDinDDelete(ctx context.Context, sandboxID, id string) error {
+	record, err := h.dindRecordForCollection(id)
+	if err != nil {
+		return err
+	}
+	if record.SandboxID != sandboxID {
+		return fmt.Errorf("conflicting DinD sandbox identity")
+	}
+	// Only this process knows which leases it has yet to return. Remove
+	// each success immediately. Keep the empty entry until cleanup finishes
+	// so a missing pin cannot send a retry back to the old spec.
+	if pending, ok := h.dindPendingReturns.Load(id); ok {
+		remaining := pending.(map[string]string)
+		for name, lease := range remaining {
+			if err := h.releaseStartResource(name, lease); err != nil {
+				return fmt.Errorf("release DinD resource %s: %w", name, err)
+			}
+			delete(remaining, name)
+		}
+	}
+	if err := h.resolveDinDPending(ctx, record, h.dindReleasePath(id), false); err != nil {
+		return err
+	}
+	if err := os.Remove(h.dindReleasePath(id)); err != nil {
+		return err
+	}
+	h.dindPendingReturns.Delete(id)
+	h.aclStartingOwners.Delete(sandboxID)
+	h.sandboxManager.Delete(sandboxID)
+	return nil
+}
+
+// Delete pins after runtime, filesystem and ACL teardown, before pool returns.
+// Finish it before pool recovery so stale specs cannot reclaim returned leases.
+func (h *sandboxService) resolveDinDPending(ctx context.Context, record dindRecord, pending string, beforeRestore bool) error {
+	releasing := pending == h.dindReleasePath(record.CollectionID)
 	id := record.SandboxID
 	dir := h.ownerDirectory(id)
 	bundle := filepath.Join(h.config.RootDir, "containers", id)
@@ -124,12 +171,15 @@ func (h *sandboxService) recoverDinDStart(ctx context.Context, record dindRecord
 		if err := proto.Unmarshal(data, meta); err != nil {
 			return err
 		}
-		if meta.DindCollectionID == record.CollectionID {
+		if releasing {
+			if meta.ID != id || meta.RuntimeHandler != config.RuntimeNameRunsc || meta.DindCollectionID != record.CollectionID {
+				return fmt.Errorf("conflicting DinD deletion identity")
+			}
+		} else if meta.DindCollectionID == record.CollectionID {
 			_, err := h.dindOwnerPin(ctx, id, meta)
 			return err
-		}
-		// Only XPU publishes metadata before runsc writes the spec.
-		if meta.ID != id || meta.RuntimeHandler != config.RuntimeNameRunsc || meta.DindCollectionID != "" || meta.Labels[xpuStartPendingLabel] != "true" {
+		} else if meta.ID != id || meta.RuntimeHandler != config.RuntimeNameRunsc || meta.DindCollectionID != "" || meta.Labels[xpuStartPendingLabel] != "true" {
+			// Only XPU publishes metadata before runsc writes the spec.
 			return fmt.Errorf("conflicting DinD sandbox metadata")
 		}
 	} else if !os.IsNotExist(err) {
@@ -151,29 +201,52 @@ func (h *sandboxService) recoverDinDStart(ctx context.Context, record dindRecord
 			return err
 		}
 	}
-	info, err := os.Lstat(pending)
-	if err != nil {
-		return err
+	var spec *svc.Spec
+	if !releasing {
+		info, err := os.Lstat(pending)
+		if err != nil {
+			return err
+		}
+		if uint64(info.Sys().(*syscall.Stat_t).Nlink) != uint64(2+len(owners)) {
+			return fmt.Errorf("interrupted DinD start has an unknown reference")
+		}
 	}
-	if uint64(info.Sys().(*syscall.Stat_t).Nlink) != uint64(2+len(owners)) {
-		return fmt.Errorf("interrupted DinD start has an unknown reference")
+	// Only a verified attempt that still owns its bundle can have crashed
+	// before the TAP return. Live retries must use dindPendingReturns.
+	if !releasing || (beforeRestore && len(owners) == 1 && meta.DindCollectionID == record.CollectionID) {
+		spec, err = svc.LoadSpec(filepath.Join(bundle, config.SandboxSpecFile))
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
-	spec, err := svc.LoadSpec(filepath.Join(bundle, config.SandboxSpecFile))
-	if os.IsNotExist(err) {
+	if releasing || spec == nil {
 		state := filepath.Join(h.config.RootDir, config.RuntimeNameRunsc, id+"_sandbox:"+id+".state")
 		if _, err := os.Lstat(state); !os.IsNotExist(err) {
 			return fmt.Errorf("cannot exclude a live DinD runtime")
 		}
-		if len(owners) != 0 {
-			return h.releaseDinDOwner(ctx, record.CollectionID, owner)
+		if releasing && spec != nil {
+			lease := spec.Annotations[config.ResourceAnnotationKeyPrefix+config.ResourceNameInterface]
+			if err := networkmanager.RetireTAPBeforeRestore(h.store, lease); err != nil {
+				return fmt.Errorf("recover DinD TAP return: %w", err)
+			}
 		}
-		if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
+		if len(owners) != 0 {
+			if err := h.releaseDinDOwner(ctx, record.CollectionID, owner); err != nil {
+				return err
+			}
+		} else if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		if releasing {
+			// A final Start pin may still be in flight. Remove its OCI bind
+			// evidence before dropping the release pin so it cannot republish.
+			for _, path := range []string{filepath.Join(bundle, config.SandboxSpecFile), metaPath} {
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+		}
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 
 	// runsc may already be live. Only its exact collection bind ties this
@@ -487,8 +560,29 @@ func (h *sandboxService) collectDinDCollection(ctx context.Context, id string) (
 	// A missing hard link cannot prove that a tracked attempt has exited.
 	if h.sandboxManager != nil {
 		if sb, err := h.sandboxManager.Get(record.SandboxID); err == nil {
-			if current := sb.Metadata.GetDindCollectionID(); current == "" || current == id {
+			current := sb.Metadata.GetDindCollectionID()
+			if current == id {
 				return false, fmt.Errorf("tracked sandbox has a missing DinD ownership reference")
+			}
+			if current == "" {
+				// A plain sandbox can reuse the physical ID before GC. Check
+				// its persisted spec before treating it as a different attempt.
+				spec, err := svc.LoadSpec(filepath.Join(sb.PATH, config.SandboxSpecFile))
+				if err != nil {
+					return false, fmt.Errorf("verify replacement sandbox spec for %s: %w", record.SandboxID, err)
+				}
+				if spec.Linux == nil {
+					return false, fmt.Errorf("incomplete replacement sandbox spec for %s", record.SandboxID)
+				}
+				collection := filepath.Join(h.config.DinDStateRoot(), "collections", id)
+				for _, mount := range spec.Mounts {
+					source := filepath.Clean(mount.Source)
+					// Plain sandboxes may mount unrelated data at the same target.
+					if source == collection || strings.HasPrefix(source, collection+"/") ||
+						(mount.Destination == dindImagesTarget && !filepath.IsAbs(source)) {
+						return false, fmt.Errorf("tracked sandbox has a missing DinD ownership reference")
+					}
+				}
 			}
 			if _, err := h.dindOwnerPin(ctx, record.SandboxID, sb.Metadata); err != nil {
 				return false, err

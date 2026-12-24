@@ -577,6 +577,10 @@ registry = "registry.example.com"
 
 Pass `extra_config={"dind": true, "dockerStorageMB": 49152}` in the sandboxd Start request. The standalone DinD mode requires a positive integer in MiB for the Docker writable layer. Supply the same value on restore. The checkpoint layout binds this size to the saved layout.
 
+On both start and restore, sandboxd rejects `dind=true` with a GPU allocation in `StartRequest.xpu_allocations` as `InvalidArgument` before creating a collection or acquiring resources. A GPU-capable node can still run DinD sandboxes without GPU allocations and GPU sandboxes without DinD.
+
+Before enabling the combination, verify recovery when only pending GPU metadata exists and runsc has yet to write the OCI spec. A failed deletion pin followed by restart and cleanup of the old sandbox must preserve another sandbox's live cgroup and TAP. A crash after pinning but before the first resource return must recover both slots for a replacement.
+
 The Start request's `writable_layer_limit_bytes` includes the root filesystem and all file-backed mounts. For example, a 56 GiB hard limit with `dockerStorageMB=49152` and no other file-backed mounts leaves 8 GiB for the root filesystem. Scheduling and overcommit policy are handled separately.
 
 This preserves the requested rootfs and adds a read-only bind at
@@ -628,6 +632,14 @@ Drain live DinD and named-profile attempts using the original daemon and state d
 A pending hard link protects the collection during preparation and runsc launch. After launch, sandboxd commits filesystem references, links the owner and publishes the collection ID in private sandbox metadata. If runtime rollback fails, sandboxd retains these references for Delete. XPU keeps its existing pre-launch device lease and pending marker.
 
 On a same-Pod restart, sandboxd reconciles pending links before loading sandbox bundles and restoring resources. An unpublished attempt without an OCI spec or runsc state can release its pins. If runsc already wrote the spec, the exact collection bind identifies the attempt. Sandboxd can then restore its private identity for Delete and read allocated resources from the spec. Conflicting references and unrecognized bundles require operator inspection.
+
+After runtime, filesystem and ACL teardown, Delete pins the collection at `pending/<collection>.release` before returning the TAP or cgroup to its pool. If pinning fails, the attempt still holds its leases. In the same process, a retry returns only outstanding leases. On a retry or same-Pod restart, sandboxd verifies the pin, checks any remaining metadata against the exact attempt and requires the runsc state file to be absent before finishing bundle cleanup.
+
+For a managed cgroup, Delete first removes the lease from the durable pool snapshot while keeping the child exclusively allocated. Later saves omit that lease until the pool recycles the child. If the release pin is missing after a crash, the published sandbox bundle restores the lease. If the pin was committed, recovery finishes removing that bundle before rebuilding the pool. A subsequent allocation of the same path has its own snapshot entry and bundle. Recovery never replays a cgroup return by path from an old deletion pin.
+
+Each pooled TAP allocation has a fresh lease ID in the persisted active set and the sandbox's OCI annotation. Before starting the pool, recovery can retire an interrupted return only when the owner link and metadata identify the deleting attempt and the complete annotated lease still matches the stored allocation. A reassigned TAP has a different lease ID. Recovery leaves legacy leases without IDs untouched because their owners cannot be distinguished. A failed store update keeps the deletion pin and bundle for retry.
+
+A missing owner without a release pin remains an error. If an ordinary sandbox reuses the physical ID before collection GC, sandboxd checks the OCI mount sources for the old collection and its subpaths. An unrelated absolute source at the same destination does not block retirement.
 
 On a confirmed Pod replacement, once no mounts remain, sandboxd clears its managed local DinD subdirectories along with node state regardless of old record versions, hard-link counts or persisted sandbox metadata, leaving unrelated files in a custom root intact. Within the same Pod, old records require the original daemon and recovery continues to enforce owner, pending, runtime-state and metadata verification. Unknown Pod identity, unsafe paths, a reboot fence inside a reset directory or active mounts prevent automatic removal of existing DinD state.
 

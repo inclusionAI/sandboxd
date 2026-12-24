@@ -113,6 +113,7 @@ type sandboxService struct {
 	recoveryReady                     atomic.Bool
 	rebootGate                        *rebootGate
 	deleteGroup                       singleflight.Group
+	dindPendingReturns                sync.Map // collection ID -> remaining pool leases, serialized by deleteGroup
 	runtimeDeleteTimeout              time.Duration
 	aclRecoveryMu                     contextlock.RWMutex
 	aclStartingOwners                 sync.Map // string -> struct{}; mutations share aclRecoveryMu
@@ -333,8 +334,24 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		return errord.ToGRPC(err)
 	}
 
-	ownerPath, err := h.dindOwnerPin(ctx, sandboxID, c.Metadata)
-	if err != nil {
+	// After the handoff, the spec may describe leases now held by another
+	// sandbox. Never replay teardown from it, even on a partial return.
+	id := c.Metadata.GetDindCollectionID()
+	if collectionIDPattern.MatchString(id) && c.Metadata.ID == sandboxID && c.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
+		path := h.dindReleasePath(id)
+		_, returning := h.dindPendingReturns.Load(id)
+		if _, err := os.Lstat(path); returning || !os.IsNotExist(err) {
+			if err := h.dindLeases().VerifyPin(ctx, id, path); err != nil {
+				return err
+			}
+			if h.aclMgr != nil {
+				h.aclRecoveryMu.RLock()
+				defer h.aclRecoveryMu.RUnlock()
+			}
+			return h.completeDinDDelete(ctx, sandboxID, id)
+		}
+	}
+	if _, err := h.dindOwnerPin(ctx, sandboxID, c.Metadata); err != nil {
 		return fmt.Errorf("verify DinD sandbox ownership: %w", err)
 	}
 	if h.checkRuntime(c.Metadata.RuntimeHandler) != nil {
@@ -402,12 +419,27 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 			return fmt.Errorf("remove network ACL for sandbox %s: %w", sandboxID, aclErr)
 		}
 	}
+	if id != "" {
+		// A cgroup path can be reused. Withdraw this attempt's snapshot
+		// while it still owns the bundle and both pool leases exclusively.
+		err := h.dindLeases().PinAfter(ctx, id, h.dindReleasePath(id), func() error {
+			name := resource.Resources[config.ResourceNameCgroup]
+			if name == "" {
+				return nil
+			}
+			if h.cgroupMgr == nil {
+				return errors.New("cgroup manager not configured")
+			}
+			return h.cgroupMgr.PrepareReturn(name)
+		})
+		if err != nil {
+			return fmt.Errorf("pin DinD deletion: %w", err)
+		}
+		h.dindPendingReturns.Store(id, resource.Resources)
+		return h.completeDinDDelete(ctx, sandboxID, id)
+	}
 	if err := h.releaseStartResources(resource); err != nil {
 		return err
-	}
-
-	if err := h.releaseDinDOwner(ctx, c.Metadata.GetDindCollectionID(), ownerPath); err != nil {
-		return fmt.Errorf("release DinD sandbox ownership: %w", err)
 	}
 	// Retire a failed start's ACL owner before releasing the ID for reuse.
 	// The ACL recovery read lock above already protects this retirement.

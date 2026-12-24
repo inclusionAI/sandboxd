@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,8 +58,11 @@ type CgroupManager struct {
 	cgroups   cmap.ConcurrentMap[string, struct{}]
 	generator util.UniqueIDGenerator
 
-	// mu guards total and cache admission decisions.
+	// mu guards total, cache admission and transitions into and out of returning.
 	mu sync.Mutex
+	// returning leases remain checked out but rely on their published
+	// bundle alone for recovery until the caller commits deletion.
+	returning map[string]bool
 	// total = using + idle + in-flight creates. It does not include
 	// cgroups already handed to the asynchronous deletion worker.
 	total int
@@ -206,11 +210,34 @@ func (c *CgroupManager) Status() ([]string, []string) {
 	return c.usingID.Keys(), c.idleID.List()
 }
 
+// PrepareReturn durably withdraws a lease from pool snapshots without
+// making its cgroup available. The caller must still own the published
+// bundle. Until deletion is pinned, that bundle restores the lease even
+// if pinning fails. After pinning, startup discards the old bundle before
+// restoring the pool and never has to release a possibly reused path.
+func (c *CgroupManager) PrepareReturn(id string) error {
+	c.mu.Lock()
+	if !c.usingID.Has(id) {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.returning == nil {
+		c.returning = make(map[string]bool)
+	}
+	c.returning[id] = true
+	c.mu.Unlock()
+	return c.SaveState()
+}
+
 // Recycle synchronously returns an active cgroup to the clean idle cache.
 // Runtime teardown has already run, so draining and restoring the small set of
 // controls managed by sandboxd belongs on this release path, not Start.
 func (c *CgroupManager) Recycle(id string) error {
-	if _, active := c.usingID.Pop(id); !active {
+	c.mu.Lock()
+	_, active := c.usingID.Pop(id)
+	delete(c.returning, id)
+	c.mu.Unlock()
+	if !active {
 		return nil
 	}
 	c.storeDirty.Store(true)
@@ -405,6 +432,16 @@ func NewCgroupManager(
 	max int,
 	bundleLeases ...string,
 ) (*CgroupManager, error) {
+	return newCgroupManager(db, cfg, max, bundleLeases, newCgroupOps)
+}
+
+func newCgroupManager(
+	db store.DbStore,
+	cfg config.ResourceConfig,
+	max int,
+	bundleLeases []string,
+	detectOps func() (cgroupOps, error),
+) (*CgroupManager, error) {
 	if cfg.PidsMax < 0 {
 		return nil, fmt.Errorf("pids_max must be non-negative")
 	}
@@ -423,7 +460,7 @@ func NewCgroupManager(
 		}
 	}
 
-	ops, err := newCgroupOps()
+	ops, err := detectOps()
 	if err != nil {
 		return nil, err
 	}
@@ -588,7 +625,11 @@ func (c *CgroupManager) store() error {
 	// cannot overwrite a newer explicit save.
 	c.storeMu.Lock()
 	defer c.storeMu.Unlock()
-	data, err := json.Marshal(storedCgroupIDs{Items: c.usingID.Keys()})
+	c.mu.Lock()
+	ids := c.usingID.Keys()
+	ids = slices.DeleteFunc(ids, func(id string) bool { return c.returning[id] })
+	c.mu.Unlock()
+	data, err := json.Marshal(storedCgroupIDs{Items: ids})
 	if err != nil {
 		return fmt.Errorf("encode cgroup using IDs: %w", err)
 	}

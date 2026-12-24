@@ -11,7 +11,10 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
+	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func dindTestService(t *testing.T) *sandboxService {
@@ -41,6 +44,46 @@ func TestPlainSandboxDoesNotAcquireDinDConfiguration(t *testing.T) {
 	record, err := h.configureDinDRequest(req, "")
 	if err != nil || record != nil || len(req.Mounts) != 0 {
 		t.Fatalf("plain sandbox changed: %v", err)
+	}
+}
+
+func TestStartRejectsDinDWithGPU(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		restore     bool
+		allocations []*runtime.XpuAllocation
+	}{
+		{"start", false, []*runtime.XpuAllocation{{Type: "gpu", DeviceIds: []uint32{0}}}},
+		{"restore", true, []*runtime.XpuAllocation{{Type: "  GpU\t", DeviceIds: []uint32{0}}}},
+		{"later allocation", false, []*runtime.XpuAllocation{nil, {Type: "GPU", DeviceIds: []uint32{1}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: svc.NewFakeRuntimeHandler()})
+			defer s.sandboxManager.Stop()
+			s.config.DinD = &config.DinDConfig{AllowedTenants: []string{"allowed"}}
+			req := fsTestStartRequest("sbox-dind-gpu")
+			req.Runtime = config.RuntimeNameRunsc
+			req.ExtraConfig = `{"dind":true,"dockerStorageMB":1}`
+			req.WritableLayerLimitBytes = 8 << 20
+			req.Labels = map[string]string{"adx.tenant_id": "allowed"}
+			req.XpuAllocations = tc.allocations
+			if tc.restore {
+				dir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "checkpoint.img"), []byte("saved"), 0600))
+				req.CheckpointInfo = &runtime.CheckpointInfo{CheckpointDir: dir}
+			}
+			// No pool or XPU manager is installed. Reject the combination
+			// before provider checks, ID reservation or collection preparation.
+			response, err := s.Start(t.Context(), req)
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+			require.ErrorContains(t, err, "dind=true cannot be combined with GPU allocations")
+			require.Contains(t, response.Message, "dind=true cannot be combined with GPU allocations")
+			require.NoDirExists(t, s.config.DinDStateRoot())
+			require.NoDirExists(t, filepath.Join(s.config.RootDir, "containers", req.SandboxID))
+			_, err = s.sandboxManager.ReserveID(req.SandboxID)
+			require.NoError(t, err)
+			s.sandboxManager.ReleaseID(req.SandboxID)
+		})
 	}
 }
 

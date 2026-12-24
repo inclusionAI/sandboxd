@@ -893,6 +893,40 @@ func requireSavedCgroupIDs(t *testing.T, db store.DbStore, ids ...string) {
 	require.ElementsMatch(t, ids, saved.Items)
 }
 
+func TestPrepareReturnKeepsLeaseExclusiveUntilRecycle(t *testing.T) {
+	db := store.NewMockStore()
+	const a, other = "/sandbox/a", "/sandbox/other"
+	oom := newFakeOOMWatcher()
+	c := &CgroupManager{
+		db: db, usingID: cmap.New[struct{}](), cgroups: cmap.New[struct{}](),
+		idleID: util.New(""), cacheSize: 1, total: 2, max: 2,
+		ops: &fakeCgroupOps{}, oom: oom,
+	}
+	for _, id := range []string{a, other} {
+		c.usingID.Set(id, struct{}{})
+		c.cgroups.Set(id, struct{}{})
+		require.NoError(t, oom.Add(id))
+	}
+	require.NoError(t, c.SaveState())
+	c.db = &saveStateStore{DbStore: db, write: func(string, []byte) error { return assert.AnError }}
+	require.ErrorIs(t, c.PrepareReturn(a), assert.AnError)
+	requireSavedCgroupIDs(t, db, a, other)
+	c.db = db
+	require.NoError(t, c.PrepareReturn(a))
+	requireSavedCgroupIDs(t, db, other)
+	require.NoError(t, c.SaveState())
+	requireSavedCgroupIDs(t, db, other)
+	used, idle := c.Status()
+	require.ElementsMatch(t, []string{a, other}, used)
+	require.Empty(t, idle)
+	require.NoError(t, c.Recycle(a))
+	b, err := c.Allocate()
+	require.NoError(t, err)
+	require.Equal(t, a, b)
+	require.NoError(t, c.SaveState())
+	requireSavedCgroupIDs(t, db, b, other)
+}
+
 func TestSaveStatePreservesActiveLeasesWithoutStopping(t *testing.T) {
 	db := store.NewMockStore()
 	ops, watcher := &fakeCgroupOps{}, newFakeOOMWatcher()
