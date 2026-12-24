@@ -48,7 +48,7 @@ func TestStartRejectsInvalidMountDestinationsBeforePreparation(t *testing.T) {
 
 // Managed preparation can allocate collection directories and inspect mounts.
 // The ordinary mount contract must reject invalid inputs before either happens.
-func TestManagedStartRejectsInvalidMountsBeforeProfilePreparation(t *testing.T) {
+func TestDinDStartRejectsInvalidMountsBeforePreparation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mounts []*api.Mount
@@ -60,10 +60,10 @@ func TestManagedStartRejectsInvalidMountsBeforeProfilePreparation(t *testing.T) 
 		{"nil", []*api.Mount{nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := managedTestService(t)
+			service := dindTestService(t)
 			service.recoveryReady.Store(true)
 			response, err := service.Start(context.Background(), &api.StartRequest{
-				ExtraConfig:             `{"managedRuntimeProfile":"compose-v1"}`,
+				ExtraConfig:             `{"dind":true,"dockerStorageMB":4096}`,
 				Labels:                  map[string]string{"adx.tenant_id": "allowed"},
 				WritableLayerLimitBytes: 8192 << 20,
 				Mounts:                  tc.mounts,
@@ -74,7 +74,7 @@ func TestManagedStartRejectsInvalidMountsBeforeProfilePreparation(t *testing.T) 
 			if response == nil || response.Code != -1 {
 				t.Fatalf("response = %v", response)
 			}
-			entries, readErr := os.ReadDir(service.config.ManagedRuntimeRoot)
+			entries, readErr := os.ReadDir(service.config.DinDStateRoot())
 			if readErr != nil || len(entries) != 0 {
 				t.Fatalf("invalid mounts changed managed state: entries=%v err=%v", entries, readErr)
 			}

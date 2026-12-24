@@ -105,6 +105,8 @@ type bpfObjects struct {
 	LegacyRules    *ebpf.Map     `ebpf:"RULE_MAP"`
 	Policies       *ebpf.Map     `ebpf:"POLICY_V3_MAP"`
 	DomainPolicies *ebpf.Map     `ebpf:"DOMAIN_V3_MAP"`
+	UpdatingPeers  *ebpf.Map     `ebpf:"UPDATING_PEERS"`
+	PeerEpochs     *ebpf.Map     `ebpf:"PEER_EPOCHS"`
 	Connections    *ebpf.Map     `ebpf:"CONN_V3_MAP"`
 	TCPChanges     *ebpf.Map     `ebpf:"TCP_CHANGES"`
 	TCPDomains     *ebpf.Map     `ebpf:"TCP_DOMAINS"`
@@ -116,7 +118,7 @@ type bpfObjects struct {
 func (o *bpfObjects) close() error {
 	return errors.Join(closeProgram(o.ManagedOut), closeProgram(o.ManagedIn), closeMap(o.DeliveryDrops), closeProgram(o.EgressProgram), closeProgram(o.IngressProgram),
 		closeMap(o.LegacyPolicies), closeMap(o.LegacyRules), closeMap(o.Policies),
-		closeMap(o.DomainPolicies), closeMap(o.Connections), closeMap(o.Fragments),
+		closeMap(o.DomainPolicies), closeMap(o.PeerEpochs), closeMap(o.UpdatingPeers), closeMap(o.Connections), closeMap(o.Fragments),
 		closeMap(o.TCPChanges), closeMap(o.TCPDomains), closeMap(o.TCPCarry), closeMap(o.Config))
 }
 
@@ -173,7 +175,8 @@ type policyV3Value struct {
 	UpdateBarrier        uint8
 	DNSEpoch             uint32
 	BridgeIfIndex        uint32
-	Reserved             [4]uint8
+	HasDomainRules       uint8
+	Reserved             [3]uint8
 	TCPIncarnation       uint64
 	Rules                [maxCompiledRules]policyV3Rule
 }
@@ -280,6 +283,9 @@ type Manager struct {
 	grantStop     chan struct{}
 	grantStopOnce sync.Once
 	grantWG       sync.WaitGroup
+
+	// Entries outlive a failed publish until repair or endpoint cleanup.
+	stagedPeers sync.Map // ifindex -> []domainPolicyKey
 }
 
 func New(config Config) (*Manager, error) {
@@ -944,6 +950,11 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		}
 	}
 	if attach {
+		// The policy is pinned, but replacement classifiers start with an
+		// empty UPDATING_PEERS map. Protect both directions before handoff.
+		if err := m.promotePeerBarrier(key, &active); err != nil {
+			return err
+		}
 		// Keep staged maps on partial attachment until lifecycle cleanup.
 		if err := m.attachLocked(next); err != nil {
 			return err
@@ -1016,6 +1027,7 @@ func compileBPFPolicy(entry persistedEntry) (policyV3Value, error) {
 		value.Mode = entry.Policy.Traffic.Mode
 		for _, rule := range entry.Policy.Traffic.Rules {
 			if rule.PeerDomain != "" {
+				value.HasDomainRules = 1
 				continue
 			}
 			if value.RuleCount == maxCompiledRules {
@@ -1165,7 +1177,9 @@ func (m *Manager) collectDynamicState(ifindex int, generation, retiredTCP, activ
 	domains := deleteMatching(m.objects.DomainPolicies, func(k *domainPolicyKey, _ *domainPolicyValue) bool {
 		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
 	})
-	return errors.Join(carryErr, connections, fragments, domains)
+	// A cookie alone cannot authorize a packet. Once the matching flows
+	// and fragments are gone, leave unused cookies to the bounded LRU.
+	return errors.Join(carryErr, connections, fragments, domains, m.clearPeerBarrier(uint32(ifindex)))
 }
 
 func (m *Manager) removePolicyMapLocked(ifindex int) error {
@@ -1660,7 +1674,7 @@ func (m *Manager) renewDomainGrants(entry persistedEntry, previous, next map[dom
 	return err == nil && now < deadline
 }
 
-func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) (returnErr error) {
+func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	next.tcpNames.observe(next.DomainGrants)
 	if m.iptables != nil {
 		return m.iptables.applyDomainGrants(previous, next)
@@ -1681,135 +1695,146 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) (return
 	if m.renewDomainGrants(next, previousValues, nextValues) {
 		return nil
 	}
-	originalPolicy, err := m.beginDomainGrantUpdateLocked(next)
+	changed := make([]domainPolicyKey, 0, len(nextValues))
+	for key, value := range nextValues {
+		if old, ok := previousValues[key]; !ok || old != value {
+			changed = append(changed, key)
+		}
+	}
+	for key := range previousValues {
+		if _, keep := nextValues[key]; !keep {
+			changed = append(changed, key)
+		}
+	}
+
+	index := uint32(next.IfIndex)
+	var active policyV3Value
+	err = m.objects.Policies.Lookup(index, &active)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("inspect active policy before derived-domain update: %w", err)
+	}
+	if err != nil || active.Generation != next.Generation {
+		// Staging a new generation cannot affect live packets.
+		return m.replaceDomainPeers(changed, previousValues, nextValues)
+	}
+
+	// Stage the entire set before a single policy write activates the barrier.
+	// A reverse update after a failure keeps the full barrier until repaired.
+	if active.UpdateBarrier == 0 {
+		// Retry a failed cleanup before staging a different set.
+		if err := m.clearPeerBarrier(index); err != nil {
+			return err
+		}
+	} else {
+		// A failed rollback may have left a peer inconsistent even when
+		// its desired rule has not changed in this update.
+		if err := m.promotePeerBarrier(index, &active); err != nil {
+			return err
+		}
+		if staged, ok := m.stagedPeers.Load(index); ok {
+			for _, key := range staged.([]domainPolicyKey) {
+				if previousValues[key] == nextValues[key] {
+					changed = append(changed, key)
+				}
+			}
+		}
+	}
+	if len(changed) != 0 {
+		m.stagedPeers.Store(index, changed)
+	}
+	if active.UpdateBarrier == 0 {
+		for _, key := range changed {
+			if err := m.objects.UpdatingPeers.Put(&key, uint8(1)); err != nil {
+				return errors.Join(fmt.Errorf("stage DNS peer barrier: %w", err), m.clearPeerBarrier(index))
+			}
+		}
+		active.UpdateBarrier = barrierPeers
+		if err := m.objects.Policies.Update(index, &active, ebpf.UpdateExist); err != nil {
+			return errors.Join(fmt.Errorf("install DNS peer barrier: %w", err), m.clearPeerBarrier(index))
+		}
+	}
+
+	err = m.replaceDomainPeers(changed, previousValues, nextValues)
+	if err != nil {
+		active.UpdateBarrier = barrierAll
+	} else {
+		active.UpdateBarrier = 0
+		if active.DNSEpoch != 0 {
+			active.DNSEpoch++
+			if active.DNSEpoch == 0 {
+				active.DNSEpoch = 1
+			}
+		}
+	}
+	if publishErr := m.objects.Policies.Update(index, &active, ebpf.UpdateExist); publishErr != nil {
+		// The barrier is still live. Keep its exact keys for repair.
+		return errors.Join(err, fmt.Errorf("publish DNS update: %w", publishErr))
+	}
 	if err != nil {
 		return err
 	}
-	releaseBarrier := true
-	if originalPolicy != nil {
-		defer func() {
-			if !releaseBarrier {
-				return
-			}
-			returnErr = errors.Join(
-				returnErr,
-				wrapOptionalError(
-					"remove derived-domain update barrier",
-					m.endDomainGrantUpdateLocked(next.IfIndex, *originalPolicy),
-				),
-			)
-		}()
+	return m.clearPeerBarrier(index)
+}
+
+const (
+	barrierAll   = 1
+	barrierPeers = 2 // BARRIER_PEERS in networkacl.bpf.c
+)
+
+func (m *Manager) promotePeerBarrier(index uint32, active *policyV3Value) error {
+	if active.UpdateBarrier != barrierPeers {
+		return nil
 	}
-	touched := make([]domainPolicyKey, 0, len(nextValues))
-	rollback := func() error {
-		var errs []error
-		for _, key := range touched {
-			if value, ok := previousValues[key]; ok {
-				candidate, previousValue := key, value
-				if updateErr := m.objects.DomainPolicies.Update(&candidate, &previousValue, ebpf.UpdateAny); updateErr != nil {
-					errs = append(errs, updateErr)
-				}
-			} else {
-				candidate := key
-				if deleteErr := m.objects.DomainPolicies.Delete(&candidate); deleteErr != nil && !errors.Is(deleteErr, ebpf.ErrKeyNotExist) {
-					errs = append(errs, deleteErr)
-				}
-			}
-		}
-		return errors.Join(errs...)
-	}
-	failUpdate := func(cause error) error {
-		// Keep an active generation fail-closed until the caller's explicit
-		// reverse update repairs the complete map. Even when this local
-		// rollback succeeds, releasing the barrier here would create a packet
-		// window between this return and that reverse update. If recovery also
-		// fails, retaining the barrier is the only safe terminal state.
-		if originalPolicy != nil {
-			releaseBarrier = false
-		}
-		return errors.Join(cause, rollback())
-	}
-	for key, value := range nextValues {
-		candidate, nextValue := key, value
-		if err := m.objects.DomainPolicies.Update(&candidate, &nextValue, ebpf.UpdateAny); err != nil {
-			return failUpdate(fmt.Errorf("update derived domain policy: %w", err))
-		}
-		touched = append(touched, key)
-	}
-	for key := range previousValues {
-		if _, keep := nextValues[key]; keep {
-			continue
-		}
-		candidate := key
-		if err := m.objects.DomainPolicies.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return failUpdate(fmt.Errorf("remove replaced domain policy: %w", err))
-		}
-		touched = append(touched, key)
-	}
-	changedPeers := make(map[uint32]struct{})
-	for key, previousValue := range previousValues {
-		if nextValue, ok := nextValues[key]; !ok || nextValue != previousValue {
-			changedPeers[key.PeerIP] = struct{}{}
-		}
-	}
-	for key, nextValue := range nextValues {
-		if previousValue, ok := previousValues[key]; !ok || previousValue != nextValue {
-			changedPeers[key.PeerIP] = struct{}{}
-		}
-	}
-	if err := m.deleteConnectionsForPeersLocked(next.IfIndex, next.Generation, changedPeers); err != nil {
-		return failUpdate(fmt.Errorf("remove stale derived-domain state: %w", err))
+	active.UpdateBarrier = barrierAll
+	if err := m.objects.Policies.Update(index, active, ebpf.UpdateExist); err != nil {
+		return fmt.Errorf("promote DNS peer barrier: %w", err)
 	}
 	return nil
 }
 
-// beginDomainGrantUpdateLocked installs a short fail-closed barrier only when
-// the generation being edited is already active. A next policy generation is
-// staged under unused map keys and therefore needs no barrier. The barrier
-// prevents packets from racing domain-map replacement and stale state removal,
-// especially for default-allow policies with domain DENY rules.
-func (m *Manager) beginDomainGrantUpdateLocked(entry persistedEntry) (*policyV3Value, error) {
-	if entry.IfIndex == 0 || entry.Generation == 0 {
-		return nil, nil
+func deletePeerKey(table *ebpf.Map, key domainPolicyKey) error {
+	err := table.Delete(&key)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil
 	}
-	key := uint32(entry.IfIndex)
-	var active policyV3Value
-	if err := m.objects.Policies.Lookup(&key, &active); err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("inspect active policy before derived-domain update: %w", err)
-	}
-	if active.Generation != entry.Generation {
-		return nil, nil
-	}
-	if active.UpdateBarrier != 0 {
-		// Updates are serialized by Manager.mu. A pre-existing barrier can only
-		// be the fail-closed residue of an earlier failed update in this process
-		// (or one recovered from pinned state). Reuse it so the reverse update
-		// can repair the full map before clearing the barrier.
-		original := active
-		original.UpdateBarrier = 0
-		return &original, nil
-	}
-	blocked := active
-	blocked.UpdateBarrier = 1
-	if err := m.objects.Policies.Update(&key, &blocked, ebpf.UpdateExist); err != nil {
-		return nil, fmt.Errorf("install derived-domain update barrier: %w", err)
-	}
-	return &active, nil
+	return err
 }
 
-func (m *Manager) endDomainGrantUpdateLocked(ifindex int, original policyV3Value) error {
-	key := uint32(ifindex)
-	if original.DNSEpoch != 0 {
-		original.DNSEpoch++
-		if original.DNSEpoch == 0 {
-			original.DNSEpoch = 1
-		}
+func (m *Manager) clearPeerBarrier(index uint32) error {
+	staged, ok := m.stagedPeers.Load(index)
+	if !ok {
+		return nil
 	}
-	if err := m.objects.Policies.Update(&key, &original, ebpf.UpdateExist); err != nil {
-		return fmt.Errorf("restore active policy after derived-domain update: %w", err)
+	var err error
+	for _, key := range staged.([]domainPolicyKey) {
+		err = errors.Join(err, deletePeerKey(m.objects.UpdatingPeers, key))
+	}
+	if err == nil {
+		m.stagedPeers.Delete(index)
+	}
+	return err
+}
+
+func (m *Manager) replaceDomainPeers(changed []domainPolicyKey, previous, next map[domainPolicyKey]domainPolicyValue) error {
+	apply := func(key domainPolicyKey, values map[domainPolicyKey]domainPolicyValue) error {
+		if value, ok := values[key]; ok {
+			return m.objects.DomainPolicies.Put(&key, &value)
+		}
+		return deletePeerKey(m.objects.DomainPolicies, key)
+	}
+	// Old decisions stay in the bounded LRUs until reuse, eviction or
+	// endpoint cleanup. Never walk node-wide maps under a DNS barrier.
+	for i, key := range changed {
+		err := apply(key, next)
+		if err == nil {
+			err = deletePeerKey(m.objects.PeerEpochs, key)
+		}
+		if err != nil {
+			for _, rollback := range changed[:i+1] {
+				err = errors.Join(err, apply(rollback, previous))
+			}
+			return fmt.Errorf("update derived domain peer: %w", err)
+		}
 	}
 	return nil
 }
@@ -1905,32 +1930,6 @@ func uint32IPv4(value uint32) net.IP {
 	var bytes [4]byte
 	binary.LittleEndian.PutUint32(bytes[:], value)
 	return net.IP(bytes[:])
-}
-
-func (m *Manager) deleteConnectionsForPeersLocked(ifindex int, generation uint64, peers map[uint32]struct{}) error {
-	if len(peers) == 0 || ifindex == 0 {
-		return nil
-	}
-	connections := deleteMatching(m.objects.Connections, func(k *connectionKey, v *connectionValue) bool {
-		// Selective TCP keeps its path until a policy change or a new SYN.
-		if k.IfIndex != uint32(ifindex) || k.Generation != generation || v.Path != 0 {
-			return false
-		}
-		_, changed := peers[k.PeerIP]
-		return changed
-	})
-	fragments := deleteMatching(m.objects.Fragments, func(k *fragmentKey, v *fragmentValue) bool {
-		if k.IfIndex != uint32(ifindex) || k.Generation != generation {
-			return false
-		}
-		if k.Protocol == unix.IPPROTO_TCP && v.DNSEpoch != 0 {
-			return false // Same lifetime as the selective TCP path, bounded by fragment timeout.
-		}
-		_, sourceChanged := peers[k.SourceIP]
-		_, destinationChanged := peers[k.DestinationIP]
-		return sourceChanged || destinationChanged
-	})
-	return errors.Join(connections, fragments)
 }
 
 func (m *Manager) Close() error {

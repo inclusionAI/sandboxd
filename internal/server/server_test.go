@@ -368,11 +368,12 @@ func TestListAvailableRuntimes(t *testing.T) {
 	assert.Equal(t, []*runtime.RuntimeInfo{
 		{
 			RuntimeClass:              "firecracker",
+			SupportsHostPathCreation:  true,
 			SupportsCheckpointRestore: true,
 			CheckpointHandoffPath:     firecrackerproto.CheckpointHandoffPath,
 			RestoreEnvPath:            firecrackerproto.RestoreEnvPath,
 		},
-		{RuntimeClass: "other"},
+		{RuntimeClass: "other", SupportsHostPathCreation: true},
 	}, resp.Runtimes)
 }
 
@@ -949,16 +950,21 @@ func TestDeleteTimeoutRetainsMetadataAndAllowsRetry(t *testing.T) {
 	go func() { _, err := s.Delete(context.Background(), &runtime.DeleteRequest{ID: id}); done <- err }()
 	select {
 	case err := <-done:
-		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	case <-time.After(time.Second):
 		close(handler.release)
 		t.Fatal("shared cleanup never completed after runtime timeout")
 	}
 	_, err := s.sandboxManager.Get(id)
-	assert.NoError(t, err, "failed deletion must preserve metadata/resources")
+	require.NoError(t, err, "failed deletion must preserve metadata/resources")
+
+	// Only the blocked attempt needs a short timeout. The retry includes host cleanup.
+	s.runtimeDeleteTimeout = 0
 	close(handler.release)
 	_, err = s.Delete(context.Background(), &runtime.DeleteRequest{ID: id})
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	_, err = s.sandboxManager.Get(id)
+	assert.ErrorIs(t, err, errord.ErrNotFound)
 	assert.Equal(t, int32(2), handler.calls.Load(), "retry must not join a permanently stuck singleflight")
 }
 
@@ -1228,7 +1234,7 @@ func TestFailedXPUStartRetainsBundleForDeleteRetry(t *testing.T) {
 	require.NoError(t, os.WriteFile(spec, []byte(`{"linux":{},"annotations":{"sandbox.akernel.dev/xpu-allocation":"retained"}}`), 0600))
 
 	s.beginACLStart(id)
-	require.ErrorContains(t, s.rollbackXPUStart(id, metadata, sandbox.OccupiedResource{}), "runtime still live")
+	require.ErrorContains(t, s.rollbackXPUStart(id, metadata, sandbox.OccupiedResource{}, nil), "runtime still live")
 	require.FileExists(t, spec, "the persisted lease must survive an incomplete rollback")
 	_, err = s.sandboxManager.Get(id)
 	require.NoError(t, err, "normal deletion must be able to find the failed start")

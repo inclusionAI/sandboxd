@@ -40,7 +40,7 @@ func TestBPFKeyLayoutsRemainStable(t *testing.T) {
 	assert.Equal(t, 24, binary.Size(domainPolicyRule{}))
 	assert.Equal(t, 6152, binary.Size(domainPolicyValue{}))
 	assert.Equal(t, uintptr(19), unsafe.Offsetof(policy.UpdateBarrier))
-	assert.Equal(t, uintptr(28), unsafe.Offsetof(policy.Reserved))
+	assert.Equal(t, uintptr(28), unsafe.Offsetof(policy.HasDomainRules))
 	assert.Equal(t, uintptr(32), unsafe.Offsetof(policy.TCPIncarnation))
 	assert.Equal(t, uintptr(40), unsafe.Offsetof(policy.Rules))
 }
@@ -81,6 +81,7 @@ func TestCompileBPFPolicyAndDomainGrants(t *testing.T) {
 	assert.Equal(t, uint16(443), compiled.Rules[0].PeerPortFirst)
 	assert.Equal(t, uint16(445), compiled.Rules[0].PeerPortLast)
 	assert.Equal(t, uint8(1), compiled.DNSEnabled)
+	assert.Equal(t, uint8(1), compiled.HasDomainRules)
 
 	domains, err := compileDomainPolicies(entry)
 	require.NoError(t, err)

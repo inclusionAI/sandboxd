@@ -69,12 +69,14 @@ type networkaclMapSpecs struct {
 	DELIVERY_DROPS *ebpf.MapSpec `ebpf:"DELIVERY_DROPS"`
 	DOMAIN_V3MAP   *ebpf.MapSpec `ebpf:"DOMAIN_V3_MAP"`
 	FRAGMENT_V3MAP *ebpf.MapSpec `ebpf:"FRAGMENT_V3_MAP"`
+	PEER_EPOCHS    *ebpf.MapSpec `ebpf:"PEER_EPOCHS"`
 	POLICY_MAP     *ebpf.MapSpec `ebpf:"POLICY_MAP"`
 	POLICY_V3MAP   *ebpf.MapSpec `ebpf:"POLICY_V3_MAP"`
 	RULE_MAP       *ebpf.MapSpec `ebpf:"RULE_MAP"`
 	TCP_CARRY      *ebpf.MapSpec `ebpf:"TCP_CARRY"`
 	TCP_CHANGES    *ebpf.MapSpec `ebpf:"TCP_CHANGES"`
 	TCP_DOMAINS    *ebpf.MapSpec `ebpf:"TCP_DOMAINS"`
+	UPDATING_PEERS *ebpf.MapSpec `ebpf:"UPDATING_PEERS"`
 }
 
 // networkaclObjects contains all objects after they have been loaded into the kernel.
@@ -101,12 +103,14 @@ type networkaclMaps struct {
 	DELIVERY_DROPS *ebpf.Map `ebpf:"DELIVERY_DROPS"`
 	DOMAIN_V3MAP   *ebpf.Map `ebpf:"DOMAIN_V3_MAP"`
 	FRAGMENT_V3MAP *ebpf.Map `ebpf:"FRAGMENT_V3_MAP"`
+	PEER_EPOCHS    *ebpf.Map `ebpf:"PEER_EPOCHS"`
 	POLICY_MAP     *ebpf.Map `ebpf:"POLICY_MAP"`
 	POLICY_V3MAP   *ebpf.Map `ebpf:"POLICY_V3_MAP"`
 	RULE_MAP       *ebpf.Map `ebpf:"RULE_MAP"`
 	TCP_CARRY      *ebpf.Map `ebpf:"TCP_CARRY"`
 	TCP_CHANGES    *ebpf.Map `ebpf:"TCP_CHANGES"`
 	TCP_DOMAINS    *ebpf.Map `ebpf:"TCP_DOMAINS"`
+	UPDATING_PEERS *ebpf.Map `ebpf:"UPDATING_PEERS"`
 }
 
 func (m *networkaclMaps) Close() error {
@@ -116,12 +120,14 @@ func (m *networkaclMaps) Close() error {
 		m.DELIVERY_DROPS,
 		m.DOMAIN_V3MAP,
 		m.FRAGMENT_V3MAP,
+		m.PEER_EPOCHS,
 		m.POLICY_MAP,
 		m.POLICY_V3MAP,
 		m.RULE_MAP,
 		m.TCP_CARRY,
 		m.TCP_CHANGES,
 		m.TCP_DOMAINS,
+		m.UPDATING_PEERS,
 	)
 }
 
