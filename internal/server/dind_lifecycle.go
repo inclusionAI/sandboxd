@@ -127,18 +127,31 @@ func (h *sandboxService) completeDinDDelete(ctx context.Context, sandboxID, id s
 	if record.SandboxID != sandboxID {
 		return fmt.Errorf("conflicting DinD sandbox identity")
 	}
+	// Only this process knows which leases it has yet to return. Remove
+	// each success immediately. Keep the empty entry until cleanup finishes
+	// so a missing pin cannot send a retry back to the old spec.
+	if pending, ok := h.dindPendingReturns.Load(id); ok {
+		remaining := pending.(map[string]string)
+		for name, lease := range remaining {
+			if err := h.releaseStartResource(name, lease); err != nil {
+				return fmt.Errorf("release DinD resource %s: %w", name, err)
+			}
+			delete(remaining, name)
+		}
+	}
 	if err := h.resolveDinDPending(ctx, record, h.dindReleasePath(id)); err != nil {
 		return err
 	}
 	if err := os.Remove(h.dindReleasePath(id)); err != nil {
 		return err
 	}
+	h.dindPendingReturns.Delete(id)
 	h.aclStartingOwners.Delete(sandboxID)
 	h.sandboxManager.Delete(sandboxID)
 	return nil
 }
 
-// Only Delete creates a release pin, after runtime and host teardown.
+// Delete pins after runtime, filesystem and ACL teardown, before pool returns.
 // Finish it before pool recovery so stale specs cannot reclaim returned leases.
 func (h *sandboxService) resolveDinDPending(ctx context.Context, record dindRecord, pending string) error {
 	releasing := pending == h.dindReleasePath(record.CollectionID)
@@ -553,7 +566,9 @@ func (h *sandboxService) collectDinDCollection(ctx context.Context, id string) (
 				collection := filepath.Join(h.config.DinDStateRoot(), "collections", id)
 				for _, mount := range spec.Mounts {
 					source := filepath.Clean(mount.Source)
-					if mount.Destination == dindImagesTarget || source == collection || strings.HasPrefix(source, collection+"/") {
+					// Plain sandboxes may mount unrelated data at the same target.
+					if source == collection || strings.HasPrefix(source, collection+"/") ||
+						(mount.Destination == dindImagesTarget && !filepath.IsAbs(source)) {
 						return false, fmt.Errorf("tracked sandbox has a missing DinD ownership reference")
 					}
 				}

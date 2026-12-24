@@ -113,6 +113,7 @@ type sandboxService struct {
 	recoveryReady                     atomic.Bool
 	rebootGate                        *rebootGate
 	deleteGroup                       singleflight.Group
+	dindPendingReturns                sync.Map // collection ID -> remaining pool leases, serialized by deleteGroup
 	runtimeDeleteTimeout              time.Duration
 	aclRecoveryMu                     contextlock.RWMutex
 	aclStartingOwners                 sync.Map // string -> struct{}; mutations share aclRecoveryMu
@@ -333,12 +334,13 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		return errord.ToGRPC(err)
 	}
 
-	// A prior attempt may have returned the host resources already.
-	// Retry only the verified final handoff, never their release.
+	// After the handoff, the spec may describe leases now held by another
+	// sandbox. Never replay teardown from it, even on a partial return.
 	id := c.Metadata.GetDindCollectionID()
 	if collectionIDPattern.MatchString(id) && c.Metadata.ID == sandboxID && c.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
 		path := h.dindReleasePath(id)
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		_, returning := h.dindPendingReturns.Load(id)
+		if _, err := os.Lstat(path); returning || !os.IsNotExist(err) {
 			if err := h.dindLeases().VerifyPin(ctx, id, path); err != nil {
 				return err
 			}
@@ -417,15 +419,17 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 			return fmt.Errorf("remove network ACL for sandbox %s: %w", sandboxID, aclErr)
 		}
 	}
-	if err := h.releaseStartResources(resource); err != nil {
-		return err
-	}
-
 	if id != "" {
+		// Keep all pool leases until the handoff is durable. If pinning
+		// fails, the original spec still describes resources we own.
 		if err := h.dindLeases().Pin(ctx, id, h.dindReleasePath(id)); err != nil {
 			return fmt.Errorf("pin DinD deletion: %w", err)
 		}
+		h.dindPendingReturns.Store(id, resource.Resources)
 		return h.completeDinDDelete(ctx, sandboxID, id)
+	}
+	if err := h.releaseStartResources(resource); err != nil {
+		return err
 	}
 	// Retire a failed start's ACL owner before releasing the ID for reuse.
 	// The ACL recovery read lock above already protects this retirement.

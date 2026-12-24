@@ -855,7 +855,7 @@ func TestDinDRetryAfterStagedRecord(t *testing.T) {
 }
 
 func TestDinDCollectionAfterSandboxIDReuse(t *testing.T) {
-	for _, stage := range []string{"ordinary", "missing-spec", "original-bind", "missing-owner"} {
+	for _, stage := range []string{"ordinary", "same-target", "missing-spec", "original-bind", "subpath", "unknown-source", "missing-owner"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx := t.Context()
 			h := newTestService(t, map[string]svc.Handler{"runsc": svc.NewFakeRuntimeHandler()})
@@ -884,8 +884,15 @@ func TestDinDCollectionAfterSandboxIDReuse(t *testing.T) {
 				switch stage {
 				case "missing-spec":
 					require.NoError(t, os.Remove(spec))
-				case "original-bind":
-					data := fmt.Sprintf(`{"linux":{},"mounts":[{"type":"bind","destination":%q,"source":%q}]}`, dindImagesTarget, filepath.Join(root, "collections", record.CollectionID))
+				case "original-bind", "subpath", "same-target", "unknown-source":
+					collection := filepath.Join(root, "collections", record.CollectionID)
+					source := map[string]string{
+						"original-bind":  collection,
+						"subpath":        filepath.Join(collection, "image"),
+						"same-target":    filepath.Join(h.config.RootDir, "unrelated"),
+						"unknown-source": "",
+					}[stage]
+					data := fmt.Sprintf(`{"linux":{},"mounts":[{"type":"bind","destination":%q,"source":%q}]}`, dindImagesTarget, source)
 					require.NoError(t, os.WriteFile(spec, []byte(data), 0600))
 				}
 			}
@@ -897,7 +904,7 @@ func TestDinDCollectionAfterSandboxIDReuse(t *testing.T) {
 			// without requiring a privileged unmount or an image service.
 			_, err = h.collectDinDCollection(ctx, record.CollectionID)
 			fence := filepath.Join(root, "retired", record.CollectionID)
-			if stage == "ordinary" {
+			if stage == "ordinary" || stage == "same-target" {
 				require.FileExists(t, fence, "unexpected GC refusal: %v", err)
 			} else {
 				require.Error(t, err)

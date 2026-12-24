@@ -8,13 +8,16 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
@@ -28,6 +31,7 @@ type failedDinDDelete struct {
 	*aclStartHandler
 	deletes    int
 	failDelete bool
+	onDelete   func()
 	states     []*svc.State
 	listErr    error
 }
@@ -36,6 +40,9 @@ func (h *failedDinDDelete) List(context.Context) ([]*svc.State, error) { return 
 
 func (h *failedDinDDelete) Delete(ctx context.Context, id string) error {
 	h.deletes++
+	if h.onDelete != nil {
+		h.onDelete()
+	}
 	if h.failDelete && h.deletes == 1 {
 		return errors.New("runtime still live")
 	}
@@ -49,7 +56,7 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 	iface, err := networkmanager.NewInterfaceManager(db, "10.251.0.1/16", 1, 1, config.NatBackendIptables)
 	require.NoError(t, err)
 	defer iface.ShutDown()
-	for _, failure := range []string{"launch", "commit", "commit-live", "metadata", "dnat-clean", "dnat", "restart-absent", "restart-running", "restart-unknown", "published"} {
+	for _, failure := range []string{"launch", "commit", "commit-live", "metadata", "dnat-clean", "dnat", "restart-absent", "restart-running", "restart-unknown", "published", "delete-retry"} {
 		t.Run(failure, func(t *testing.T) {
 			id := "sbox-dind-rollback"
 			handler := &failedDinDDelete{aclStartHandler: &aclStartHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler(), started: make(chan aclStartCall, 1)}}
@@ -108,7 +115,7 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 			}
 			err = <-result
 			switch failure {
-			case "published":
+			case "published", "delete-retry":
 				require.NoError(t, err)
 				require.Zero(t, handler.deletes)
 			case "launch":
@@ -124,7 +131,7 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 				require.Error(t, err)
 				require.Equal(t, 1, handler.deletes)
 			}
-			if handler.failDelete || failure == "published" {
+			if handler.failDelete || failure == "published" || failure == "delete-retry" {
 				require.FileExists(t, meta)
 				require.FileExists(t, filepath.Join(bundle, config.SandboxSpecFile))
 				require.Contains(t, s.fsMgr.sandboxState, id)
@@ -155,6 +162,9 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 					require.Equal(t, 1, handler.deletes)
 					require.FileExists(t, path)
 				}
+				if failure == "delete-retry" {
+					checkDinDDeleteRetry(t, s, handler, attempt.Metadata)
+				}
 				_, err = s.Delete(t.Context(), &runtime.DeleteRequest{ID: id, Timeout: 5})
 				require.NoError(t, err)
 				collected, err := s.collectDinDCollection(t.Context(), attempt.Metadata.DindCollectionID)
@@ -177,4 +187,58 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Exercise both sides of the handoff with a single pooled TAP.
+func checkDinDDeleteRetry(t *testing.T, s *sandboxService, handler *failedDinDDelete, meta *runtime.SandboxMetadata) {
+	ctx := t.Context()
+	pending := filepath.Join(s.config.DinDStateRoot(), "pending")
+	require.NoError(t, os.Rename(pending, pending+".away"))
+	require.ErrorContains(t, s.deleteSandboxRuntime(ctx, meta.ID), "pin DinD deletion")
+	require.NoError(t, os.Rename(pending+".away", pending))
+	_, err := s.interfaceMgr.Allocate()
+	require.ErrorIs(t, err, errord.ErrResourceExhausted, "a failed pin must retain the TAP")
+
+	// Hold a read lock after ownership validation so pinning times out.
+	var lock *os.File
+	handler.onDelete = func() {
+		lock, err = s.dindLeases().ReadLock(ctx, meta.DindCollectionID)
+		require.NoError(t, err)
+	}
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	require.ErrorIs(t, s.deleteSandboxRuntime(short, meta.ID), context.DeadlineExceeded)
+	handler.onDelete = nil
+	require.NotNil(t, lock)
+	require.NoError(t, lock.Close())
+	_, err = s.interfaceMgr.Allocate()
+	require.ErrorIs(t, err, errord.ErrResourceExhausted, "a lock timeout must retain the TAP")
+
+	// Interrupt final cleanup after pinning. B can now lease A's TAP.
+	state := filepath.Join(s.config.RootDir, "runsc", meta.ID+"_sandbox:"+meta.ID+".state")
+	require.NoError(t, os.MkdirAll(filepath.Dir(state), 0700))
+	require.NoError(t, os.WriteFile(state, nil, 0600))
+	require.ErrorContains(t, s.deleteSandboxRuntime(ctx, meta.ID), "cannot exclude")
+	require.NoError(t, os.Remove(state))
+	b, err := s.networkMgr.Prepare("runsc", "sbox-b")
+	require.NoError(t, err)
+	defer s.networkMgr.Release(b.resource)
+
+	// Losing sight of the pin must not authorize a second return.
+	require.NoError(t, os.Rename(pending, pending+".away"))
+	require.ErrorIs(t, s.deleteSandboxRuntime(ctx, meta.ID), os.ErrNotExist)
+	require.NoError(t, os.Rename(pending+".away", pending))
+
+	done := make(chan error, 2)
+	for range 2 {
+		go func() { done <- s.deleteSandbox(ctx, meta.ID) }()
+	}
+	require.NoError(t, <-done)
+	require.NoError(t, <-done)
+	tap, err := net.InterfaceByName(b.config.Interface.Name)
+	require.NoError(t, err)
+	require.NotZero(t, tap.Flags&net.FlagUp)
+	used, idle := s.interfaceMgr.Status()
+	require.Equal(t, []string{b.resource}, used)
+	require.Empty(t, idle)
 }
