@@ -237,6 +237,12 @@ type RuntimeConfig struct {
 
 // RunscConfig contains options passed to the gVisor runsc adapter.
 type RunscConfig struct {
+	// Dual views require an external owner of immutable execution inputs.
+	CheckpointRWRoot string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
+	CheckpointRORoot string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
+	LazyDemandOnly   bool   `toml:"lazy_demand_only" json:"lazyDemandOnly"`
+	RestoreMapUnit   uint64 `toml:"restore_map_unit" json:"restoreMapUnit"`
+
 	// RestoreConcurrency bounds simultaneous restore Start RPCs, including
 	// filesystem preparation. Omitted or zero disables throttling; valid
 	// positive values are 1..1024.
@@ -246,9 +252,8 @@ type RunscConfig struct {
 	// ExtraArgs supplies operator-owned runsc flags. Nil preserves --net-raw;
 	// an explicitly empty list disables that default.
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
-	// CheckpointMode selects full page serialization (the default) or reflink
-	// snapshots of writable filestores. Reflink requires a matching runsc bundle
-	// and a shared reflink-capable filesystem for live and saved filestores.
+	// CheckpointMode selects full page serialization (default) or automatic
+	// tracking and publication by runsc ("incremental").
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
 	// CheckpointDirectIO uses direct I/O for uncompressed checkpoint pages.
 	CheckpointDirectIO bool `toml:"checkpoint_direct_io" json:"checkpointDirectIO"`
@@ -405,15 +410,21 @@ func NormalizeRunscPlatform(value string) (string, error) {
 	}
 }
 
+// Node checkpoint policies. Each runtime chooses its own capture algorithm.
+const (
+	CheckpointModeFull        = "full"
+	CheckpointModeIncremental = "incremental"
+)
+
 // NormalizeRunscCheckpointMode validates the node-owned checkpoint policy.
 func NormalizeRunscCheckpointMode(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "full":
-		return "full", nil
-	case "reflink":
-		return "reflink", nil
+	case "", CheckpointModeFull:
+		return CheckpointModeFull, nil
+	case CheckpointModeIncremental:
+		return CheckpointModeIncremental, nil
 	default:
-		return "", fmt.Errorf("runsc checkpoint_mode must be full or reflink, got %q", value)
+		return "", fmt.Errorf("runsc checkpoint_mode must be full or incremental, got %q", value)
 	}
 }
 

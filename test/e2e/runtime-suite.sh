@@ -56,7 +56,7 @@ run_case() {
     fi
 }
 
-for name in runsc-systrap runsc-kvm runsc-reflink kata firecracker firecracker-incremental firecracker-virtiofs runc; do
+for name in runsc-systrap runsc-kvm runsc-full kata firecracker firecracker-incremental firecracker-virtiofs runc; do
     run_case "${name}"
 done
 

@@ -22,7 +22,7 @@ The flow:
    recovery, idempotent cleanup, and cached-resource reuse;
 7. restarts sandboxd and verifies active sandbox, network endpoint, runtime
    process, and policy recovery;
-8. verifies runsc in cgroup-disabled mode with `/sys/fs/cgroup` read-only, including rolling checkpoints and independent restores when filestore reflinks are enabled;
+8. verifies runsc in cgroup-disabled mode with `/sys/fs/cgroup` read-only, including rolling checkpoints and independent restores with an explicit checkpoint policy;
 9. verifies runc's ephemeral netns/veth lifecycle, optional KVM injection, dynamic ACL replacement and clearing, and resolver queries against a test-only local DNS fixture before and after sandboxd restart;
 10. verifies Kata consumes the shared TAP cache without creating a private
     `ktap` lifecycle;
@@ -87,9 +87,15 @@ The alternate manifest must define every runtime artifact, not only gVisor.
 The complete suite requires KVM even though its first case uses systrap.
 The privileged fixture uses a host cgroup root named after `SANDBOXD_E2E_CONTAINER` (default `sandboxd-e2e`). Select a unique container name for each local task; `E2E_CGROUP_ROOT` can explicitly select its cgroup root. Container names, networks, image tags and disk fixture directories must also be isolated when sharing a host.
 Hosted CI runners must provide the required kernel features. The workflow installs the userspace KVM checker and the matching `linux-modules-extra-$(uname -r)` package when APT publishes it, then explicitly loads and probes the network, filesystem, TUN and per-case KVM prerequisites. Some Azure kernels provide the required modules without a separately published extras package. A missing module or unusable device still fails the corresponding prerequisite step; preparing a host never substitutes for running the runtime case.
-The `runsc-reflink` case also requires live filestores and checkpoints on the same reflink-capable filesystem. Use `E2E_HOME_FIXTURE_PARENT` to select an XFS directory with reflink enabled. The runtime's mount namespaces must permit FICLONE between its backing-file and snapshot descriptors; some older kernels return `EXDEV` even for the same underlying filesystem. CI runs this case on Ubuntu 24.04 with a dedicated XFS fixture and fails on unsupported clones rather than skipping the test.
+The `runsc-full` case explicitly selects the default policy and verifies
+repeated online saves, independent restores, private writes, immutable
+checkpoint files, another save after restore and deletion of the source.
+Use `E2E_CASE=runsc-incremental` with a matching release that advertises
+`--checkpoint-mode` for the same scenario with automatic publication.
+The released runtime pin still predates that option. The automatic case
+fails preflight against it. The regular matrix exercises explicit full
+and the default policy.
 
-`runsc-reflink` repeats running checkpoints, restores the saved writable state and process, restores an independent second target from the same artifact, verifies writes do not leak between targets or modify the saved filestores, checkpoints a restored target, and checks that a restored target survives deletion of its checkpoint directory. Ordinary runsc cases keep testing the default full serialization path.
 Targeted images download only the runtime payload selected by each case.
 
 Build the project-owned artifacts or run one matrix-equivalent case with:
@@ -206,7 +212,7 @@ artifacts. This avoids both tmpfs-only checkpoint behavior and nested private
 overlays in Docker's writable layer. The harness rejects a tmpfs-backed source
 and verifies the mount again inside the container.
 
-GitHub Actions builds the project-owned E2E binaries once and uploads them as a short-lived artifact. Eight dependent matrix jobs build targeted images for runsc with systrap, runsc with KVM, runsc with filestore reflinks, Kata, Firecracker (full, incremental, and virtio-fs), and runc. KVM-dependent jobs fail immediately when nested KVM is unavailable. The reflink job runs on Ubuntu 24.04 with XFS; other runtime jobs retain their existing runners. Each case has its own runner VM, so cgroups, loop devices, TAPs, and network state cannot leak between runtimes.
+GitHub Actions builds the project-owned E2E binaries once and uploads them as a short-lived artifact. Eight dependent matrix jobs build targeted images for runsc with systrap, runsc with KVM, runsc full checkpoints, Kata, Firecracker (full, incremental, and virtio-fs), and runc. KVM-dependent jobs fail immediately when nested KVM is unavailable. The reflink job runs on Ubuntu 24.04 with XFS; other runtime jobs retain their existing runners. Each case has its own runner VM, so cgroups, loop devices, TAPs, and network state cannot leak between runtimes.
 
 ## GPU debug image
 

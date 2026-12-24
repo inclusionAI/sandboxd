@@ -16,7 +16,11 @@ The runsc Start API accepts `extra_config` JSON with `fileBackedTmpfsMounts`, fo
 
 Mount quotas are deducted from the total writable-layer hard limit and must leave a positive root filesystem quota. Targets must be canonical absolute paths and cannot overlap reserved system paths, existing mounts or other managed targets. The source directory is an empty sandbox-owned mount identity, not caller-owned writable host storage. Runtime metadata persists the opt-in so checkpoints retain the same behavior across daemon restarts even if the node default is `full`.
 
-Checkpoints save all managed anonymous filestores with the existing reflink format and omit their file bytes from the guest memory-page stream. Restore requires the filestore manifest and clones the artifacts before adoption; source snapshots remain immutable across independent restored writers. The complete runtime bundle must support anonymous tmpfs mount hints and same-filesystem FICLONE. File backing can still incur page cache and cgroup memory charges. Guest process memory is saved separately and this feature does not implement incremental RAM snapshots. On Linux 5.10, the backing filestores and checkpoint destination must also be reached through the same mount; a second bind-mounted view can still fail FICLONE with EXDEV. Configure the checkpoint store directly beneath the filestore mount rather than binding it to a separate path, and verify a same-path clone before qualification.
+Managed anonymous filestores are saved as separate files with a manifest.
+The runtime copies allocated ranges under the freeze lock. Restore validates
+and adopts private local copies. The matching runtime bundle must support
+anonymous tmpfs mount hints. Page cache and cgroup memory charges still apply.
+
 
 The mount preparation is adapted from Tianyu Zhou's `tianyuzhou95/sandboxd` commit `4ff87a3a7779ba35b9a0b737bdf92046e35052df`; it retains the current runtime adapter, filestore validation and old-kernel parent-mount-namespace handling. This opt-in does not change unrelated sandbox checkpoint defaults.
 
@@ -81,21 +85,71 @@ A restored init can exit before the restore RPC returns. Sandboxd submits a gues
 
 When sandboxd runs as a systemd system service, the observer joins a transient scope in the service’s slice before Restore can resume the target. The observer attaches itself through the local system manager after runsc has placed the workload in its cgroup. A service restart with `KillMode=control-group` can therefore clean up daemon children while the observer retains the sentry status. The scope is released when the observer exits. Sandboxd asks the local system manager which unit owns the observer. The service needs permission to start a transient scope in its slice. A scope setup failure fails the restore and triggers target cleanup.
 
+## Node checkpoint policy
+
+| Policy | runsc (Systrap) | Firecracker and Firecracker PVM |
+|---|---|---|
+| `full` or omitted | Full checkpoint | Full snapshot |
+| `incremental` | runsc selects the baseline and publishes a complete image | Existing VMM tier selection and explicit snapshot overrides |
+| `auto` | Configuration error | Configuration error |
+| `reflink` | Configuration error | Configuration error |
+
+The common names describe policy. Snapshot formats, VM capabilities and
+recovery mechanics remain runtime-specific. Use matching binaries.
+
 ## Runsc filestore checkpoints
 
-Runsc normally serializes application memory and writable-layer pages into its checkpoint files. Set the node-owned `[plugin.runtime.runsc] checkpoint_mode = "reflink"` to capture writable filestores with the matching gVisor bundle's `FICLONE` support instead. An unset mode or `"full"` preserves page serialization; unknown modes fail runtime initialization. This setting does not change the meaning of `snapshot_type`, which runsc ignores, or enable dirty-page incremental application-memory checkpoints.
+The default `full` policy serializes memory and writable-layer pages.
+A file-backed tmpfs requested by the sandbox uses a managed filestore sidecar.
+During capture the runtime copies a stable view using filesystem range copies
+where available and buffered I/O otherwise. Restore uses `--filestore-adopt-dir`
+and creates a fresh unlinked private file for each validated artifact. Keep
+checkpoint inputs immutable while they are used for background reads. Runsc
+checks mount identities, sizes and sampled fingerprints. Sandboxd rejects
+partial manifests, symlinks and paths escaping the checkpoint directory.
 
-Reflink mode passes `--skip-filestore-pages` and `--filestore-snapshot-dir=<checkpoint_dir>/filestores`. Runsc clones the backing files inside its freeze window, including for `leave_running=true`, and commits a `filestores/filestores.json` manifest. Keep this entire directory together with `checkpoint.img` and any split page files. Each checkpoint requires its own fresh directory. The live filestores and the checkpoint destination must be on the same reflink-capable filesystem, such as XFS with reflink enabled. Cross-device clones and unsupported filesystems fail; sandboxd does not silently fall back after beginning a reflink checkpoint.
-
-Fresh sandboxes in reflink mode also receive `--filestore-parent-mountns=true`, so anonymous backing files and later checkpoint destinations reference the same launcher mount. This avoids older kernels' `EXDEV` rejection of reflinks between namespace copies of the same filesystem. The matching runtime bundle must provide this option. It pins the backing mount while the sandbox holds its filestore descriptors, so drain sandboxes before unmounting or replacing the node's filestore. An already running sandbox created in full mode keeps its original backing descriptors; recreate it before enabling reflink mode.
-
-Restore detects this artifact layout independently of the current save mode. Before the existing Restore control RPC, sandboxd passes the artifact directory and `--filestore-clone-on-adopt=true` to `runsc create`. Each target adopts a private, immediately unlinked CoW copy; it never consumes or mutates the saved filestores. The caller can reuse the checkpoint. Restored filestores use private copies after restoration, but checkpoint memory-image and split-page files must remain available while background page loading can access them. Runsc verifies mount identities, sizes and sampled fingerprints. Sandboxd rejects partial manifests, symlinks and artifact names that escape the checkpoint directory. Checkpoints without the filestores directory retain the legacy restore path.
-
-Sharing applies to writable-file extents, not the independently saved application-memory pages. Logical file lengths and ordinary summed `du` output do not measure unique physical storage when extents are shared. Measure filesystem usage and shared extents, including unlinked live filestores, when evaluating savings. Host directory bind contents remain caller-owned and are not captured or rolled back by this mechanism. The [mount override contract](runtime.md#mount-overrides) produces one effective mount per canonical destination in parent-before-child order. Restore callers must rebind the explicit external mounts with compatible type and access options; changing an explicit read-only bind to read-write, or the reverse, is not a compatible restore. Only anonymous disk-backed filestores are supported; self-overlay backing must not be used for these snapshots. Private tmpfs filestores require the matching gVisor anonymous-filestore mount hints.
+Host directory bind contents remain caller-owned and are not captured or rolled back by this mechanism. The [mount override contract](runtime.md#mount-overrides) produces one effective mount per canonical destination in parent-before-child order. Restore callers must rebind the explicit external mounts with compatible type and access options; changing an explicit read-only bind to read-write, or the reverse, is not a compatible restore. Only anonymous disk-backed filestores are supported; self-overlay backing must not be used for these snapshots. Private tmpfs filestores require the matching gVisor anonymous-filestore mount hints.
 
 Save and restore must use matching runtime builds. Drain sandboxes before replacing the runtime bundle; do not assume old saved state remains compatible across a gVisor upgrade. Install the complete checksum-pinned gVisor archive with its matching helpers, rather than replacing runsc alone.
 
 Runsc checkpoints preserve managed `/etc/hosts` contents and existence, including empty or deleted files, without replay or regeneration for a new IP. For the writable layout, retain top-level `managed-hosts.json` and SHA-256-verified `rootfs-seed.tar` with the native checkpoint; the source sandbox may be deleted. Corrupt artifacts, incompatible layouts, checkpoint outputs overlapping the source bundle or another active output, and restore inputs overlapping the target bundle are rejected; output reservations last through cleanup. Old snapshots keep their original hosts layout; new-layout snapshots are not guaranteed to work with older sandboxd. Caller-owned mounts remain external.
+
+## Incremental runsc checkpoints
+
+The experimental `incremental` policy delegates incremental tracking and publication to a matching Systrap runsc build. It requires no parent path, generation selection, or Python composer. Use the complete matching runtime bundle on both nodes. The default remains `full`.
+
+```toml
+[plugin.runtime.checkpoint_sync]
+sync_output = true
+
+[plugin.runtime.runsc]
+platform = "systrap"
+checkpoint_mode = "incremental"
+background_restore = true
+lazy_demand_only = true
+restore_map_unit = 65536
+extra_args = ["--net-raw=true", "--allow-packet-socket-write=true", "--restore-parent-pages=immutable", "--checkpoint-pin-dir=/shared/.private"]
+```
+
+The example assumes trusted immutable images. The private directory is operator-owned, writable, outside the public image tree and visible on the same mount as the checkpoint files. Configure it when open descriptors may become invalid on unlink from another storage client. It can be omitted on storage that preserves open files across unlink. A different device can force a full private copy. Do not collect or overwrite live private files. Keep runtime state, live overlays and the stopping recovery workspace on private storage. Avoid reusing the same runtime directory across nodes.
+
+The adapter supplies the normal OCI bundle, TAP and managed host files. On restore it opens the commit marker, state and page files, then the optional root filestore against one pinned directory, and donates the descriptors to the runtime. Runsc validates the image, tracks the immutable origin and promotes its own incremental head. The published runtime image is under `runsc/`. Transfer the entire checkpoint directory, including daemon-owned files. Restore into a new instance before deleting the source. Deletion means unlinking files, never changing their contents.
+
+Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. The automatic policy enables tracking internally. Omit both roots for a single view. Managed file-backed tmpfs mounts require full mode. For a single view, if a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. For two views, follow the [reserved-directory retry rules](#dual-view-incremental-checkpoints). Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
+
+### Migrating from the experimental daemon publisher
+
+Drain every live instance and complete pending saves using the original
+paired binaries before changing formats. Keep the original pair for old
+images. A nonempty local `.generations` directory blocks startup, and
+restore rejects a legacy `incremental.json` receipt. Recover or retire that
+state with the old binaries before switching.
+
+The name `incremental` stays the same. The old publisher and its wire
+format have been removed. Remove `memory_dirty_tracking`, install the
+matching bundle and start a fresh chain. The first capture is full.
+For two views, configure [AgentDX execution holds](#dual-view-incremental-checkpoints). Runsc owns the
+generation and assembles a complete image. Firecracker is unchanged.
 
 ## Checkpoint output synchronization
 
@@ -108,7 +162,7 @@ Runsc's per-execution host staging overlay first tries the Linux 5.10+ `volatile
 sync_output = true
 ```
 
-The server synchronizes every regular file and directory, including the capture root's parent directory entry, after the runtime finishes capture and before acknowledging the Checkpoint RPC. In runsc reflink mode this includes the cloned files and manifest under `filestores/`. Symlinks and special files are rejected. A synchronization failure fails the RPC. When a sealed Firecracker checkpoint has an unconfirmed source stop, the server retains its output and lease. For other synchronization failures the server cleans partial output without deleting the source sandbox. This cleanup does not roll back the runtime's checkpoint operation, so callers must reconcile source state. The request deadline and cancellation are checked between filesystem operations; an in-flight operating-system `fsync` cannot be interrupted. This option relies on the configured filesystem's persistence contract and does not configure storage replication.
+The server synchronizes every regular file and directory, including the capture root's parent directory entry, after the runtime finishes capture and before acknowledging the Checkpoint RPC. For managed file-backed tmpfs this includes the cloned files and manifest under `filestores/`. Symlinks and special files are rejected. A synchronization failure fails the RPC. When a sealed Firecracker checkpoint has an unconfirmed source stop, the server retains its output and lease. After a successful stopping capture, a synchronization error retains the only output and returns CHECKPOINT_OUTPUT_SYNC_INCOMPLETE. Live capture synchronization failures clean partial output. This cleanup does not roll back the runtime's checkpoint operation, so callers must reconcile source state. The request deadline and cancellation are checked between filesystem operations; an in-flight operating-system `fsync` cannot be interrupted. This option relies on the configured filesystem's persistence contract and does not configure storage replication.
 
 ## runsc background restore
 
@@ -116,7 +170,7 @@ The server synchronizes every regular file and directory, including the capture 
 
 If a runsc inventory poll temporarily closes backend admission, a restore waits for a successful poll within the same caller deadline instead of immediately failing the accepted request. This health wait applies even when the concurrency limit is disabled. Runtime advertisement stays withdrawn while the poll is unavailable; the wait never substitutes an empty inventory or reopens health itself. Each admission wait from a caller without a deadline is bounded to one minute. Runtime inventory timeouts, actual backend validation, ownership checks, and cleanup remain enforced.
 
-`plugin.runtime.runsc.background_restore` defaults to `false`. Setting it to `true` forwards runsc's background page-loading option through the Restore RPC. Restore can then return before the entire memory image has been loaded. Callers must retain immutable checkpoint inputs while the runtime can still access them and measure full memory availability separately from RPC completion. This setting does not change checkpoint publication or output synchronization. It is independent of `checkpoint_mode`: full and reflink checkpoints both support this option. Private restored filestore copies do not release the memory-image and split-page inputs needed by background loading.
+`plugin.runtime.runsc.background_restore` defaults to `false`. Setting it to `true` forwards runsc's background page-loading option through the Restore RPC. Restore can then return before the entire memory image has been loaded. Callers must retain immutable checkpoint inputs while the runtime can still access them and measure full memory availability separately from RPC completion. This setting does not change checkpoint publication or output synchronization. It is independent of `checkpoint_mode`: full and incremental checkpoints both support this option. Private restored filestore copies do not release the memory-image and split-page inputs needed by background loading.
 
 The following Firecracker performance and durability descriptions assume the default `sync_output=false` profile. With synchronization enabled, the server adds its barrier after the runtime completes its capture, outside the runtime's guest pause window.
 
@@ -246,7 +300,7 @@ artifact; checkpoint success is reported only after the manifest is published.
   requires the restore-established pagemap base and fails otherwise. An
   explicit `SoftDirty` requires a usable base.
 
-Runsc ignores this field; its optional filestore reflink mode is selected by node configuration instead.
+Runsc ignores this per-request field. The node selects full or incremental.
 
 Lineage-loss rules: the VMM keeps its soft-dirty ledger in process memory, and
 an armed ledger writes only the window delta regardless of which base sandboxd
@@ -636,3 +690,50 @@ Remove `[plugin.managed_runtime]` and `[plugin.image].management_socket`. Instal
 ## Initial process identity
 
 Runtime snapshots preserve process credentials during checkpoint and restore. `StartRequest.process_user` configures the target OCI bundle user: fresh starts use it to launch a process, while restore resumes credentials from the runtime snapshot. Callers supply compatible target OCI configuration; runsc validates its User against the checkpoint spec. Omitting the field retains the configured base user. `SandboxStatus.process_user` reports that bundle configuration rather than observing credentials inside the resumed snapshot. Callers own business-identity and shared-storage configuration. See [initial process UID/GID](process-user.md) for fresh-start defaults and filesystem preparation.
+
+## Dual-view incremental checkpoints
+
+Use a matched AgentDX deployment with distributed filesystem storage, including
+execution input retention and the Coordinator reclaimer. Enable output sync.
+Keep the default single-view policy for standalone callers without such an owner.
+
+```toml
+[plugin.runtime.runsc]
+platform = "systrap"
+checkpoint_mode = "incremental"
+checkpoint_rw_root = "/shared/ax"
+checkpoint_ro_root = "/read/ax"
+background_restore = true
+lazy_demand_only = true
+restore_map_unit = 65536
+extra_args = ["--restore-parent-pages=immutable"]
+```
+
+Before starting sandboxd, initialize the AgentDX storage prefix including
+`store-scope`. Both paths expose that same namespace through independent clients.
+Use a genuinely read-only client without atime updates, compaction or uploads.
+Provide coherent metadata and stable identities on each view. Keep both mounts
+stable across restarts. Keep runtime state, live overlays, capture and retry
+workspaces on private node storage. Omit the single-view pin option.
+
+The execution owner reserves a unique `artifacts/<uuid>` directory and durably
+records its hold before capture. It negotiates this contract with gRPC metadata
+`x-checkpoint-retention: execution-v2`. Restrict access to the daemon socket.
+This metadata declares a caller capability and does not authenticate the caller.
+The server maps the path to the read view before restore metadata validation.
+During publication, runsc receives read-only copy sources on the destination
+mount, plus a directory descriptor for read-view verification.
+
+The existing runtime inventory advertises `RuntimeInfo.checkpoint_input_policy`. An unspecified policy retains capture files conservatively. An independent capture does not add its output to the live execution's inputs. A handler advertising `DECLARED_V1` requires the external owner's `execution-v2` handshake and a durable declaration. Upgrade both ends together and drain older deployments before switching this contract.
+
+Each managed output carries one immutable `checkpoint-dependencies.json` at its root. Version 1 binds the sandbox ID (`execution`), storage namespace (`scope`, prefixed with `fs:`) and reservation UUID (`output`). The required `retained` and `released` lists name artifacts in that namespace. A running instance can retain the original restore input and the latest output. Only previously held inputs explicitly released by that execution can be retired. Missing, malformed or mismatched evidence never authorizes release. A stopped execution has an empty retained list. The `deferred_reclamation` capability lets a storage owner withdraw a public name while continuing to protect every active reader. The private `binding` member is interpreted only by the handler. It binds generation, manifest digest and publisher-view file identities for later copies.
+
+Keep the reservation and earlier inputs on an ambiguous outcome. Retry a stopping save on the original node and path. Preserve local state until resolution and fence a lost node before releasing any holds.
+
+When a stopping save returns `FailedPrecondition` with `CHECKPOINT_RETRY_RESERVED`, retry with the same sandbox ID and reserved directory. This includes failures synchronizing the complete directory after runsc has stopped. Sandboxd keeps the local deletion guard across restarts, verifies any existing receipt, and retries the configured output barrier before releasing that guard. A timeout or lost response alone does not authorize another capture. Keep the reservation until the outcome is reconciled.
+
+AgentDX owns public names, logical deletion, execution references and physical
+reclamation. Never remove or reuse an artifact UUID out of band. Drain existing
+instances and finish pending operations before switching storage layouts.
+Generate new checkpoints with matching binaries. Prior experimental images
+and incomplete captures cannot be imported into this layout.

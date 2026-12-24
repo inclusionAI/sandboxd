@@ -116,6 +116,7 @@ type sandboxService struct {
 	runtimeDeleteTimeout              time.Duration
 	aclRecoveryMu                     contextlock.RWMutex
 	aclStartingOwners                 sync.Map // string -> struct{}; mutations share aclRecoveryMu
+	captureDeleteLocks                keyedlock.Locks
 	aclSandboxLocks                   keyedlock.Locks
 	runscACLRecoveryPending           atomic.Bool
 	checkpointMu                      sync.Mutex
@@ -446,6 +447,20 @@ func (h *sandboxService) deleteAttemptTimeout() time.Duration {
 	return 30 * time.Second
 }
 
+// A stopped runsc sandbox can retain a publication even if its metadata is missing.
+func (h *sandboxService) checkPendingCheckpoint(runtimeName, id string) error {
+	handler, _ := h.serviceHandler.Get(runtimeName)
+	publisher, ok := handler.(svc.CheckpointRecovery)
+	if !ok {
+		return nil
+	}
+	pending, err := publisher.CheckpointPending(id)
+	if pending {
+		return errord.ToGRPCf(errord.ErrFailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: %s", id)
+	}
+	return err
+}
+
 // deleteSandbox coalesces concurrent delete requests for the same sandbox.
 // Cleanup runs independently from the initiating caller's cancellation so a
 // timed-out RPC cannot leave a partially deleted sandbox for another caller to
@@ -454,16 +469,23 @@ func (h *sandboxService) deleteSandbox(ctx context.Context, sandboxID string) er
 	return h.deleteSandboxAttempt(ctx, sandboxID, nil)
 }
 
-// deleteSandboxAttempt binds deferred cleanup to the object seen by the reaper.
-// Teardown singleflight owns the identity check and all cleanup side effects;
-// the manager keeps the ID reserved until teardown has fully retired it.
+// Coalesce teardown only within the generation observed by the caller.
+// ReserveID prevents Start/Restore from reusing the ID until Delete retires it.
 func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID string, expected *sandbox.Sandbox) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Cover both runtime attempts and synchronous host cleanup. An operation
-	// that ignores cancellation keeps its singleflight ownership until it really
-	// returns; timing out a waiter must never launch a second cleanup worker.
+	reaper := expected != nil
+	if !reaper {
+		var err error
+		expected, err = h.sandboxManager.Get(sandboxID)
+		if errors.Is(err, errord.ErrNotFound) {
+			return h.checkPendingCheckpoint(config.RuntimeNameRunsc, sandboxID)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	budget := 2 * h.deleteAttemptTimeout()
 	waitCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -471,33 +493,39 @@ func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID str
 		if err := waitCtx.Err(); err != nil {
 			return err
 		}
-		resultCh := h.deleteGroup.DoChan(sandboxID, func() (interface{}, error) {
+		resultCh := h.deleteGroup.DoChan(fmt.Sprintf("%s/%d", sandboxID, expected.Generation()), func() (interface{}, error) {
 			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), budget)
 			defer cancelCleanup()
-
-			if expected != nil {
-				current, err := h.sandboxManager.Get(sandboxID)
-				if errors.Is(err, errord.ErrNotFound) {
-					return true, nil
-				}
-				if err != nil {
-					return false, err
-				}
-				if current != expected || current.Metadata.Labels[xpuStartPendingLabel] != "true" {
-					return true, nil
-				}
+			release, err := h.captureDeleteLocks.Acquire(cleanupCtx, sandboxID)
+			if err != nil {
+				return false, err
+			}
+			defer release()
+			current, err := h.sandboxManager.Get(sandboxID)
+			if errors.Is(err, errord.ErrNotFound) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if current.Generation() != expected.Generation() {
+				return false, nil
+			}
+			if reaper && (current != expected || current.Metadata.Labels[xpuStartPendingLabel] != "true") {
+				return true, nil
+			}
+			if err := h.checkPendingCheckpoint(current.Metadata.RuntimeHandler, sandboxID); err != nil {
+				return false, err
 			}
 			if h.networkMgr != nil {
 				h.networkMgr.cleanupDnatRules(sandboxID)
 			}
 			return false, h.deleteSandboxRuntime(cleanupCtx, sandboxID)
 		})
-
 		select {
 		case result := <-resultCh:
-			// An ordinary Delete may have joined a stale reaper pass. Retry
-			// instead of reporting that the replacement was deleted.
-			if expected == nil && result.Val == true && result.Err == nil {
+			// An ordinary Delete may have joined a skipped reaper pass.
+			if !reaper && result.Val == true && result.Err == nil {
 				continue
 			}
 			return result.Err
@@ -632,6 +660,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 			capabilities := provider.CheckpointRestoreCapabilities()
 			info.CheckpointHandoffPath = capabilities.CheckpointHandoffPath
 			info.RestoreEnvPath = capabilities.RestoreEnvPath
+			info.CheckpointInputPolicy = capabilities.InputPolicy
 		}
 		runtimes = append(runtimes, info)
 	}
@@ -778,7 +807,8 @@ func (h *sandboxService) RegisterServer(server *grpc.Server) {
 	runtime.RegisterSandboxServiceServer(server, h)
 }
 
-// Check removed keys before the permissive TOML decoder drops them.
+// Only the runsc section opts into strict decoding. Find it even when a
+// mixed-case table name would be ignored by the general TOML decoder.
 func decodeNodeConfig(data []byte, cfg *config.Config) error {
 	tree, err := toml.LoadBytes(data)
 	if err != nil {
@@ -787,7 +817,53 @@ func decodeNodeConfig(data []byte, cfg *config.Config) error {
 	if tree.Has("plugin.managed_runtime") || tree.Has("plugin.image.management_socket") {
 		return errors.New("managed_runtime and image.management_socket have been removed; migrate to [plugin.dind]")
 	}
-	return tree.Unmarshal(cfg)
+	if err := tree.Unmarshal(cfg); err != nil {
+		return err
+	}
+	tables := []*toml.Tree{tree}
+	for _, name := range []string{"plugin", "runtime", "runsc"} {
+		var next []*toml.Tree
+		for _, table := range tables {
+			for _, key := range table.Keys() {
+				if !strings.EqualFold(key, name) {
+					continue
+				}
+				child, ok := table.GetPath([]string{key}).(*toml.Tree)
+				if !ok {
+					return fmt.Errorf("%s: expected configuration table", key)
+				}
+				next = append(next, child)
+			}
+		}
+		tables = next
+	}
+	if len(tables) == 0 {
+		return nil
+	}
+	if len(tables) > 1 {
+		return errors.New("plugin.runtime.runsc: duplicate runsc configuration tables")
+	}
+	section := tables[0]
+	for _, key := range section.Keys() {
+		value := section.GetPath([]string{key})
+		switch value.(type) {
+		case *toml.Tree, []*toml.Tree:
+			return fmt.Errorf("plugin.runtime.runsc: unexpected sub-table %q", key)
+		}
+		if lower := strings.ToLower(key); lower != key {
+			if section.HasPath([]string{lower}) {
+				return fmt.Errorf("plugin.runtime.runsc: duplicate option %q", key)
+			}
+			section.SetPath([]string{lower}, value)
+			if err := section.DeletePath([]string{key}); err != nil {
+				return err
+			}
+		}
+	}
+	if err := toml.NewDecoder(strings.NewReader(section.String())).Strict(true).Decode(&cfg.RuntimeConfig.Runsc); err != nil {
+		return fmt.Errorf("plugin.runtime.runsc: %w", err)
+	}
+	return nil
 }
 
 // NewSandboxService creates a new sandbox service.
@@ -1516,6 +1592,18 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	checkpointDir := ""
 	var err error
 	if startReq.CheckpointInfo != nil {
+		name := startReq.Runtime
+		if name == "" {
+			name = config.RuntimeNameRunsc
+		}
+		if handler, ok := h.serviceHandler.Get(name); ok {
+			if mapper, ok := handler.(interface{ RestoreSource(string) (string, error) }); ok {
+				startReq.CheckpointInfo.CheckpointDir, err = mapper.RestoreSource(startReq.CheckpointInfo.CheckpointDir)
+				if err != nil {
+					return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPCf(errord.ErrInvalidArgument, "restore input: %v", err)
+				}
+			}
+		}
 		checkpointDir, err = validateCheckpointInputDirectory(
 			startReq.CheckpointInfo.CheckpointDir,
 		)
@@ -1732,6 +1820,13 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			Code:    -1,
 			Message: fmt.Sprintf("failed to reserve sandbox id: %v", err),
 		}, errord.ToGRPC(err)
+	}
+	// A pending capture can outlive both the bundle and native inventory.
+	if startReq.SandboxID != "" && startReq.Runtime == config.RuntimeNameRunsc {
+		if err := h.checkPendingCheckpoint(startReq.Runtime, sandboxID); err != nil {
+			h.sandboxManager.ReleaseID(sandboxID)
+			return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+		}
 	}
 	startReq.SandboxID = sandboxID
 	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, checkpointDir); err != nil {

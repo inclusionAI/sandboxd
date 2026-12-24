@@ -28,6 +28,7 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewRunscHandlerUsesSharedLogFile(t *testing.T) {
@@ -47,23 +48,25 @@ func TestNewRunscHandlerUsesSharedLogFile(t *testing.T) {
 }
 
 func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
-	for _, mode := range []string{"full", "reflink"} {
+	for _, mode := range []string{"full", "incremental"} {
 		for _, background := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mode=%s/background=%t", mode, background), func(t *testing.T) {
 				base := t.TempDir()
 				cfg := config.Config{RootDir: filepath.Join(base, "sandboxd", "root")}
 				cfg.RuntimeConfig.FilestoreDir = filepath.Join(base, "filestore")
 				cfg.RuntimeConfig.Runsc.CheckpointMode = mode
+				bin := filepath.Join(base, "runsc")
+				assert.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho --checkpoint-mode\n"), 0755))
 				cfg.RuntimeConfig.Runsc.CheckpointDirectIO = true
 				cfg.RuntimeConfig.Runsc.BackgroundRestore = background
-				handler, err := NewHandler(cfg, "/usr/local/bin/runsc", nil)
+				handler, err := NewHandler(cfg, bin, nil)
 				if !assert.NoError(t, err) {
 					return
 				}
 				client := handler.runsc.(*Client)
 				assert.True(t, client.Options.CheckpointDirectIO)
 				assert.Equal(t, background, client.Options.BackgroundRestore)
-				assert.Equal(t, mode == "reflink", client.Options.ReflinkFilestores)
+				assert.Equal(t, mode == "incremental", client.Options.AutomaticCheckpoints)
 			})
 		}
 	}
@@ -104,12 +107,78 @@ func TestNewRunscHandlerRejectsInvalidPlatform(t *testing.T) {
 	assert.ErrorContains(t, err, "runsc platform must be")
 }
 
+func TestRunscProbeChecksModeValue(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "runsc")
+	require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+case "$1" in
+  --checkpoint-mode=incremental) exit 128 ;;
+  *) echo --checkpoint-mode ;;
+esac
+`), 0755))
+	require.ErrorContains(t, probeRunscFlags(context.Background(), bin, false, false, true, false), "--checkpoint-mode=incremental")
+}
+
 func TestNewRunscHandlerRejectsMissingFilestore(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "sandboxd", "root")
 	_, err := NewHandler(config.Config{RootDir: rootDir}, "/usr/local/bin/runsc", nil)
 	assert.ErrorContains(t, err, "plugin.runtime.filestore_dir")
 }
 
+func TestNewRunscHandlerNormalizesRelativeFilestoreDir(t *testing.T) {
+	base := t.TempDir()
+	fsDir := filepath.Join(base, "rel-cache")
+	if err := os.MkdirAll(fsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(base, "fake-runsc")
+	script := `#!/bin/sh
+case "$*" in
+  *"--help"*|*"flags"*)
+    echo --checkpoint-mode
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(base)
+
+	cfg := config.Config{RootDir: filepath.Join(base, "root")}
+	cfg.RuntimeConfig.FilestoreDir = "rel-cache"
+	cfg.RuntimeConfig.Runsc.CheckpointMode = "incremental"
+	cfg.RuntimeConfig.Runsc.Platform = config.RunscPlatformSystrap
+
+	handler, err := NewHandler(cfg, bin, nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	client := handler.runsc.(*Client)
+	assert.True(t, filepath.IsAbs(handler.filestoreDir))
+	assert.Equal(t, fsDir, handler.filestoreDir)
+	assert.Equal(t, fsDir, client.Options.FilestoreDir)
+
+	for _, seeded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seeded=%t", seeded), func(t *testing.T) {
+			id := fmt.Sprintf("sbox-rel-%t", seeded)
+			bundle := filepath.Join(base, "bundle-"+id)
+			if err := os.MkdirAll(bundle, 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := client.Create(context.Background(), StartArgs{
+				ID:           id,
+				BundleDir:    bundle,
+				UserStdout:   filepath.Join(bundle, "out"),
+				UserStderr:   filepath.Join(bundle, "err"),
+				SeededRootfs: seeded,
+			})
+			assert.NoError(t, err)
+			assert.True(t, client.Options.AutomaticCheckpoints)
+			assert.NoDirExists(t, filepath.Join(fsDir, ".generations"))
+			assert.NoError(t, client.Delete(context.Background(), id, true))
+		})
+	}
+}
 func TestRunscHandlerDoesNotPrepareNVProxyRootfsForGenericSpecUpdates(t *testing.T) {
 	bundleRoot := t.TempDir()
 	bundlePath := filepath.Join(bundleRoot, "sbox-generic-updates")

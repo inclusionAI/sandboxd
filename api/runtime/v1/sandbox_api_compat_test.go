@@ -38,9 +38,9 @@ func TestV010WireContract(t *testing.T) {
 	}
 	sum := sha256.Sum256(wire)
 	// SandboxMetadata field 9 stores the private DinD collection ID.
-	// RuntimeInfo field 5 remains reserved after reverting OCI mount reporting.
+	// RuntimeInfo field 5 remains reserved. Field 8 advertises capture input ownership.
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "ba65951a580b203a1e189f28a88168fa2696bac160a9f2886a0f4f504dc79b5b"
+	const want = "f95b0e72c1ef421a12fbb21305eca002d40c7d77558d5c35c90c06d6d8c9f6f0"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}
@@ -197,12 +197,12 @@ func TestExitReasonLegacyWireCompatibility(t *testing.T) {
 	}
 }
 
-func TestHostPathLegacyWireCompatibility(t *testing.T) {
+func TestHostPathAndCapturePolicyLegacyWireCompatibility(t *testing.T) {
 	file := protodesc.ToFileDescriptorProto(File_api_runtime_v1_sandbox_api_proto)
 	for _, msg := range file.MessageType {
 		msg.Field = slices.DeleteFunc(msg.Field, func(f *descriptorpb.FieldDescriptorProto) bool {
 			return (msg.GetName() == "Mount" && (f.GetNumber() == 4 || f.GetNumber() == 5)) ||
-				(msg.GetName() == "RuntimeInfo" && f.GetNumber() == 7)
+				(msg.GetName() == "RuntimeInfo" && (f.GetNumber() == 7 || f.GetNumber() == 8))
 		})
 	}
 	legacyFile, err := protodesc.NewFile(file, nil)
@@ -220,6 +220,7 @@ func TestHostPathLegacyWireCompatibility(t *testing.T) {
 			m.CreateOptions = &HostPathCreateOptions{Mode: 0750}
 		case *RuntimeInfo:
 			m.SupportsHostPathCreation = true
+			m.CheckpointInputPolicy = CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_DECLARED_V1
 		}
 		wire, err := proto.Marshal(current)
 		if err != nil {

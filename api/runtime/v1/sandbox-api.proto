@@ -536,6 +536,8 @@ message RuntimeInfo {
   bool selective_egress_v1 = 6;
   // The server handles HostPath directory creation on Start, including restore.
   bool supports_host_path_creation = 7;
+  // Advertises the contract before the caller freezes an execution.
+  CheckpointInputPolicy checkpoint_input_policy = 8;
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.
@@ -565,4 +567,14 @@ message HostPathCreateOptions {
   uint32 uid = 1;
   uint32 gid = 2;
   uint32 mode = 3;
+}
+
+// CheckpointInputPolicy describes ownership of a running capture.
+enum CheckpointInputPolicy {
+  // Retain capture files conservatively until the execution ends.
+  CHECKPOINT_INPUT_POLICY_UNSPECIFIED = 0;
+  // The execution does not retain a running capture's output.
+  CHECKPOINT_INPUT_POLICY_INDEPENDENT = 1;
+  // A reserved shared artifact carries checkpoint-dependencies.json v1.
+  CHECKPOINT_INPUT_POLICY_DECLARED_V1 = 2;
 }

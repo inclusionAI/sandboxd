@@ -46,10 +46,26 @@ type CheckpointHandler interface {
 	Restore(context.Context, StartConfig) error
 }
 
+// CheckpointRecovery reports a stopped capture that must survive deletion
+// and restart until Checkpoint completes publication.
+type CheckpointRecovery interface {
+	CheckpointPending(id string) (bool, error)
+}
+
+// RetainedCheckpointHandler coordinates a caller-reserved directory with the
+// server's output barrier. A stopping capture stays pending until that barrier
+// succeeds. Completion only releases the local deletion guard.
+type RetainedCheckpointHandler interface {
+	CheckpointRecovery
+	ValidateCaptureOwner(ctx context.Context, id, directory string, retry bool) (bool, error)
+	CompleteStoppedCheckpoint(id, directory string) error
+}
+
 // CheckpointRestoreCapabilities describes the optional application-facing
 // handoff interface exposed inside a restored sandbox. Empty paths mean the
 // runtime supports transparent checkpoint/restore without application help.
 type CheckpointRestoreCapabilities struct {
+	InputPolicy           runtime.CheckpointInputPolicy
 	CheckpointHandoffPath string
 	RestoreEnvPath        string
 }
@@ -59,6 +75,21 @@ type CheckpointRestoreCapabilities struct {
 type CheckpointRestoreCapabilitiesProvider interface {
 	CheckpointRestoreCapabilities() CheckpointRestoreCapabilities
 }
+
+// CheckpointDependencies is the public portion of a retained capture's
+// durable receipt. The runtime can include a private binding in the same file.
+// Only positively released inputs of this execution may be dropped.
+type CheckpointDependencies struct {
+	Version             int      `json:"version"`
+	Execution           string   `json:"execution"`
+	Scope               string   `json:"scope"`
+	Output              string   `json:"output"`
+	Retained            []string `json:"retained"`
+	Released            []string `json:"released"`
+	DeferredReclamation bool     `json:"deferred_reclamation"`
+}
+
+const CheckpointDependenciesFile = "checkpoint-dependencies.json"
 
 type CheckpointConfig struct {
 	ID        string
