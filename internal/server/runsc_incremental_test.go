@@ -121,7 +121,7 @@ func TestRunscPublication(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(rw, "store-scope"), []byte(uuid.NewString()), 0600))
 				output = filepath.Join(rw, "artifacts")
 				require.NoError(t, os.Mkdir(output, 0700))
-				ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v1")
+				ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v2")
 			}
 			client := func(role, origin string) (api.SandboxServiceClient, func(string) string, func(string) string) {
 				root := filepath.Join(base, scenario, role)
@@ -225,7 +225,7 @@ func TestRunscPublication(t *testing.T) {
 				require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
 				_, err = child.Checkpoint(ctx, &api.CheckpointRequest{ID: id, CheckpointDir: filepath.Join(output, reserve()), TimeoutSeconds: 90})
 				require.ErrorContains(t, err, "original reserved checkpoint")
-				marker := filepath.Join(dest, "runsc", "reference.json")
+				marker := filepath.Join(dest, "checkpoint-dependencies.json")
 				before, err := os.Stat(marker)
 				require.NoError(t, err)
 				require.NoError(t, os.Remove(filepath.Join(dest, "invalid-sync-entry")))
@@ -360,7 +360,7 @@ func TestRunscRecoveryProcess(t *testing.T) {
 	dst := os.Getenv("RECOVER_DIR")
 	retained := os.Getenv("RECOVER_RW") != ""
 	if retained {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v1")
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v2")
 	}
 	require.Equal(t, retained || filepath.Base(dst) == "retry", pending)
 	if pending {

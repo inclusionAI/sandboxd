@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 
+	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,7 +57,16 @@ func describe(slot string, a *automaticImage) (imageRef, error) {
 	return ref, nil
 }
 
-func readMember(dir int, name string, v any) error {
+func (c *checkpointViews) readBinding(root string, dev *uint64, slot string, v *binding) error {
+	if !validKey(slot) {
+		return errors.New("invalid artifact ID")
+	}
+	dir, err := openCheckpointDir(root, dev)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	name := filepath.Join("artifacts", slot, refFile)
 	fd, err := unix.Openat2(dir, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK, Resolve: checkpointResolve})
 	if err != nil {
 		return err
@@ -74,7 +84,16 @@ func readMember(dir int, name string, v any) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(b, v)
+	if int64(len(b)) != st.Size {
+		return errors.New("unstable checkpoint declaration")
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		return err
+	}
+	if v.Version != 1 || v.Scope != "fs:"+c.namespace || v.Output != slot || v.Image.Slot != slot || v.Execution == "" || v.Retained == nil || v.Released == nil {
+		return errors.New("checkpoint declaration mismatch")
+	}
+	return nil
 }
 
 func (c *checkpointViews) acquire(id, path string, a *automaticImage) error {
@@ -85,14 +104,14 @@ func (c *checkpointViews) acquire(id, path string, a *automaticImage) error {
 		return err
 	}
 	var marked binding
-	if err := readMember(a.dir, refFile, &marked); err != nil {
+	if err := c.readBinding(c.roots.ro, &c.roots.roDev, filepath.Base(path), &marked); err != nil {
 		return err
 	}
 	ref, err := describe(filepath.Base(path), a)
 	if err != nil {
 		return err
 	}
-	if marked.Scope != c.namespace || marked.Slot != ref.Slot || marked.Generation != ref.Generation || marked.Digest != ref.Digest {
+	if marked.Image.Generation != ref.Generation || marked.Image.Digest != ref.Digest {
 		return errors.New("checkpoint generation mismatch")
 	}
 	if _, err := os.Lstat(c.path(id)); !errors.Is(err, os.ErrNotExist) {
@@ -111,21 +130,29 @@ func (c *checkpointViews) finish(in inputs, dir string) error {
 	if err != nil {
 		return err
 	}
-	record := binding{imageRef: ref, Scope: c.namespace}
-	if in.Origin != nil {
-		record.Origin = in.Origin.Slot
+	record := binding{Image: ref, CheckpointDependencies: runtimecore.CheckpointDependencies{
+		Version: 1, Execution: in.ID, Scope: "fs:" + c.namespace, Output: ref.Slot,
+		Retained: []string{}, Released: []string{}, DeferredReclamation: true,
+	}}
+	// Only the handler knows which descriptors may still serve live faults.
+	// Naming a replacement explicitly keeps unresolved reservations untouched.
+	if in.Stop == "" {
+		if in.Origin != nil {
+			record.Retained = append(record.Retained, in.Origin.Slot)
+		}
+		record.Retained = append(record.Retained, ref.Slot)
+		if in.Head != nil && (in.Origin == nil || in.Head.Slot != in.Origin.Slot) {
+			record.Released = append(record.Released, in.Head.Slot)
+		}
 	}
-	if in.Head != nil {
-		record.Previous = in.Head.Slot
-	}
-	path := filepath.Join(dir, "runsc", refFile)
+	path := filepath.Join(dir, refFile)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		if err := writeRecord(path, record); err != nil {
 			return err
 		}
 	} else {
 		var existing binding
-		if err := readMember(a.dir, refFile, &existing); err != nil {
+		if err := c.readBinding(c.roots.rw, &c.roots.rwDev, ref.Slot, &existing); err != nil {
 			return err
 		}
 		if !reflect.DeepEqual(record, existing) {

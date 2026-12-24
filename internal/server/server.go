@@ -660,6 +660,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 			capabilities := provider.CheckpointRestoreCapabilities()
 			info.CheckpointHandoffPath = capabilities.CheckpointHandoffPath
 			info.RestoreEnvPath = capabilities.RestoreEnvPath
+			info.CheckpointInputPolicy = capabilities.InputPolicy
 		}
 		runtimes = append(runtimes, info)
 	}

@@ -14,13 +14,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inclusionAI/sandboxd/internal/util"
+	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"golang.org/x/sync/singleflight"
 	"golang.org/x/sys/unix"
 )
 
 // The storage owner reserves immutable artifacts/<UUID> directories and
 // fences their reclamation. Only descriptor bindings live on the node.
-const refFile = "reference.json"
+const refFile = runtimecore.CheckpointDependenciesFile
 
 type checkpointViews struct {
 	roots            checkpointRoots
@@ -59,10 +60,8 @@ type inputs struct {
 }
 
 type binding struct {
-	imageRef
-	Scope    string
-	Origin   string
-	Previous string
+	runtimecore.CheckpointDependencies
+	Image imageRef `json:"binding"`
 }
 
 func validKey(s string) bool {

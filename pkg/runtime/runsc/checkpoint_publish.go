@@ -57,13 +57,10 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 			}
 			defer unix.Close(fd)
 			var marker binding
-			if err := readMember(fd, refFile, &marker); err != nil {
+			if err := c.readBinding(r.rw, &r.rwDev, slot, &marker); err != nil {
 				return err
 			}
-			if marker.Scope != c.namespace {
-				return errors.New("copy source scope changed")
-			}
-			actual := marker.imageRef
+			actual := marker.Image
 			dup, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 			if err != nil {
 				return err

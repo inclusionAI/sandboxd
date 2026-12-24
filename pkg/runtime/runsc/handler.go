@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"time"
 
+	runtimeapi "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/internal/trace"
 	"github.com/inclusionAI/sandboxd/internal/util"
 
@@ -158,7 +159,12 @@ func (r *Handler) SandboxDefaults() runtimecore.SandboxDefaults {
 }
 
 func (r *Handler) CheckpointRestoreCapabilities() runtimecore.CheckpointRestoreCapabilities {
+	policy := runtimeapi.CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_INDEPENDENT
+	if client, ok := r.runsc.(*Client); ok && client.Options.views != nil {
+		policy = runtimeapi.CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_DECLARED_V1
+	}
 	return runtimecore.CheckpointRestoreCapabilities{
+		InputPolicy:           policy,
 		CheckpointHandoffPath: checkpointHandoffPath,
 		RestoreEnvPath:        restoreEnvPath,
 	}

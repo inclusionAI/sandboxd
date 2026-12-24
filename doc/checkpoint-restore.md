@@ -718,19 +718,17 @@ workspaces on private node storage. Omit the single-view pin option.
 
 The execution owner reserves a unique `artifacts/<uuid>` directory and durably
 records its hold before capture. It negotiates this contract with gRPC metadata
-`x-checkpoint-retention: execution-v1`. Restrict access to the daemon socket.
+`x-checkpoint-retention: execution-v2`. Restrict access to the daemon socket.
 This metadata declares a caller capability and does not authenticate the caller.
 The server maps the path to the read view before restore metadata validation.
 During publication, runsc receives read-only copy sources on the destination
 mount, plus a directory descriptor for read-view verification.
 
-The immutable `runsc/reference.json` binds the scope, slot, generation, manifest
-and file identities. Its origin and previous slot tell AgentDX which execution
-input can be released after a successful publication. The original lazy input
-stays protected until execution ends. Pending or ambiguous captures retain
-their reservations. Retry a stopping save on the same node with the same
-reserved path. Preserve the node runtime root through retries and fence a
-lost node before releasing unresolved execution holds.
+The existing runtime inventory advertises `RuntimeInfo.checkpoint_input_policy`. An unspecified policy retains capture files conservatively. An independent capture does not add its output to the live execution's inputs. A handler advertising `DECLARED_V1` requires the external owner's `execution-v2` handshake and a durable declaration. Upgrade both ends together and drain older deployments before switching this contract.
+
+Each managed output carries one immutable `checkpoint-dependencies.json` at its root. Version 1 binds the sandbox ID (`execution`), storage namespace (`scope`, prefixed with `fs:`) and reservation UUID (`output`). The required `retained` and `released` lists name artifacts in that namespace. A running instance can retain the original restore input and the latest output. Only previously held inputs explicitly released by that execution can be retired. Missing, malformed or mismatched evidence never authorizes release. A stopped execution has an empty retained list. The `deferred_reclamation` capability lets a storage owner withdraw a public name while continuing to protect every active reader. The private `binding` member is interpreted only by the handler. It binds generation, manifest digest and publisher-view file identities for later copies.
+
+Keep the reservation and earlier inputs on an ambiguous outcome. Retry a stopping save on the original node and path. Preserve local state until resolution and fence a lost node before releasing any holds.
 
 When a stopping save returns `FailedPrecondition` with `CHECKPOINT_RETRY_RESERVED`, retry with the same sandbox ID and reserved directory. This includes failures synchronizing the complete directory after runsc has stopped. Sandboxd keeps the local deletion guard across restarts, verifies any existing receipt, and retries the configured output barrier before releasing that guard. A timeout or lost response alone does not authorize another capture. Keep the reservation until the outcome is reconciled.
 

@@ -4,14 +4,15 @@
 package runsc
 
 import (
-	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
-	"google.golang.org/grpc/metadata"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/google/uuid"
+	runtimeapi "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/metadata"
 )
 
 func TestRetainedSharedSourceDirectory(t *testing.T) {
@@ -93,11 +94,16 @@ func publishFixture(t *testing.T, c *checkpointViews, id, path, gen string) imag
 func TestExecutionOwnerRequired(t *testing.T) {
 	c := testViews(t)
 	h := Handler{runsc: &Client{Options: Options{views: c}}}
+	require.Equal(t, runtimeapi.CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_DECLARED_V1, h.CheckpointRestoreCapabilities().InputPolicy)
+	require.Equal(t, runtimeapi.CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_INDEPENDENT, (&Handler{runsc: &Client{}}).CheckpointRestoreCapabilities().InputPolicy)
 	dest := artifactPath(c.roots.rw, uuid.NewString())
 	require.NoError(t, os.MkdirAll(dest, 0700))
 	_, err := h.ValidateCaptureOwner(t.Context(), "source", dest, false)
 	require.ErrorContains(t, err, "execution input retention")
-	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("x-checkpoint-retention", "execution-v1"))
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("x-checkpoint-retention", "execution-v2"))
+	legacy := metadata.NewIncomingContext(t.Context(), metadata.Pairs("x-checkpoint-retention", "execution-v1"))
+	_, err = h.ValidateCaptureOwner(legacy, "source", dest, false)
+	require.ErrorContains(t, err, "execution input retention")
 	managed, err := h.ValidateCaptureOwner(ctx, "source", dest, false)
 	require.NoError(t, err)
 	require.True(t, managed)
@@ -134,7 +140,11 @@ func TestStoppedReplyLost(t *testing.T) {
 	require.NoError(t, client.Checkpoint(t.Context(), "stopped", dir, false, false))
 	require.NoError(t, h.CompleteStoppedCheckpoint("stopped", dir))
 	require.NoFileExists(t, c.path("stopped"))
-	require.FileExists(t, filepath.Join(dir, "runsc", refFile))
+	var decl binding
+	require.NoError(t, readRecord(filepath.Join(dir, refFile), &decl))
+	require.NotNil(t, decl.Retained)
+	require.Empty(t, decl.Retained)
+	require.Empty(t, decl.Released)
 }
 
 func writeCompletedFixture(t *testing.T, c *checkpointViews, slot, gen string) {
@@ -145,4 +155,38 @@ func writeCompletedFixture(t *testing.T, c *checkpointViews, slot, gen string) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(gen), 0600))
 	}
 	require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), map[string]any{"generation": gen, "pages_bytes": len(gen), "root": map[string]string{"file": "filestore-0"}}))
+}
+
+func TestArtifactDeclaration(t *testing.T) {
+	c := testViews(t)
+	next := func() string { return artifactPath(c.roots.rw, uuid.NewString()) }
+	g0, g1, g2 := next(), next(), next()
+	publishFixture(t, c, "src", g0, "G0")
+	a, err := prepareAutomaticImage(filepath.Join(g0, checkpointImageName))
+	require.NoError(t, err)
+	defer a.close()
+	require.NoError(t, c.acquire("reader", g0, a))
+	for i, path := range []string{g1, g2} {
+		publishFixture(t, c, "reader", path, []string{"G1", "G2"}[i])
+		var decl struct {
+			Version                  int
+			Execution, Scope, Output string
+			Retained, Released       []string
+			DeferredReclamation      bool `json:"deferred_reclamation"`
+		}
+		require.NoError(t, readRecord(filepath.Join(path, "checkpoint-dependencies.json"), &decl))
+		require.Equal(t, 1, decl.Version)
+		require.Equal(t, "reader", decl.Execution)
+		require.Equal(t, "fs:"+c.namespace, decl.Scope)
+		require.Equal(t, filepath.Base(path), decl.Output)
+		require.True(t, decl.DeferredReclamation)
+		require.ElementsMatch(t, []string{filepath.Base(g0), filepath.Base(path)}, decl.Retained)
+		require.NotNil(t, decl.Released)
+		if i == 0 {
+			require.Empty(t, decl.Released)
+		} else {
+			require.Equal(t, []string{filepath.Base(g1)}, decl.Released)
+		}
+		require.NoFileExists(t, filepath.Join(path, "runsc", "reference.json"))
+	}
 }

@@ -127,7 +127,7 @@ func (r *Handler) ValidateCaptureOwner(ctx context.Context, id, path string, ret
 		return false, nil
 	}
 	versions := metadata.ValueFromIncomingContext(ctx, "x-checkpoint-retention")
-	if len(versions) != 1 || versions[0] != "execution-v1" {
+	if len(versions) != 1 || versions[0] != "execution-v2" {
 		return false, errors.New("dual views require execution input retention")
 	}
 	if err := r.ValidateCheckpointOutput(path); err != nil {
