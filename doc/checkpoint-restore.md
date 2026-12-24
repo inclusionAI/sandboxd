@@ -4,11 +4,9 @@
 
 Start with a checkpoint applies the same [HostPath root and creation policy](runtime.md#hostpath-directory-creation) as a fresh start. Resubmit the original external bind and creation intent. The temporary bind used during setup is private to that attempt. After a worker crash, automatic unmount requires an idle bind with a matching boot ID and unique mount ID. Inspect retained stages on older kernels before cleaning them up. Directory creation cannot recover lost contents or satisfy a runtime's requirement for the original open files. Keep the backing storage available for every dependent checkpoint.
 
-## Experimental runtime image collections
+## DinD image collections
 
-The optional `[plugin.image].management_socket` exposes immutable OCI image preparation to a trusted node runtime adapter over a private Unix socket (0700 parent, 0600 socket). It is never mounted into a sandbox. The adapter exports ROFS through an operator-owned read-only collection and registers its checked metadata with inner containerd; Docker lower content remains outside the writable checkpoint. Arbitrary sandbox host-path access is not authorized by this API.
-
-When enabled, managed preparation, ordinary rootfs use and image mounts share OCI reference counting: deleting one rootfs cannot stop a ROFS daemon still held by another consumer. The private `/oci_mount` request requires an explicit 32-hex `owner` collection ID; anonymous service-lifetime acquires are rejected. Repeated preparation of one immutable reference for one collection is idempotent. The last collection release removes only the management acquire, preserving ordinary rootfs users. Deploy the matching runtime broker together with this Sandboxd version; older brokers that omit ownership fail before mounting. With the management socket unset, the ordinary image-service path is unchanged.
+DinD collections share the in-process image service with ordinary rootfs and volume consumers. Each collection owns one acquire per immutable reference. Releasing one collection preserves other collection and rootfs owners.
 
 Image acquire/release serializes per reference; unrelated images do not hold a global lock across Registry or mount I/O. A waiting caller may cancel without dropping another owner's reference. Bootstrap, daemon launch and readiness share the acquire's bounded context (at most the existing 60-second preparation limit). On cancellation or timeout, preparation is joined and any launched daemon is rolled back before failure returns; a late bootstrap cannot create an unowned mount. Cleanup may extend beyond the preparation budget and cleanup errors are retained. A canceled leader does not publish a lease; live followers may retry after its rollback. Closing the management service cancels and joins its handlers before releasing service-owned leases. Snapshot durability barriers and fsync behavior are unchanged.
 
@@ -619,25 +617,7 @@ The Firecracker completion log keeps `layout`, `flush`, `pause`, `snapshot`, `ov
 
 When profiling nested PVM, keep the VMM and its vCPU threads outside ptrace. Following sandboxd forks can otherwise perturb guest startup even with a narrow displayed syscall filter. For example, `strace -f -b execve` follows sandboxd threads but detaches children when they execute another program; verify the running Firecracker process reports `TracerPid: 0`. Record outer block-I/O limits as well as CPU/memory limits. Separate virtual disks or ext4/XFS filesystems can still share one capped backing device. Memory-backed checkpoint controls are diagnostics and do not replace persistent-storage or restore qualification.
 
-## Managed Docker runtime collections (opt-in local preview)
-
-An operator may configure `[plugin.managed_runtime]` with an absolute private
-`root`, and named `[plugin.managed_runtime.profiles.<name>]` profiles. Each
-profile specifies a digest-pinned tool `image`, `registry`, `repository_prefix`,
-`registry_auth_file`, `registry_insecure`, `bootstrap_root`, `buildkit_endpoint`, `provider_url`,
-`allowed_tenants` and the private upper's `writable_mb` quota. It is disabled
-without an explicit profile. ADX supplies the trusted `adx.tenant_id` label;
-unlisted tenants are rejected before node state is created. Clients select only
-`extra_config.managedRuntimeProfile` and cannot replace reserved mounts, labels
-or file-backed upper configuration.
-
-The optional `source_registry_auth_files` table maps an exact source Registry authority to an absolute credential file path. Sandboxd selects the publication authority from `registry_auth_file` and each explicitly configured source authority from its assigned file. Use separate pull-only credentials scoped by the source Registry to the repositories needed by this profile. New collections read the current files when generating the Buildx client configuration. Rotation applies to new collections. Restores create a new collection with the current credentials.
-
-For both source and publishing registries, Sandboxd looks up the exact Buildx login key in the credential file. The key is the configured hostname including any port. Docker Hub uses `https://index.docker.io/v1/` for all three supported authorities (`docker.io`, `index.docker.io` and `registry-1.docker.io`). Only an absent exact key triggers lookup of normalized legacy entries. Sandboxd writes the selected credential under the Buildx key and rejects duplicate authorities that map to the same key. Selected `auth` values must use Docker's standard Base64-encoded `username:password` format. An empty or invalid exact entry fails admission before a new collection is created, even when a legacy login is available.
-
-The total writable quota must cover `writable_mb` plus `minimum_root_mb` (4096 MiB when omitted or zero). For the example 4096 MiB upper, the platform advertises an 8192 MiB minimum through ADXlet node resource labels. The SDK reserves this floor and restricts placement before creating an environment; explicit undersized requests or limits fail early. Sandboxd independently rejects a smaller total quota before creating any collection state, leaving a usable root layer rather than accepting a one-MiB remainder. Regenerate node metadata from the same profile when changing geometry.
-
-### On-demand Docker image access
+## On-demand Docker image access
 
 For user-selected runsc images, enable image access on the node with
 an explicit list of trusted ADX tenants. The registry is optional and
@@ -649,7 +629,7 @@ allowed_tenants = ["trusted"]
 registry = "registry.example.com"
 ```
 
-Pass `extra_config={"dind": true, "dockerStorageMB": 49152}` in the sandboxd Start request. The standalone DinD mode requires a positive integer in MiB for the Docker writable layer. Supply the same value on restore. The checkpoint profile binds this size to the saved layout.
+Pass `extra_config={"dind": true, "dockerStorageMB": 49152}` in the sandboxd Start request. The standalone DinD mode requires a positive integer in MiB for the Docker writable layer. Supply the same value on restore. The checkpoint layout binds this size to the saved layout.
 
 The Start request's `writable_layer_limit_bytes` includes the root filesystem and all file-backed mounts. For example, a 56 GiB hard limit with `dockerStorageMB=49152` and no other file-backed mounts leaves 8 GiB for the root filesystem. Scheduling and overcommit policy are handled separately.
 
@@ -658,18 +638,13 @@ This preserves the requested rootfs and adds a read-only bind at
 The generated `/etc/hosts` maps `sandboxd.akernel.internal` to the bridge.
 If you supply your own hosts file, include the mapping yourself. The
 private hosts file survives restore, so keep the same bridge address.
-The guest starts Docker once. Sandboxd provisions a separate anonymous filestore at `/var/lib/akernel-image-snapshots`. Leave this path free of user mounts, including explicit `fileBackedTmpfsMounts`. Follow the [managed file-backed tmpfs](#managed-file-backed-tmpfs) requirements for reflink checkpoints and restore. Collection state uses `<rootDir>/dind` unless a managed runtime root is configured.
+The guest starts Docker once. Sandboxd provisions a separate anonymous filestore at `/var/lib/akernel-image-snapshots`. Leave this path free of user mounts, including explicit `fileBackedTmpfsMounts`. The Docker filestore requires reflink checkpoint artifacts even when the node defaults to `checkpoint_mode = "full"`. Put the filestore and checkpoint output on the same reflink-capable filesystem and verify `cp --reflink=always` between the actual directories. Follow the [managed file-backed tmpfs](#managed-file-backed-tmpfs) requirements for restore. Collection state uses `<rootDir>/dind` unless an absolute, private `[plugin.dind].root` is configured.
 
-Optionally set `[plugin.dind].tools_dir` to an immutable node directory such as `/opt/akernel/dind`, separate from the managed runtime root. Sandboxd mounts it read-only at `/__dind` and verifies the output of `sha256sum akernel-image-bridge start-docker containerd.toml daemon.json > SHA256SUMS` before creation and restore. Restore requires the same path and identical files. Keep the matching node image available until all its checkpoints expire. Leaving `tools_dir` unset uses guest-supplied tools. Checkpoints created without the Docker quota in the profile need their original node version.
+Optionally set `[plugin.dind].tools_dir` to an immutable node directory such as `/opt/akernel/dind`, separate from the DinD state root. Sandboxd mounts it read-only at `/__dind` and verifies the output of `sha256sum akernel-image-bridge start-docker containerd.toml daemon.json > SHA256SUMS` before creation and restore. Restore requires the same path and identical files. Keep the matching node image available until all its checkpoints expire. Leaving `tools_dir` unset uses guest-supplied tools.
 
-The existing managed tool profiles can still set `dind = true` to use
-their pinned image and writable storage. The two request modes are
-mutually exclusive. Enable either mode only for tenants trusted to pull any image accessible
-to the node's Image Manager. Registry credentials, transport and proxy
-settings come from sandboxd. The collection token identifies the sandbox
-and scopes its mounts. It grants no separate per-repository policy.
+Authorize only tenants trusted to pull any image available to the node image manager. Its credentials and Registry transport stay on the node. The guest token authorizes pulls for a single live collection. With no allowed tenants the daemon leaves the guest listener and trusted endpoint disabled. It still reconciles existing collections and references under the configured root.
 
-Set `pull_timeout = "30m"` under `[plugin.dind]` or in the managed DinD profile to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
+Set `pull_timeout = "30m"` under `[plugin.dind]` to allow longer cold pulls. The default is `"10m"`. Use a positive duration with a unit. Each registry metadata request and each snapshot preparation gets its own deadline. Earlier client deadlines and Nydus bootstrap and mount limits still apply. Changing this setting preserves checkpoint compatibility.
 
 For private tags, a confirmed missing Nydus sibling allows OCI and can trigger asynchronous conversion. Other probe failures (including registry timeouts) fail the pull by default. Set `oci_fallback_on_nydus_error = true` in the same section to allow a full OCI download on probe failure while the request is still active. Cancellation and pull deadlines stop backend selection even with this option enabled. A retry can probe Nydus again. Once a backend is recorded for binding, retries and recovery keep that choice.
 
@@ -682,29 +657,35 @@ not restrict the registries reachable through this service.
 
 Only tags on the configured private registry qualify for Nydus sibling
 lookup. Use immutable tags and trusted conversion outputs. The first
-pull can use the original OCI digest while conversion runs. Other registries use OCI. For digest pulls in the configured private registry, an explicit [trusted repository list](oci-cache.md#optional-asynchronous-nydus-conversion) enables OCI Referrers discovery. Older checkpoints and unlisted repositories keep the OCI default.
+pull can use the original OCI digest while conversion runs. Other registries use OCI. For digest pulls in the configured private registry, an explicit [trusted repository list](oci-cache.md#optional-asynchronous-nydus-conversion) enables OCI Referrers discovery. Unlisted repositories keep the OCI default.
 
 ### Checkpoint and restore of extra images
 
-Finish Docker pulls before checkpointing. Sandboxd takes the collection lock through runtime capture so a new image cannot appear between metadata export and the guest snapshot. It writes `extra_images.json` beside the runsc artifacts, including for an empty collection. The file records the tenant and profile fingerprint plus each registered chain ID and OCI source digest. Mounted images also include their selected backend digest. The outer sandbox rootfs follows the existing rootfs contract. Treat the entire checkpoint as trusted private state.
+Finish Docker pulls before checkpointing. Sandboxd takes the collection lock through runtime capture so a new image cannot appear between metadata export and the guest snapshot. It writes `extra_images.json` beside the runsc artifacts, including for an empty collection. The file records the tenant and DinD layout fingerprint plus each registered chain ID and OCI source digest. Mounted images also include their selected backend digest. The outer sandbox rootfs follows the existing rootfs contract. Treat the entire checkpoint as trusted private state.
 
 When containerd reuses a layer prefix it can skip Prepare for an entire image. Restore registers that source without taking a mount reference. The first use prepares it on demand. For an eligible private image the saved tag allows the usual Nydus probe, which checks the source digest before selecting a sibling. If the tag moved or was deleted, the original source digest is used. Registry failures still follow the configured fallback policy.
 
 For an interrupted bind, the checkpoint records the pinned backend only if the export is mounted. Otherwise it keeps the source and the conversion tag or digest lookup flag for retry. An unprepared digest is checked against the restoring node’s current list of trusted repositories. Pending state stays local to the node.
 
-Each restore checks current tenant access and profile compatibility. After restore admission, ID reservation and target validation, sandboxd creates a fresh collection and binds the saved backends at their original chain paths before resuming runsc. Missing metadata or an unavailable backend fails restore. No tag lookup, conversion or OCI fallback is attempted for saved mounts. Docker and the snapshotter read the new collection credentials from the read-only mount. Do not start Docker again. Checkpoints with version 1 of `extra_images.json` remain readable. Older `managed-runtime.json` checkpoints require the original version and node state because they refer to node-local collections. Recovery and capture reject legacy `plan.json` collections. Drain old managed sandboxes and checkpoints before upgrading.
+Each restore checks current tenant access and DinD layout compatibility. After restore admission, ID reservation and target validation, sandboxd creates a fresh collection and binds the saved backends at their original chain paths before resuming runsc. Missing metadata or an unavailable backend fails restore. No tag lookup, conversion or OCI fallback is attempted for saved mounts. Docker and the snapshotter read the new collection credentials from the read-only mount. Do not start Docker again. Sandboxd reads and writes only version 2 of `extra_images.json`. It checks the tenant and layout digest, including the tools bundle, registry transport and Docker quota. Missing or unsupported versions, including version 1, fail restore before allocating a collection. Discard obsolete checkpoints and create new ones using this format.
 
 For another node, transfer the complete checkpoint, including filestores. Use compatible runsc, the same outer image, file-backed mount geometry and bridge address, and a filesystem supporting the selected restore mode. The destination must be able to pull all saved digests. Keep the registry artifacts available for the lifetime of the checkpoint. No source collection, hard link, local image cache or Image Manager database needs to be copied.
 
-Live sandboxes and in-flight starts hold local owner links. Deleting the last owner allows collection GC even while a checkpoint exists. Other owners keep shared backends alive. Cleanup does not delete registry artifacts. Process restarts reconcile live collections from `mount_records.db` even when new pulls are disabled. Pod replacement resets the local collection directories along with node state.
+Sandboxd persists each attempt’s collection and owner in its internal sandbox metadata and verifies the hard link against the collection record on restart, checkpoint and deletion. Caller labels carry no ownership authority. Live sandboxes and in-flight starts hold local owner links. Deleting the last owner allows collection GC even while a checkpoint exists. Other owners keep shared backends alive. Cleanup does not delete registry artifacts. Process restarts reconcile live collections from `mount_records.db` even when new pulls are disabled. Pod replacement resets the local collection directories along with node state.
 
-Managed Compose pulls published digests with Docker through the same bridge. Build profiles restrict these requests to the session repository prefix. Their private broker supports `/describe` for build metadata only. The client-managed SDK image plan is separate.
+The node pins transport for the configured private registry authority, including its port. Set `registry_insecure = true` for HTTP. The default is HTTPS for the configured registry. Unconfigured authorities retain normal image-manager transport behavior. A guest cannot override the transport.
 
-The private Registry may use standard scoped Bearer tokens with separate build-publisher and node pull-only accounts. Shared profile accounts are not a production tenant boundary.
+### Upgrade from managed runtime profiles
 
-The node-private Registry metadata endpoint uses the image manager's own keychain and standard Registry Bearer challenge/refresh client. Runtime brokers receive bounded digest-verified metadata bytes, not Registry credentials, and retain their collection prefix authorization check before requesting metadata. Operators should separate the build publisher account from the node's pull-only account. Registry tokens are short-lived access credentials; neither their expiry nor a refreshed token replaces the snapshot's immutable image dependency or collection retention contract.
+Drain live DinD and named-profile attempts using the original daemon and state directory. A previous `[plugin.managed_runtime].root` also held native DinD collections. Keep the path explicit as `[plugin.dind].root` when reusing that disk. The default is `<rootDir>/dind`.
 
-Managed profile Registry transport is operator-owned and keyed by the complete Registry authority (including port). `registry_insecure = true` selects HTTP consistently for metadata, Nydus detection/bootstrap acquisition, the actual ROFS backend and OCI fallback. Explicit `false` selects HTTPS even for private-IP/loopback authorities; it cannot be downgraded by a caller's insecure hint or the registry library's automatic HTTP fallback. Both choices are enforced at the shared client transport boundary, including lazy content reads and proxy-to-origin retries. The shared image client receives this policy at startup; guest API requests cannot change it. Profiles sharing an authority must agree on transport. Unconfigured registries retain existing behavior, including the registry library's HTTPS default for ordinary hostnames and its historical private-IP/loopback handling. A successful literal-IP smoke therefore does not qualify hostname transport; `make managed-registry-test` exercises a non-loopback hostname through a real local Registry, management Unix API, layer extraction and kernel mount in a private mount namespace. The normal storage CI job runs this regression. A profile/transport change still requires final-candidate managed checkpoint/source-deletion/restore qualification.
+A pending hard link protects the collection during preparation and runsc launch. After launch, sandboxd commits filesystem references, links the owner and publishes the collection ID in private sandbox metadata. If runtime rollback fails, sandboxd retains these references for Delete. XPU keeps its existing pre-launch device lease and pending marker.
+
+On a same-Pod restart, sandboxd reconciles pending links before loading sandbox bundles and restoring resources. An unpublished attempt without an OCI spec or runsc state can release its pins. If runsc already wrote the spec, the exact collection bind identifies the attempt. Sandboxd can then restore its private identity for Delete and read allocated resources from the spec. Conflicting references and unrecognized bundles require operator inspection.
+
+On a confirmed Pod replacement, once no mounts remain, sandboxd clears its managed local DinD subdirectories along with node state regardless of old record versions, hard-link counts or persisted sandbox metadata, leaving unrelated files in a custom root intact. Within the same Pod, old records require the original daemon and recovery continues to enforce owner, pending, runtime-state and metadata verification. Unknown Pod identity, unsafe paths, a reboot fence inside a reset directory or active mounts prevent automatic removal of existing DinD state.
+
+Remove `[plugin.managed_runtime]` and `[plugin.image].management_socket`. Install a guest image with Docker and the compatible image bridge, or provide the verified tools bundle. Replace each `managedRuntimeProfile` request with a caller-selected runsc rootfs, explicit `dind` and `dockerStorageMB`, including on restore. Clients own build and Compose behavior and their credentials. Version 2 native checkpoints are independent of the original collection root after capture. Keep the same tools, quota, bridge address and digest-pinned image dependencies for restore.
 
 ## Initial process identity
 

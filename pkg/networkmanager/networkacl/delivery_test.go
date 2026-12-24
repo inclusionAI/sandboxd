@@ -5,6 +5,7 @@ package networkacl
 
 import (
 	"net"
+	"strings"
 	"testing"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
@@ -97,8 +98,8 @@ func TestDeliverySchema(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, empty.RequiresProxy())
 	require.False(t, empty.Empty())
-	_, err = New(Config{Backend: aclBackendIPTables, BridgeIP: net.IPv4(10, 0, 0, 1), SelectiveEgressPort: 18080})
-	require.ErrorContains(t, err, "requires bpfnat")
+	_, err = New(Config{Backend: aclBackendIPTables, DisableProxy: true, BridgeIP: net.IPv4(10, 0, 0, 1), SelectiveEgressPort: 18080})
+	require.ErrorContains(t, err, "DNS proxy")
 }
 
 func TestSelectiveTCPPolicyDelta(t *testing.T) {
@@ -138,4 +139,27 @@ func TestSelectiveTCPPolicyDelta(t *testing.T) {
 	old.tcpNames = &tcpNames{count: maxDerivedDomainGrants}
 	old.tcpNames.observe([]persistedDomainGrant{{Question: "last.test", IP: ip.String()}})
 	check(entry(other), false)
+}
+
+func TestDeliveryClassifiesOnlyNewSYN(t *testing.T) {
+	rules := deliveryRules(net.ParseIP("10.88.0.2"), persistedEntry{Policy: Policy{Traffic: &TrafficPolicy{}}})
+	var read, syn, fresh, writes int
+	for i, rule := range rules {
+		line := strings.Join(rule, " ")
+		switch {
+		case strings.Contains(line, "-m connmark"):
+			read = i
+		case strings.Contains(line, "! --syn -j RETURN"):
+			syn = i
+		case strings.Contains(line, "! --ctstate NEW -j RETURN"):
+			fresh = i
+		case strings.Contains(line, "-j CONNMARK"):
+			require.Positive(t, read)
+			require.Less(t, read, syn)
+			require.Less(t, syn, fresh)
+			require.Less(t, fresh, i)
+			writes++
+		}
+	}
+	require.Equal(t, 2, writes)
 }

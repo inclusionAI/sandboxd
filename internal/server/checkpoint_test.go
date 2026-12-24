@@ -19,11 +19,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
@@ -415,4 +418,47 @@ func TestStartSandboxRuntimeRejectsUnsupportedRestore(t *testing.T) {
 		CheckpointDir: "/checkpoints/one",
 	})
 	assert.Equal(t, codes.Unimplemented, status.Code(err))
+}
+
+func TestCheckpointTimeoutIncludesDinDOwnerPin(t *testing.T) {
+	handler := newCheckpointTestHandler()
+	h := newTestService(t, map[string]svc.Handler{"runsc": handler})
+	id := "sbox-locked-checkpoint"
+	storeRunningSandbox(t, h, id, "runsc")
+	sb, err := h.sandboxManager.Get(id)
+	require.NoError(t, err)
+	record := testDinDRecord(strings.Repeat("b", 32), id)
+	root := h.config.DinDStateRoot()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "records"), 0700))
+	require.NoError(t, writePrivateJSON(filepath.Join(root, "records", record.CollectionID+".json"), record, 0600))
+	require.NoError(t, h.dindLeases().Create(record.CollectionID))
+	release, err := h.claimDinDSandbox(t.Context(), &record)
+	require.NoError(t, err)
+	defer release()
+	sb.Metadata.DindCollectionID = record.CollectionID
+	h.imageMod, err = imagemanager.NewModule(imagemanager.Config{Root: t.TempDir(), DisableCgroup: true, ManagedPulls: true, OSSTemplate: "../../configs/oss.json", NydusTemplate: "../../configs/registry.json", OSSAuthsPath: "../../configs/oss_auths.json", RegistryAuthsPath: "../../configs/registry_auths.json"})
+	require.NoError(t, err)
+	defer h.imageMod.Stop()
+	reader, err := h.dindLeases().ReadLock(t.Context(), record.CollectionID)
+	require.NoError(t, err)
+	releaseReader := make(chan struct{})
+	unlocked := make(chan struct{})
+	go func() {
+		select {
+		case <-time.After(1800 * time.Millisecond):
+		case <-releaseReader:
+		}
+		_ = reader.Close()
+		close(unlocked)
+	}()
+	defer func() { close(releaseReader); <-unlocked }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	started := time.Now()
+	_, err = h.Checkpoint(ctx, &runtime.CheckpointRequest{ID: id, CheckpointDir: dir, TimeoutSeconds: 1})
+	t.Logf("checkpoint returned %s after %s, runtime calls %d", status.Code(err), time.Since(started), len(handler.checkpoints))
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.Empty(t, handler.checkpoints)
+	require.NoDirExists(t, dir)
 }

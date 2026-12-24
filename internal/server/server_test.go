@@ -1234,7 +1234,7 @@ func TestFailedXPUStartRetainsBundleForDeleteRetry(t *testing.T) {
 	require.NoError(t, os.WriteFile(spec, []byte(`{"linux":{},"annotations":{"sandbox.akernel.dev/xpu-allocation":"retained"}}`), 0600))
 
 	s.beginACLStart(id)
-	require.ErrorContains(t, s.rollbackXPUStart(id, metadata, sandbox.OccupiedResource{}), "runtime still live")
+	require.ErrorContains(t, s.rollbackXPUStart(id, metadata, sandbox.OccupiedResource{}, nil), "runtime still live")
 	require.FileExists(t, spec, "the persisted lease must survive an incomplete rollback")
 	_, err = s.sandboxManager.Get(id)
 	require.NoError(t, err, "normal deletion must be able to find the failed start")

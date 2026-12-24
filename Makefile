@@ -248,11 +248,11 @@ networkacl-test: bpfnat-test-image ## run privileged network ACL dataplane tests
 		--sysctl net.ipv6.conf.default.disable_ipv6=0 \
 		--sysctl net.ipv6.conf.all.forwarding=1 \
 		-v "$(ROOTDIR):/workspace:ro" \
-		$(BPF_TEST_IMAGE) networkacl-test-local
+		$(BPF_TEST_IMAGE) make networkacl-test-local
 
 networkacl-test-local:
 	$(GO) test -count=1 -v -tags networkacl_integration ./pkg/networkmanager/networkacl
-	$(GO) test -count=1 -v -tags networkacl_integration -run '^TestIntegrationACLRecovery' ./internal/server
+	$(GO) test -count=1 -v -tags networkacl_integration -run '^TestIntegration(ACLRecovery|DinDStartFilesystemOwnership|DinDInterruptedStart)' ./internal/server
 
 tidy: ## ensure go.mod/go.sum are up-to-date
 	@GOFLAGS= $(GO) mod tidy

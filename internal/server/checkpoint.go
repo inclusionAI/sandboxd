@@ -64,6 +64,12 @@ func (h *sandboxService) Checkpoint(
 		)
 	}
 
+	checkpointCtx, cancel := context.WithTimeout(
+		ctx,
+		time.Duration(request.TimeoutSeconds)*time.Second,
+	)
+	defer cancel()
+
 	sandbox, err := h.sandboxManager.Get(request.ID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
@@ -96,22 +102,20 @@ func (h *sandboxService) Checkpoint(
 	}
 	defer h.finishCheckpoint(request.ID)
 
-	checkpointCtx, cancel := context.WithTimeout(
-		ctx,
-		time.Duration(request.TimeoutSeconds)*time.Second,
-	)
-	defer cancel()
 	unlock, err := h.captureDeleteLocks.Acquire(checkpointCtx, request.ID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
 	defer unlock()
 	current, err := h.sandboxManager.Get(request.ID)
-	if err != nil || current.Generation() != sandbox.Generation() || current.Metadata.RuntimeHandler != sandbox.Metadata.RuntimeHandler ||
+	if err != nil || current.Generation() != sandbox.Generation() || current.Metadata == nil || current.Metadata.RuntimeHandler != sandbox.Metadata.RuntimeHandler ||
 		current.Status == nil {
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "checkpoint source %s changed or stopped", request.ID)
 	}
 	sandbox = current
+	if _, err := h.dindOwnerPin(checkpointCtx, request.ID, sandbox.Metadata); err != nil {
+		return nil, errord.ToGRPC(err)
+	}
 	publisher, _ := handler.(svc.CheckpointRecovery)
 	var retry bool
 	if publisher != nil {
@@ -159,10 +163,10 @@ func (h *sandboxService) Checkpoint(
 			resources = sandbox.Status.Get().Resources
 		}
 	}
-	release, err := h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.Labels[managedCollectionLabel], directory.path)
+	release, err := h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.GetDindCollectionID(), directory.path)
 	if err != nil {
 		cleanupErr := directory.cleanup()
-		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare managed runtime checkpoint: %w", err), cleanupErr))
+		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare DinD checkpoint: %w", err), cleanupErr))
 	}
 	var syncDuration time.Duration
 	syncOutput := func(ctx context.Context, path string) error {

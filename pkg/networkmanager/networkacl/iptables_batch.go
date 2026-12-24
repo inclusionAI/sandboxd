@@ -80,11 +80,15 @@ func (r *rulesBatch) hooks(op string, hooks []iptablesHook) {
 var restoreToken = regexp.MustCompile(`^[a-zA-Z0-9_./:!,+@%=-]+$`)
 
 func (c filterCommands) commit(r rulesBatch) error {
+	return c.commitTable(filterTable, r)
+}
+
+func (c filterCommands) commitTable(table string, r rulesBatch) error {
 	if len(r) == 0 {
 		return nil
 	}
 	var input strings.Builder
-	input.WriteString("*filter\n")
+	input.WriteString("*" + table + "\n")
 	for _, rule := range r {
 		for _, arg := range rule {
 			if !restoreToken.MatchString(arg) {
@@ -169,6 +173,9 @@ func (b *iptablesBackend) createBatch(ip net.IP, entry persistedEntry) error {
 	if err := b.stageDomainGrants(entry); err != nil {
 		return err
 	}
+	if err := b.syncDelivery(ip, persistedEntry{}, entry); err != nil {
+		return err
+	}
 	if err := b.deleteConntrack(ip); err != nil {
 		return err
 	}
@@ -217,6 +224,9 @@ func (b *iptablesBackend) cleanupBatch(ip net.IP, entry persistedEntry) error {
 	setDispatcher(&barrier, se, dropBarrierChain, false)
 	setDispatcher(&barrier, si, dropBarrierChain, false)
 	if err := b.batch.v4.commit(barrier); err != nil {
+		return err
+	}
+	if err := b.syncDelivery(ip, entry, persistedEntry{}); err != nil {
 		return err
 	}
 	if err := b.deleteConntrack(ip); err != nil {

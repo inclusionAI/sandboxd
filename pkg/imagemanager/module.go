@@ -39,12 +39,12 @@ import (
 
 // Config corresponds to the [plugin.image] sandboxd configuration section.
 type Config struct {
-	ManagedPulls      bool
-	Conversion        conversion.Config
-	RegistrySchemes   map[string]string // Trusted exact-authority policy derived from managed profiles.
-	ManagementSocket  string            // Optional private Unix API for trusted runtime image preparation.
-	OCIZeroRefTTL     string            // Empty uses 30m; zero disables OCI TTL GC only.
-	ChunkDBSize       string            // ChunkDB map capacity; empty uses the distill-fs default.
+	ManagedPulls    bool
+	Conversion      conversion.Config
+	RegistrySchemes map[string]string // Trusted exact-authority policy for the configured DinD registry.
+
+	OCIZeroRefTTL     string // Empty uses 30m; zero disables OCI TTL GC only.
+	ChunkDBSize       string // ChunkDB map capacity; empty uses the distill-fs default.
 	Root              string
 	DistillFsBin      string
 	OSSTemplate       string
@@ -66,7 +66,6 @@ type Config struct {
 //	... use svc ...
 //	mod.Stop()
 type Module struct {
-	cfg        Config
 	mgr        distillfs.Manager
 	ociMgr     *oci.Manager
 	worker     *api.HttpWorker
@@ -159,24 +158,11 @@ func NewModule(cfg Config) (*Module, error) {
 		return nil, fmt.Errorf("imagemanager: http worker: %w", err)
 	}
 
-	var shared api.Service = worker
-	if cfg.ManagementSocket != "" || cfg.ManagedPulls {
-		shared = api.NewSharedOCIService(worker)
-	}
-	m := &Module{registry: sharedRegistryClient, cfg: cfg, mgr: mgr, ociMgr: ociMgr, worker: worker, service: shared}
+	m := &Module{registry: sharedRegistryClient, mgr: mgr, ociMgr: ociMgr, worker: worker, service: worker}
 	if cfg.ManagedPulls {
+		m.service = api.NewSharedOCIService(worker)
 		m.metadata, _ = lru.New[string, registryJSON](128)
-	}
-	if cfg.ManagementSocket != "" {
-		management, err := api.ListenManagement(cfg.ManagementSocket, shared, sharedRegistryClient)
-		if err != nil {
-			worker.Close()
-			ociMgr.Close()
-			return nil, fmt.Errorf("image management socket: %w", err)
-		}
-		m.management = management
-	} else if cfg.ManagedPulls {
-		m.management = api.NewManagement(shared)
+		m.management = api.NewManagement(m.service)
 	}
 	initialized = true
 	m.healthy.Store(true)
@@ -210,7 +196,7 @@ func (m *Module) ReleaseManagedImages(ctx context.Context, owner string) error {
 	if m.management == nil {
 		return fmt.Errorf("managed image service unavailable")
 	}
-	if err := m.management.ReleaseOwner(ctx, owner); err != nil || !m.cfg.ManagedPulls {
+	if err := m.management.ReleaseOwner(ctx, owner); err != nil {
 		return err
 	}
 	return m.worker.DropDinD(owner)

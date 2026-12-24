@@ -15,6 +15,7 @@
 package networkacl
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/inclusionAI/sandboxd/pkg/errord"
@@ -95,7 +96,11 @@ func (m *Manager) removeEntry(id string, entry persistedEntry) error {
 		}
 		m.mu.Unlock()
 	}
-	if err := m.cleanupKernel(entry); err != nil {
+	var controlErr error
+	if m.controlBridge != 0 {
+		controlErr = wrapOptionalError("remove bridge control source", controlSource(entry.IP, true))
+	}
+	if err := errors.Join(controlErr, m.cleanupKernel(entry)); err != nil {
 		return fmt.Errorf("clean network ACL for %s: %w", id, err)
 	}
 	if err := m.persistEntry(id, nil); err != nil {

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -63,6 +64,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type SandboxService interface {
@@ -120,8 +122,8 @@ type sandboxService struct {
 	checkpointMu                      sync.Mutex
 	checkpointing                     map[string]string
 	stopGuestPull                     func()
-	managedGCCancel                   chan struct{}
-	managedGCWait                     sync.WaitGroup
+	cleanupCancel                     chan struct{}
+	cleanupWait                       sync.WaitGroup
 	restoreAdmissionMu                sync.Mutex
 	restoreAdmissionSlots             chan struct{}
 	firecrackerCheckpointMemorySlotMu sync.Mutex
@@ -279,7 +281,7 @@ func (h *sandboxService) startSandboxRuntime(
 // rollbackXPUStart confirms runtime deletion before its caller releases
 // the device and other owners. Failed deletion keeps the persisted sandbox
 // available to normal deletion and restart recovery.
-func (h *sandboxService) rollbackXPUStart(id string, meta *runtime.SandboxMetadata, resource sandbox.OccupiedResource) error {
+func (h *sandboxService) rollbackXPUStart(id string, meta *runtime.SandboxMetadata, resource sandbox.OccupiedResource, collection *dindRecord) error {
 	handler, ok := h.serviceHandler.Get(meta.RuntimeHandler)
 	var err error
 	if !ok {
@@ -297,7 +299,10 @@ func (h *sandboxService) rollbackXPUStart(id string, meta *runtime.SandboxMetada
 		err = h.xpuMgr.Retire(id)
 	}
 	if err != nil && !errors.Is(err, errord.ErrNotFound) {
-		return errors.Join(err, h.sandboxManager.TrackPersistedSandbox(id))
+		if collection == nil {
+			return errors.Join(err, h.sandboxManager.TrackPersistedSandbox(id))
+		}
+		return errors.Join(err, h.retainDinDStart(meta, collection))
 	}
 	h.sandboxManager.CleanSandboxRoot(id)
 	return nil
@@ -329,6 +334,10 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		return errord.ToGRPC(err)
 	}
 
+	ownerPath, err := h.dindOwnerPin(ctx, sandboxID, c.Metadata)
+	if err != nil {
+		return fmt.Errorf("verify DinD sandbox ownership: %w", err)
+	}
 	if h.checkRuntime(c.Metadata.RuntimeHandler) != nil {
 		return errord.ToGRPC(errord.ErrNotImplemented)
 	}
@@ -398,8 +407,8 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		return err
 	}
 
-	if err := h.releaseManagedSandbox(sandboxID, c.Metadata.Labels[managedOwnerLabel]); err != nil {
-		return fmt.Errorf("release managed sandbox ownership: %w", err)
+	if err := h.releaseDinDOwner(ctx, c.Metadata.GetDindCollectionID(), ownerPath); err != nil {
+		return fmt.Errorf("release DinD sandbox ownership: %w", err)
 	}
 	// Retire a failed start's ACL owner before releasing the ID for reuse.
 	// The ACL recovery read lock above already protects this retirement.
@@ -643,7 +652,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 			runtimes = append(runtimes, info)
 			continue
 		}
-		info.SelectiveEgressV1 = runtimeClass == config.RuntimeNameRunsc && !h.runscACLRecoveryPending.Load() && h.aclMgr.SelectiveReady()
+		info.SelectiveEgressV1 = h.checkSelectiveEgress(runtimeClass) == nil
 		if _, ok := handler.(svc.CheckpointHandler); ok {
 			info.SupportsCheckpointRestore = true
 		}
@@ -663,8 +672,8 @@ func (h *sandboxService) ListAvailableRuntimes(
 
 func (h *sandboxService) Run() error {
 	logrus.Infof("sandbox service run at %s", h.config.RootDir)
-	if err := h.recoverManagedCollections(context.Background()); err != nil {
-		return fmt.Errorf("recover managed image leases: %w", err)
+	if err := h.recoverDinDCollections(context.Background()); err != nil {
+		return fmt.Errorf("recover DinD image leases: %w", err)
 	}
 	for {
 		if err := h.imageMod.ReconcileRecoveredDaemons(); err != nil {
@@ -690,9 +699,9 @@ func (h *sandboxService) Shutdown() {
 	if h.stopGuestPull != nil {
 		h.stopGuestPull()
 	}
-	if h.managedGCCancel != nil {
-		close(h.managedGCCancel)
-		h.managedGCWait.Wait()
+	if h.cleanupCancel != nil {
+		close(h.cleanupCancel)
+		h.cleanupWait.Wait()
 	}
 	logrus.Info("sandbox service shutting down: cleaning up sandboxes")
 
@@ -804,6 +813,9 @@ func decodeNodeConfig(data []byte, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
+	if tree.Has("plugin.managed_runtime") || tree.Has("plugin.image.management_socket") {
+		return errors.New("managed_runtime and image.management_socket have been removed; migrate to [plugin.dind]")
+	}
 	if err := tree.Unmarshal(cfg); err != nil {
 		return err
 	}
@@ -870,11 +882,15 @@ func resetStateIfPodChanged(storeDir, rootDir, imageManagerRoot, collectionRoot 
 		return fmt.Errorf("get hostname: %w", err)
 	}
 	stampPath := filepath.Join(storeDir, ".pod_host")
-	if stored, err := os.ReadFile(stampPath); err == nil && string(stored) == current {
+	stored, err := os.ReadFile(stampPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read Pod identity: %w", err)
+	}
+	if string(stored) == current {
 		return nil
 	}
 
-	if err := resetImageCollections(collectionRoot); err != nil {
+	if err := resetImageCollections(collectionRoot, filepath.Join(rootDir, "containers"), len(validation.IsDNS1123Subdomain(string(stored))) == 0); err != nil {
 		return err
 	}
 	logrus.Infof("pod identity changed (hostname=%q): wiping persisted state in %s, %s, %s", current, storeDir, rootDir, imageManagerRoot)
@@ -964,11 +980,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	if err := validateHostPathRoots(cfg.HostPathRoots); err != nil {
 		return nil, err
 	}
-	configureDinD(&cfg)
-	for name, profile := range cfg.ManagedRuntimeProfiles {
-		if profile.PullTimeout <= 0 {
-			return nil, fmt.Errorf("managed runtime profile %q: pull_timeout must be positive", name)
-		}
+	if cfg.DinD != nil && cfg.DinD.PullTimeout <= 0 {
+		return nil, errors.New("plugin.dind.pull_timeout must be positive")
+	}
+	if err := validateDinDStatePath(cfg.DinDStateRoot()); err != nil {
+		return nil, err
 	}
 	if err := validateRuntimeFilestore(cfg.RuntimeConfig); err != nil {
 		return nil, err
@@ -994,7 +1010,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	var gate *rebootGate
 	if path := os.Getenv("AKERNEL_REBOOT_FENCE_PATH"); path != "" {
 		// Validate before resetStateIfPodChanged can remove these directories.
-		gate, err = loadRebootGate(path, cfg.StoreDir, filepath.Join(cfg.RootDir, "containers"), cfg.ManagedRuntimeRoot, cfg.ImageManagerRoot)
+		gate, err = loadRebootGate(path, cfg.StoreDir, filepath.Join(cfg.RootDir, "containers"), cfg.DinDStateRoot(), cfg.ImageManagerRoot)
 		if err != nil {
 			return nil, fmt.Errorf("load local reboot fence: %w", err)
 		}
@@ -1005,12 +1021,15 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		return nil, fmt.Errorf("network configuration: %w", err)
 	}
 	cfg.NatBackend = natBackend
+	if cfg.BridgeControlPort != 0 && !cfg.EnableNetworkACL {
+		return nil, errors.New("bridge_control_port requires enable_network_acl")
+	}
 	if cfg.SelectiveEgressPort != 0 {
 		if !cfg.EnableNetworkACL {
 			return nil, errors.New("selective_egress_port requires enable_network_acl")
 		}
-		if cfg.NatBackend != config.NatBackendBpfnat || cfg.SelectiveEgressPort == 53 {
-			return nil, errors.New("selective egress requires bpfnat and a non-DNS port")
+		if cfg.SelectiveEgressPort == 53 {
+			return nil, errors.New("selective egress requires a non-DNS port")
 		}
 	}
 	if cfg.EnableNetworkACL && cfg.InterfaceCacheSize <= 0 {
@@ -1025,8 +1044,11 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		}
 	}
 
-	if err := resetStateIfPodChanged(cfg.StoreDir, cfg.RootDir, cfg.ImageManagerRoot, cfg.ManagedRuntimeRoot); err != nil {
+	if err := resetStateIfPodChanged(cfg.StoreDir, cfg.RootDir, cfg.ImageManagerRoot, cfg.DinDStateRoot()); err != nil {
 		return nil, fmt.Errorf("reset state on pod change: %w", err)
+	}
+	if err := validateDinDRecords(cfg.DinDStateRoot()); err != nil {
+		return nil, err
 	}
 	if err := reconcileHostBoot(cfg.StoreDir); err != nil {
 		return nil, fmt.Errorf("reconcile host boot: %w", err)
@@ -1081,20 +1103,15 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	// Construct the in-process image manager before sandboxService so mount and
 	// rootfs consumers share one Service. Initialization is fatal because
 	// sandboxd cannot manage rootfs or S3/OCI mounts without it.
-	registrySchemes, err := cfg.ManagedRuntimeConfig.RegistrySchemes()
-	if err != nil {
-		return nil, err
-	}
 	// Keep lifecycle management available for surviving owners even if
 	// new guest requests are no longer admitted.
-	_, recordsErr := os.Stat(filepath.Join(cfg.ManagedRuntimeRoot, "records"))
+	_, recordsErr := os.Stat(filepath.Join(cfg.DinDStateRoot(), "records"))
 	if recordsErr != nil && !os.IsNotExist(recordsErr) {
 		return nil, recordsErr
 	}
 	imgMod, err := imagemanager.NewModule(imagemanager.Config{
-		RegistrySchemes:   registrySchemes,
-		ManagedPulls:      cfg.HasGuestPulls() || recordsErr == nil,
-		ManagementSocket:  cfg.ManagementSocket,
+		RegistrySchemes:   cfg.DinD.RegistrySchemes(),
+		ManagedPulls:      cfg.DinD.GuestPullsEnabled() || recordsErr == nil,
 		OCIZeroRefTTL:     cfg.OCIZeroRefTTL,
 		Root:              cfg.ImageManagerRoot,
 		DistillFsBin:      cfg.DistillFsBin,
@@ -1151,6 +1168,9 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		rebootGate:                        gate,
 	}
 
+	if err := s.recoverPendingDinDStarts(context.Background()); err != nil {
+		return nil, err
+	}
 	s.fsMgr.hostPathRoots = cfg.HostPathRoots
 	s.fsMgr.hostPathStageDir = filepath.Join(cfg.RootDir, "hostpath-staging")
 
@@ -1273,6 +1293,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		s.aclMgr, err = networkacl.New(networkacl.Config{
 			TrustedLocalEndpoints:              s.trustedLocalEndpoints(),
 			SelectiveEgressPort:                cfg.SelectiveEgressPort,
+			BridgeControlPort:                  cfg.BridgeControlPort,
 			BridgeName:                         networkmanager.BridgeName,
 			Backend:                            cfg.NatBackend,
 			BridgeIP:                           interfaceMgr.BridgeIp,
@@ -1371,6 +1392,22 @@ func (h *sandboxService) Delete(ctx context.Context, request *runtime.DeleteRequ
 	return response, err
 }
 
+func (h *sandboxService) checkSelectiveEgress(runtimeName string) error {
+	switch runtimeName {
+	case config.RuntimeNameRunsc:
+		if h.runscACLRecoveryPending.Load() {
+			return errord.ToGRPCf(errord.ErrUnavailable, "runsc network ACL recovery is incomplete")
+		}
+	case config.RuntimeNameRunc:
+	default:
+		return errord.ToGRPCf(errord.ErrFailedPrecondition, "selective egress unavailable for unsupported runtime %q", runtimeName)
+	}
+	if !h.aclMgr.SelectiveReady() {
+		return errord.ToGRPCf(errord.ErrFailedPrecondition, "selective egress unavailable: check the transparent listener and node delivery rules")
+	}
+	return nil
+}
+
 func (h *sandboxService) SetNetworkPolicy(
 	ctx context.Context,
 	request *runtime.SetNetworkPolicyRequest,
@@ -1399,22 +1436,28 @@ func (h *sandboxService) SetNetworkPolicy(
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
-	if policy.RequiresProxy() && (current.Metadata == nil || current.Metadata.RuntimeHandler != config.RuntimeNameRunsc) {
-		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "PROXY delivery requires runsc")
-	}
-	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
-		return nil, errord.ToGRPC(fmt.Errorf(
-			"network ACL is not supported by runtime runc: %w",
-			errord.ErrFailedPrecondition,
-		))
-	}
 	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunsc && h.runscACLRecoveryPending.Load() {
 		return nil, errord.ToGRPCf(errord.ErrUnavailable, "runsc network ACL recovery is incomplete")
+	}
+	if policy.RequiresProxy() {
+		if err := h.checkSelectiveEgress(current.Metadata.GetRuntimeHandler()); err != nil {
+			return nil, err
+		}
 	}
 	if current.Status == nil || current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPC(fmt.Errorf("sandbox %s is not running: %w", request.SandboxID, errord.ErrFailedPrecondition))
 	}
-	if err := h.aclMgr.SetPolicy(request.SandboxID, policy); err != nil {
+	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
+		err = h.syncRuncResolver(request.SandboxID, !policy.Empty(), func(restoreDNS func() error) error {
+			if restoreDNS != nil {
+				return h.aclMgr.ClearPolicy(request.SandboxID, restoreDNS)
+			}
+			return h.aclMgr.SetPolicy(request.SandboxID, policy)
+		})
+	} else {
+		err = h.aclMgr.SetPolicy(request.SandboxID, policy)
+	}
+	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
 	return &runtime.SetNetworkPolicyResponse{}, nil
@@ -1587,7 +1630,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		return &runtime.StartResponse{Code: -1, Message: err.Error()},
 			errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
-	managed, err := h.configureManagedRuntime(startReq, checkpointDir)
+	collection, err := h.configureDinDRequest(startReq, checkpointDir)
 	if err != nil {
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
@@ -1596,22 +1639,19 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		wrapped := errord.ToGRPC(fmt.Errorf("invalid network policy: %v: %w", err, errord.ErrInvalidArgument))
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, wrapped
 	}
-	if networkPolicy.RequiresProxy() && (startReq.Runtime != config.RuntimeNameRunsc || !h.aclMgr.SelectiveReady()) {
-		err := errors.New("selective_egress_v1 requires runsc and a ready node proxy")
-		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
-	}
-	if startReq.Runtime == config.RuntimeNameRunc && !networkPolicy.Empty() {
-		err := errors.New("network ACL is not supported by runtime runc")
-		return &runtime.StartResponse{Code: -1, Message: err.Error()},
-			errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
+	if networkPolicy.RequiresProxy() {
+		if err := h.checkSelectiveEgress(startReq.Runtime); err != nil {
+			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
+		}
 	}
 	if !networkPolicy.Empty() && h.aclMgr == nil {
 		err := errors.New("network ACL is disabled")
 		return &runtime.StartResponse{Code: -1, Message: err.Error()},
 			errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrFailedPrecondition))
 	}
-	aclEnabled := h.aclMgr != nil && startReq.Runtime != config.RuntimeNameRunc
-	if aclEnabled {
+	aclEnabled := h.aclMgr != nil
+	managedDNS := aclEnabled && (startReq.Runtime != config.RuntimeNameRunc || !networkPolicy.Empty())
+	if managedDNS {
 		if err := validateManagedResolverMounts(startReq.Mounts); err != nil {
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
@@ -1792,28 +1832,20 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		h.sandboxManager.ReleaseID(sandboxID)
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
-	managedRollback, err := h.prepareManagedRuntime(ctx, managed, checkpointDir)
+	if collection != nil {
+		collection.SandboxID = sandboxID
+	}
+	collectionRollback, err := h.prepareDinDCollection(ctx, collection, checkpointDir)
 	if err != nil {
 		h.sandboxManager.ReleaseID(sandboxID)
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
-	if managedRollback != nil {
-		defer managedRollback()
-	}
-	owner, managedOwnerRelease, err := h.claimManagedSandbox(ctx, sandboxID, startReq.Labels[managedCollectionLabel])
-	managedCommitted := false
-	if err != nil {
-		h.sandboxManager.ReleaseID(sandboxID)
-		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
-	}
-	if owner != "" {
-		defer func() {
-			if !managedCommitted {
-				managedOwnerRelease()
-			}
-		}()
-		startReq.Labels[managedOwnerLabel] = owner
-	}
+	defer func() {
+		if collectionRollback != nil {
+			collectionRollback()
+		}
+	}()
+	var releaseOwner func()
 	startSucceeded := false
 	var preparedFilesystem *preparedFS
 	var preparedResources *preparedStartResources
@@ -1826,26 +1858,46 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	var aclAttempted bool
 	var aclRegistered bool
 	var xpuAcquired bool
+
 	defer func() {
 		if startSucceeded {
 			return
 		}
+		var rollbackErr error
 		if xpuRuntimeAttempted {
-			if err := h.rollbackXPUStart(sandboxID, sandboxMetadata, preparedResources.OccupiedResource); err != nil {
-				managedCommitted = true
-				logrus.WithError(err).WithField("sandbox_id", sandboxID).Warn("XPU start rollback incomplete; retaining the sandbox for deletion")
-				return
-			}
+			rollbackErr = h.rollbackXPUStart(sandboxID, sandboxMetadata, preparedResources.OccupiedResource, collection)
 		} else if runtimeStarted {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
 			if handler, ok := h.serviceHandler.Get(startReq.Runtime); ok {
-				if err := handler.Delete(cleanupCtx, sandboxID); err != nil {
-					logrus.Warnf("rollback runtime for sandbox %s: %v", sandboxID, err)
-				} else {
+				err := handler.Delete(cleanupCtx, sandboxID)
+				switch {
+				case err == nil || errors.Is(err, errord.ErrNotFound):
 					h.sandboxManager.CleanSandboxRoot(sandboxID)
+				case collection != nil:
+					// A surviving runtime needs both filesystem and DinD
+					// ownership, including when DNAT failed before Commit.
+					var fsErr error
+					if !filesystemCommitted {
+						fsErr = h.fsMgr.commit(sandboxID, preparedFilesystem, true)
+					}
+					rollbackErr = errors.Join(err, fsErr, h.retainDinDStart(sandboxMetadata, collection))
+				default:
+					logrus.Warnf("rollback runtime for sandbox %s: %v", sandboxID, err)
 				}
 			}
-			cancel()
+		}
+		if rollbackErr != nil {
+			if _, err := h.sandboxManager.Get(sandboxID); err != nil {
+				// An interrupted claim or metadata write still needs Pending
+				// so restart can reconcile the attempt against its OCI bind.
+				collectionRollback = nil
+			}
+			logrus.WithError(rollbackErr).WithField("sandbox_id", sandboxID).Warn("start rollback incomplete; retaining sandbox for deletion")
+			return
+		}
+		if releaseOwner != nil {
+			releaseOwner()
 		}
 		if dnatConfigured {
 			h.networkMgr.cleanupDnatRules(sandboxID)
@@ -1987,23 +2039,15 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 	}
 	if aclEnabled {
-		if preparedResources.network == nil ||
-			preparedResources.network.Interface == nil ||
-			preparedResources.network.Interface.Name == "" {
-			err = errors.New("allocated network policy endpoint is missing")
-			return &runtime.StartResponse{
-				Code: -1, Message: err.Error(),
-			}, err
+		binding, bindErr := networkBinding(sandboxID, preparedResources.network)
+		if bindErr != nil {
+			return &runtime.StartResponse{Code: -1, Message: bindErr.Error()}, bindErr
 		}
 		// Retain this owner before registration becomes visible to recovery.
 		// Runtime startup and rollback need not hold the recovery barrier.
 		h.beginACLStart(sandboxID)
 		aclAttempted = true
-		err = h.aclMgr.Register(networkacl.Binding{
-			SandboxID: sandboxID,
-			IP:        preparedResources.network.Ip,
-			HostVeth:  preparedResources.network.Interface.Name,
-		}, networkPolicy)
+		err = h.aclMgr.Register(binding, networkPolicy)
 		if err != nil {
 			return &runtime.StartResponse{
 				Code: -1, Message: fmt.Sprintf("failed to install network ACL: %v", err),
@@ -2015,13 +2059,13 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		sandboxID,
 		defaults,
 		preparedResources.network.Ip,
-		aclEnabled,
+		managedDNS,
 		preparedFilesystem.Mounts(),
 		imageProcess,
 		startReq.InjectEntrypoint,
 		sandboxHostsPolicy{
 			runtime:       startReq.Runtime,
-			dind:          startReq.Labels[managedProfileLabel] == dindCollection,
+			dind:          collection != nil,
 			rootReadonly:  svc.EffectiveRootReadonly(startReq.Rootfs.GetReadonly(), startReq.WritableLayerLimitBytes, specUpdates),
 			checkpointDir: checkpointDir,
 		},
@@ -2066,19 +2110,13 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		Stderr:         startReq.Stderr,
 	}
 	if xpuAcquired {
-		// Make recovery state durable before the runtime can touch the device.
-		// The bundle contains the provider-owned lease before launch.
+		// The provider-owned device lease must survive even a failed launch.
 		if err := h.fsMgr.Commit(sandboxID, preparedFilesystem); err != nil {
 			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 		}
 		filesystemCommitted = true
-		if sandboxMetadata.Labels == nil {
-			sandboxMetadata.Labels = make(map[string]string)
-		}
+		sandboxMetadata.Labels = maps.Clone(annotations)
 		sandboxMetadata.Labels[xpuStartPendingLabel] = "true"
-		for key, value := range preparedResources.ToLabels() {
-			sandboxMetadata.Labels[key] = value
-		}
 		if err := h.sandboxManager.PersistMetadata(sandboxID, sandboxMetadata); err != nil {
 			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 		}
@@ -2119,10 +2157,19 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 		filesystemCommitted = true
 	}
+	if collection != nil {
+		releaseOwner, err = h.claimDinDSandbox(ctx, collection)
+		if err != nil {
+			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
+		}
+		sandboxMetadata.DindCollectionID = collection.CollectionID
+	}
+	pendingLabels := sandboxMetadata.Labels
 	if xpuRuntimeAttempted {
 		sandboxMetadata.Labels = copyStringMap(startReq.Labels)
 	}
 	if err := h.storeStartMetadata(ctx, sandboxMetadata, aclEnabled); err != nil {
+		sandboxMetadata.Labels = pendingLabels
 		return &runtime.StartResponse{
 			Code:    -1,
 			Message: fmt.Sprintf("Failed to persist sandbox metadata: %v", err),
@@ -2135,7 +2182,6 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		SandboxID: sandboxID,
 	})
 	startSucceeded = true
-	managedCommitted = true
 	return &runtime.StartResponse{
 		Code:      0,
 		Message:   "Succeed",
