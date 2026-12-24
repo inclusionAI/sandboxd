@@ -15,6 +15,7 @@
 package networkmanager
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -524,6 +525,7 @@ func (m *InterfaceManager) rollbackPooledHandout(marked string) error {
 	// setTapState, as Recycle does, so the idle lease carries current
 	// bookkeeping (ifindex).
 	m.usingInterfaces.Pop(marked)
+	resource.LeaseID = ""
 	m.interfaces.Push(resource.ToString())
 	return nil
 }
@@ -633,6 +635,11 @@ func (m *InterfaceManager) markUsing(netResourceStr string) (string, error) {
 	if netResource.Interface == nil {
 		return "", fmt.Errorf("interface is nil for resource %s, this indicates a creation failure", netResourceStr)
 	}
+	// A new handout of the same TAP must not match a previous owner's
+	// annotation, even if activation fails and the link is quarantined.
+	if netResource.EndpointType == EndpointTypeTap {
+		netResource.LeaseID = rand.Text()
+	}
 	if err := m.setTapState(netResource, true); err != nil {
 		// Keep a malformed or externally modified endpoint quarantined and
 		// counted. It must never go back to the reusable queue.
@@ -640,9 +647,10 @@ func (m *InterfaceManager) markUsing(netResourceStr string) (string, error) {
 		m.storeMark.Store(true)
 		return "", err
 	}
-	m.usingInterfaces.Set(netResource.ToString(), struct{}{})
+	lease := netResource.ToString()
+	m.usingInterfaces.Set(lease, struct{}{})
 	m.storeMark.Store(true)
-	return netResource.ToString(), nil
+	return lease, nil
 }
 
 func (m *InterfaceManager) Recycle(id string) error {
@@ -669,6 +677,7 @@ func (m *InterfaceManager) Recycle(id string) error {
 	// using -> idle, total unchanged. Queue the serialization refreshed by
 	// setTapState rather than the caller's copy, so the idle lease carries
 	// current bookkeeping (ifindex).
+	netResource.LeaseID = ""
 	m.interfaces.Push(netResource.ToString())
 	m.storeMark.Store(true)
 
@@ -820,16 +829,15 @@ func (m *InterfaceManager) store() error {
 	defer func() {
 		logrus.Debugf("store network interface %v using id cost: %v ms", m.usingInterfaces.Count(), time.Since(start).Milliseconds())
 	}()
-	dm := m.usingInterfaces.Keys()
-	dmToStr := make([]string, 0, len(dm))
-	for idx := range dm {
-		dmToStr = append(dmToStr, dm[idx])
-	}
-	dataToStore, err := json.Marshal(storedInterfaceIDs{Items: dmToStr})
+	return storeInterfaceIDs(m.db, m.usingInterfaces.Keys())
+}
+
+func storeInterfaceIDs(db store.DbStore, ids []string) error {
+	dataToStore, err := json.Marshal(storedInterfaceIDs{Items: ids})
 	if err != nil {
 		return fmt.Errorf("encode network interface using id: %w", err)
 	}
-	if err := m.db.StoreRaw(config.BridgeIpBucket, dataToStore); err != nil {
+	if err := db.StoreRaw(config.BridgeIpBucket, dataToStore); err != nil {
 		return fmt.Errorf("store network interface using id: %w", err)
 	}
 	return nil
@@ -924,6 +932,22 @@ func (m *InterfaceManager) cleanupNetworkInfrastructure() error {
 	return errors.Join(errs...)
 }
 
+func loadInterfaceIDs(db store.DbStore) ([]string, error) {
+	raw, err := db.LoadRaw(config.BridgeIpBucket)
+	if err != nil && !errord.IsNotFound(err) {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, nil
+	}
+	var ids storedInterfaceIDs
+	if err := json.Unmarshal(raw, &ids); err != nil {
+		return nil, err
+	}
+	logrus.Infof("load network interface using id num: %v", len(ids.Items))
+	return ids.Items, nil
+}
+
 func NewInterfaceManager(
 	db store.DbStore,
 	ipRange string,
@@ -932,23 +956,13 @@ func NewInterfaceManager(
 	natBackend string,
 	sandboxRoots ...string,
 ) (*InterfaceManager, error) {
-	// load using id from db
-	idData, err := db.LoadRaw(config.BridgeIpBucket)
-	if err != nil && !errord.IsNotFound(err) {
+	ids, err := loadInterfaceIDs(db)
+	if err != nil {
 		return nil, err
 	}
-	var usingID storedInterfaceIDs
-	if idData != nil {
-		if err = json.Unmarshal(idData, &usingID); err != nil {
-			return nil, err
-		} else {
-			logrus.Infof("load network interface using id num: %v", len(usingID.Items))
-		}
-	}
-
 	usingInterfaces := cmap.New[struct{}]()
-	for idx := range usingID.Items {
-		usingInterfaces.Set(usingID.Items[idx], struct{}{})
+	for _, id := range ids {
+		usingInterfaces.Set(id, struct{}{})
 	}
 
 	gatewayIp, mask, ips, err := util.GenerateIp(ipRange, maxVethNum)
@@ -1295,6 +1309,7 @@ type NetResource struct {
 	Type          string           `json:"type" protobuf:"bytes,4,opt,name=type"`
 	NetNSPath     string           `json:"netnsPath,omitempty" protobuf:"bytes,5,opt,name=netnsPath"`
 	Lifecycle     string           `json:"lifecycle,omitempty" protobuf:"bytes,6,opt,name=lifecycle"`
+	LeaseID       string           `json:"leaseID,omitempty" protobuf:"bytes,10,opt,name=leaseID"`
 }
 
 func (n *NetResource) ToString() string {

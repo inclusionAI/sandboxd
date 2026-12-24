@@ -19,6 +19,7 @@ import (
 	"github.com/inclusionAI/sandboxd/internal/managedlease"
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/moby/sys/mountinfo"
@@ -105,7 +106,7 @@ func (h *sandboxService) recoverPendingDinDStarts(ctx context.Context) error {
 			if err := h.dindLeases().VerifyPin(ctx, id, release); err != nil {
 				return err
 			}
-		} else if err := h.resolveDinDPending(ctx, record, path); err != nil {
+		} else if err := h.resolveDinDPending(ctx, record, path, true); err != nil {
 			return fmt.Errorf("recover pending DinD sandbox %s: %w", record.SandboxID, err)
 		}
 		if err := os.Remove(path); err != nil {
@@ -139,7 +140,7 @@ func (h *sandboxService) completeDinDDelete(ctx context.Context, sandboxID, id s
 			delete(remaining, name)
 		}
 	}
-	if err := h.resolveDinDPending(ctx, record, h.dindReleasePath(id)); err != nil {
+	if err := h.resolveDinDPending(ctx, record, h.dindReleasePath(id), false); err != nil {
 		return err
 	}
 	if err := os.Remove(h.dindReleasePath(id)); err != nil {
@@ -153,7 +154,7 @@ func (h *sandboxService) completeDinDDelete(ctx context.Context, sandboxID, id s
 
 // Delete pins after runtime, filesystem and ACL teardown, before pool returns.
 // Finish it before pool recovery so stale specs cannot reclaim returned leases.
-func (h *sandboxService) resolveDinDPending(ctx context.Context, record dindRecord, pending string) error {
+func (h *sandboxService) resolveDinDPending(ctx context.Context, record dindRecord, pending string, beforeRestore bool) error {
 	releasing := pending == h.dindReleasePath(record.CollectionID)
 	id := record.SandboxID
 	dir := h.ownerDirectory(id)
@@ -209,6 +210,10 @@ func (h *sandboxService) resolveDinDPending(ctx context.Context, record dindReco
 		if uint64(info.Sys().(*syscall.Stat_t).Nlink) != uint64(2+len(owners)) {
 			return fmt.Errorf("interrupted DinD start has an unknown reference")
 		}
+	}
+	// Only a verified attempt that still owns its bundle can have crashed
+	// before the TAP return. Live retries must use dindPendingReturns.
+	if !releasing || (beforeRestore && len(owners) == 1 && meta.DindCollectionID == record.CollectionID) {
 		spec, err = svc.LoadSpec(filepath.Join(bundle, config.SandboxSpecFile))
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -218,6 +223,12 @@ func (h *sandboxService) resolveDinDPending(ctx context.Context, record dindReco
 		state := filepath.Join(h.config.RootDir, config.RuntimeNameRunsc, id+"_sandbox:"+id+".state")
 		if _, err := os.Lstat(state); !os.IsNotExist(err) {
 			return fmt.Errorf("cannot exclude a live DinD runtime")
+		}
+		if releasing && spec != nil {
+			lease := spec.Annotations[config.ResourceAnnotationKeyPrefix+config.ResourceNameInterface]
+			if err := networkmanager.RetireTAPBeforeRestore(h.store, lease); err != nil {
+				return fmt.Errorf("recover DinD TAP return: %w", err)
+			}
 		}
 		if len(owners) != 0 {
 			if err := h.releaseDinDOwner(ctx, record.CollectionID, owner); err != nil {

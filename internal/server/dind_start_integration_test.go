@@ -55,13 +55,14 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 	defer db.Close()
 	iface, err := networkmanager.NewInterfaceManager(db, "10.251.0.1/16", 1, 1, config.NatBackendIptables)
 	require.NoError(t, err)
-	defer iface.ShutDown()
-	for _, failure := range []string{"launch", "commit", "commit-live", "metadata", "dnat-clean", "dnat", "restart-absent", "restart-running", "restart-unknown", "published", "delete-retry"} {
+	defer func() { require.NoError(t, iface.ShutDown()) }()
+	for _, failure := range []string{"launch", "commit", "commit-live", "metadata", "dnat-clean", "dnat", "restart-absent", "restart-running", "restart-unknown", "published", "delete-retry", "delete-before-return", "delete-reassigned"} {
 		t.Run(failure, func(t *testing.T) {
 			id := "sbox-dind-rollback"
 			handler := &failedDinDDelete{aclStartHandler: &aclStartHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler(), started: make(chan aclStartCall, 1)}}
 			s := newTestService(t, map[string]svc.Handler{"runsc": handler})
 			handler.root = s.config.RootDir
+			s.store = db
 			s.config.DisableCgroup = true
 			s.config.RuntimeConfig.FilestoreDir = t.TempDir()
 			s.volumeMgr = volumemanager.NewModule(s.config.RuntimeConfig.FilestoreDir, "", false, 1)
@@ -115,7 +116,7 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 			}
 			err = <-result
 			switch failure {
-			case "published", "delete-retry":
+			case "published", "delete-retry", "delete-before-return", "delete-reassigned":
 				require.NoError(t, err)
 				require.Zero(t, handler.deletes)
 			case "launch":
@@ -131,7 +132,7 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 				require.Error(t, err)
 				require.Equal(t, 1, handler.deletes)
 			}
-			if handler.failDelete || failure == "published" || failure == "delete-retry" {
+			if handler.failDelete || failure == "published" || strings.HasPrefix(failure, "delete-") {
 				require.FileExists(t, meta)
 				require.FileExists(t, filepath.Join(bundle, config.SandboxSpecFile))
 				require.Contains(t, s.fsMgr.sandboxState, id)
@@ -162,8 +163,12 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 					require.Equal(t, 1, handler.deletes)
 					require.FileExists(t, path)
 				}
-				if failure == "delete-retry" {
+				switch failure {
+				case "delete-retry":
 					checkDinDDeleteRetry(t, s, handler, attempt.Metadata)
+				case "delete-before-return", "delete-reassigned":
+					checkDinDDeleteRestart(t, s, handler, attempt.Metadata, failure == "delete-reassigned")
+					iface = s.interfaceMgr
 				}
 				_, err = s.Delete(t.Context(), &runtime.DeleteRequest{ID: id, Timeout: 5})
 				require.NoError(t, err)
@@ -241,4 +246,57 @@ func checkDinDDeleteRetry(t *testing.T, s *sandboxService, handler *failedDinDDe
 	used, idle := s.interfaceMgr.Status()
 	require.Equal(t, []string{b.resource}, used)
 	require.Empty(t, idle)
+}
+
+// Stop with a verified release pin on either side of the TAP handoff. Reopen
+// the pool on the same bridge and database, without a final lease flush.
+func checkDinDDeleteRestart(t *testing.T, s *sandboxService, handler *failedDinDDelete, meta *runtime.SandboxMetadata, reassign bool) {
+	t.Helper()
+	ctx := t.Context()
+	id := meta.ID
+	root := s.config.DinDStateRoot()
+	record := filepath.Join(root, "records", meta.DindCollectionID+".json")
+	// Fail the record read in completeDinDDelete after the pin is published.
+	handler.onDelete = func() { require.NoError(t, os.Rename(record, record+".away")) }
+	require.ErrorIs(t, s.deleteSandboxRuntime(ctx, id), os.ErrNotExist)
+	handler.onDelete = nil
+	require.NoError(t, os.Rename(record+".away", record))
+	require.NoError(t, s.dindLeases().VerifyPin(ctx, meta.DindCollectionID, s.dindReleasePath(meta.DindCollectionID)))
+	_, err := s.interfaceMgr.Allocate()
+	require.ErrorIs(t, err, errord.ErrResourceExhausted)
+
+	var b *preparedNetwork
+	if reassign {
+		// Finish the return but interrupt bundle cleanup, then reuse the TAP.
+		state := filepath.Join(s.config.RootDir, "runsc", id+"_sandbox:"+id+".state")
+		require.NoError(t, os.MkdirAll(filepath.Dir(state), 0700))
+		require.NoError(t, os.WriteFile(state, nil, 0600))
+		require.ErrorContains(t, s.deleteSandboxRuntime(ctx, id), "cannot exclude")
+		require.NoError(t, os.Remove(state))
+		b, err = s.networkMgr.Prepare("runsc", "sbox-b")
+		require.NoError(t, err)
+	}
+	s.sandboxManager.Stop()
+	require.NoError(t, s.interfaceMgr.AbortStartup())
+	s.dindPendingReturns.Clear()
+	require.NoError(t, s.recoverPendingDinDStarts(ctx))
+	s.interfaceMgr, err = networkmanager.NewInterfaceManager(s.store, "10.251.0.1/16", 1, 1, config.NatBackendIptables)
+	require.NoError(t, err)
+	s.networkMgr = newNetworkManager(s.interfaceMgr, config.NatBackendIptables, false)
+	s.sandboxManager, err = sandbox.NewManager(s.config.RootDir, s.serviceHandler, make(chan bool, 10), nil, 1000)
+	require.NoError(t, err)
+	t.Cleanup(s.sandboxManager.Stop)
+	require.NoError(t, s.deleteSandbox(ctx, id))
+	require.NoError(t, s.deleteSandbox(ctx, id))
+	if !reassign {
+		b, err = s.networkMgr.Prepare("runsc", "sbox-b")
+		require.NoError(t, err, "the interrupted return must not leak the only TAP")
+	}
+	tap, err := net.InterfaceByName(b.config.Interface.Name)
+	require.NoError(t, err)
+	require.NotZero(t, tap.Flags&net.FlagUp)
+	used, idle := s.interfaceMgr.Status()
+	require.Equal(t, []string{b.resource}, used)
+	require.Empty(t, idle)
+	require.NoError(t, s.networkMgr.Release(b.resource))
 }
