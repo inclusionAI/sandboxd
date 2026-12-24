@@ -409,7 +409,7 @@ func (handler *Handler) finishCheckpointedSandbox(ctx context.Context, instance 
 // that opted in, so an explicit request for them is a configuration error
 // rather than something to silently reinterpret.
 func resolveRequestedSnapshotType(mode, requested string) (string, error) {
-	if mode != firecrackerCheckpointModeIncremental {
+	if firecrackerCheckpointPolicy(mode) != firecrackerCheckpointModeIncremental {
 		switch requested {
 		case "", firecrackerSnapshotTypeFull:
 			return firecrackerSnapshotTypeFull, nil

@@ -316,7 +316,8 @@ type FirecrackerConfig struct {
 	ShrinkBeforeCheckpoint bool `toml:"shrink_before_checkpoint" json:"shrinkBeforeCheckpoint"`
 	// CheckpointMode selects the checkpoint algorithm Firecracker uses.
 	// "full" (the default, and the meaning of an unset value) writes every
-	// generation as a Full snapshot. "incremental" enables the three-tier
+	// generation as a Full snapshot. "auto" (also "incremental" on this
+	// backend for existing deployments) enables the three-tier
 	// chain against a VMM that supports Incremental and SoftDirty snapshots.
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
 	// VirtioFSEnabled allows directory-backed root filesystems and read-only
@@ -416,13 +417,19 @@ func NormalizeRunscPlatform(value string) (string, error) {
 	}
 }
 
+// Node checkpoint policies. Each runtime chooses its own capture algorithm.
+const (
+	CheckpointModeFull = "full"
+	CheckpointModeAuto = "auto"
+)
+
 // NormalizeRunscCheckpointMode validates the node-owned checkpoint policy.
 func NormalizeRunscCheckpointMode(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "full":
-		return "full", nil
-	case "auto":
-		return strings.ToLower(strings.TrimSpace(value)), nil
+	case "", CheckpointModeFull:
+		return CheckpointModeFull, nil
+	case CheckpointModeAuto:
+		return CheckpointModeAuto, nil
 	default:
 		return "", fmt.Errorf("runsc checkpoint_mode must be full or auto, got %q", value)
 	}

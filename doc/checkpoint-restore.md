@@ -83,6 +83,18 @@ A restored init can exit before the restore RPC returns. Sandboxd submits a gues
 
 When sandboxd runs as a systemd system service, the observer joins a transient scope in the service’s slice before Restore can resume the target. The observer attaches itself through the local system manager after runsc has placed the workload in its cgroup. A service restart with `KillMode=control-group` can therefore clean up daemon children while the observer retains the sentry status. The scope is released when the observer exits. Sandboxd asks the local system manager which unit owns the observer. The service needs permission to start a transient scope in its slice. A scope setup failure fails the restore and triggers target cleanup.
 
+## Node checkpoint policy
+
+| Policy | runsc (Systrap) | Firecracker and Firecracker PVM |
+|---|---|---|
+| `full` or omitted | Full checkpoint | Full snapshot |
+| `auto` | runsc selects the baseline and publishes a complete image | Existing VMM tier selection and explicit snapshot overrides |
+| `incremental` | Configuration error | Compatible spelling of `auto` |
+| `reflink` | Configuration error | Configuration error |
+
+The common names describe policy. Snapshot formats, VM capabilities and
+recovery mechanics remain runtime-specific. Use matching binaries.
+
 ## Runsc filestore checkpoints
 
 The default `full` policy serializes memory and writable-layer pages.
@@ -275,7 +287,7 @@ artifact; checkpoint success is reported only after the manifest is published.
   `Full`; an explicit `Full` is allowed; an explicit `SoftDirty` or
   `Incremental` is rejected with a configuration error rather than silently
   reinterpreted. An unknown `checkpoint_mode` value fails sandboxd startup.
-- **`checkpoint_mode = "incremental"`** (requires a fork VMM with the
+- **`checkpoint_mode = "auto"`** (Firecracker also accepts `"incremental"` for existing deployments, requires a fork VMM with the
   incremental snapshot API): an empty `snapshot_type` keeps the automatic
   tier selection (a pagemap `Incremental` generation against the memory file
   a restore loaded, `SoftDirty` windows against a previous checkpoint

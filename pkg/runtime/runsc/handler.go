@@ -87,7 +87,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	}
 	root := cfg.RootDir
 	rc := cfg.RuntimeConfig.Runsc
-	automatic := checkpointMode == "auto"
+	automatic := checkpointMode == config.CheckpointModeAuto
 	if automatic && platform != config.RunscPlatformSystrap {
 		return nil, errors.New("incremental checkpoints require systrap")
 	}

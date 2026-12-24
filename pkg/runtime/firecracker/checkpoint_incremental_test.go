@@ -355,6 +355,9 @@ func TestResolveRequestedSnapshotTypeGatesIncrementalOnMode(t *testing.T) {
 		{mode: firecrackerCheckpointModeFull, requested: firecrackerSnapshotTypeIncremental, wantErr: true},
 		// Opt-in mode: the request passes through untouched for tier
 		// selection to validate.
+		{mode: config.CheckpointModeAuto, requested: "", want: ""},
+		{mode: config.CheckpointModeAuto, requested: firecrackerSnapshotTypeFull, want: firecrackerSnapshotTypeFull},
+		{mode: config.CheckpointModeAuto, requested: firecrackerSnapshotTypeSoftDirty, want: firecrackerSnapshotTypeSoftDirty},
 		{mode: firecrackerCheckpointModeIncremental, requested: "", want: ""},
 		{mode: firecrackerCheckpointModeIncremental, requested: firecrackerSnapshotTypeFull, want: firecrackerSnapshotTypeFull},
 		{mode: firecrackerCheckpointModeIncremental, requested: firecrackerSnapshotTypeSoftDirty, want: firecrackerSnapshotTypeSoftDirty},
@@ -376,12 +379,12 @@ func TestResolveRequestedSnapshotTypeGatesIncrementalOnMode(t *testing.T) {
 }
 
 func TestValidateFirecrackerCheckpointMode(t *testing.T) {
-	for _, mode := range []string{"", "full", "incremental"} {
+	for _, mode := range []string{"", "full", "auto", "incremental"} {
 		if err := validateFirecrackerCheckpointMode(mode); err != nil {
 			t.Fatalf("mode %q rejected: %v", mode, err)
 		}
 	}
-	for _, mode := range []string{"Full", "INCREMENTAL", "soft-dirty", "auto"} {
+	for _, mode := range []string{"Full", "INCREMENTAL", "soft-dirty", "reflink"} {
 		if err := validateFirecrackerCheckpointMode(mode); err == nil {
 			t.Fatalf("mode %q accepted", mode)
 		}
@@ -393,6 +396,11 @@ func TestApplyFirecrackerDefaultsNormalizesCheckpointMode(t *testing.T) {
 	applyFirecrackerDefaults(&value)
 	if value.CheckpointMode != firecrackerCheckpointModeFull {
 		t.Fatalf("unset checkpoint_mode defaulted to %q", value.CheckpointMode)
+	}
+	value = config.FirecrackerConfig{CheckpointMode: config.CheckpointModeAuto}
+	applyFirecrackerDefaults(&value)
+	if value.CheckpointMode != firecrackerCheckpointModeIncremental {
+		t.Fatalf("auto checkpoint_mode selected %q", value.CheckpointMode)
 	}
 	value = config.FirecrackerConfig{CheckpointMode: firecrackerCheckpointModeIncremental}
 	applyFirecrackerDefaults(&value)

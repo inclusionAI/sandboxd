@@ -60,7 +60,7 @@ const (
 	firecrackerMaxVCPUs     = uint32(32)
 	// checkpoint_mode values: the conservative default and the incremental
 	// chain. An unset value normalizes to full.
-	firecrackerCheckpointModeFull        = "full"
+	firecrackerCheckpointModeFull        = config.CheckpointModeFull
 	firecrackerCheckpointModeIncremental = "incremental"
 )
 
@@ -578,9 +578,7 @@ func applyFirecrackerDefaults(value *config.FirecrackerConfig) {
 	if value.DefaultOverlaySizeBytes == 0 {
 		value.DefaultOverlaySizeBytes = config.DefaultFirecrackerOverlayBytes
 	}
-	if value.CheckpointMode == "" {
-		value.CheckpointMode = firecrackerCheckpointModeFull
-	}
+	value.CheckpointMode = firecrackerCheckpointPolicy(value.CheckpointMode)
 	if value.VirtioFSDPath == "" {
 		value.VirtioFSDPath = config.DefaultFirecrackerVirtioFSD
 	}
@@ -600,17 +598,27 @@ func validateFirecrackerWritablePolicy(value config.FirecrackerConfig) error {
 	return nil
 }
 
-func validateFirecrackerCheckpointMode(mode string) error {
+// Keep the Firecracker incremental selector and per-request override
+// semantics behind the same node policy names used by runsc.
+func firecrackerCheckpointPolicy(mode string) string {
 	switch mode {
-	// "" is the unset value: applyFirecrackerDefaults normalizes it to
-	// full before validation runs, but accepting it here keeps the check
-	// order-independent for direct callers.
-	case "", firecrackerCheckpointModeFull, firecrackerCheckpointModeIncremental:
+	case "":
+		return firecrackerCheckpointModeFull
+	case config.CheckpointModeAuto:
+		return firecrackerCheckpointModeIncremental
+	default:
+		return mode
+	}
+}
+
+func validateFirecrackerCheckpointMode(mode string) error {
+	switch firecrackerCheckpointPolicy(mode) {
+	case firecrackerCheckpointModeFull, firecrackerCheckpointModeIncremental:
 		return nil
 	default:
 		return fmt.Errorf(
-			"invalid firecracker checkpoint_mode %q: want %q or %q",
-			mode, firecrackerCheckpointModeFull, firecrackerCheckpointModeIncremental,
+			"invalid firecracker checkpoint_mode %q: want %q or %q (also accepts %q)",
+			mode, config.CheckpointModeFull, config.CheckpointModeAuto, firecrackerCheckpointModeIncremental,
 		)
 	}
 }
