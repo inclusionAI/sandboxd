@@ -91,13 +91,10 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if automatic && platform != config.RunscPlatformSystrap {
 		return nil, errors.New("incremental checkpoints require systrap")
 	}
-	var store *catalog
+	var store *checkpointViews
 	hasRoots := rc.CheckpointRWRoot != "" || rc.CheckpointRORoot != ""
-	if rc.CheckpointReferenceRoot != "" && (!automatic || !hasRoots) {
-		return nil, errors.New("checkpoint_reference_root requires automatic checkpoints with two roots")
-	}
 	if automatic && hasRoots {
-		store, err = retainedMounts(rc.CheckpointRWRoot, rc.CheckpointRORoot, rc.CheckpointReferenceRoot, rc.ExtraArgs)
+		store, err = retainedMounts(rc.CheckpointRWRoot, rc.CheckpointRORoot, rc.ExtraArgs)
 	} else if hasRoots {
 		return nil, errors.New("checkpoint roots require retained automatic checkpoints")
 	}
@@ -143,7 +140,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 			CheckpointDirectIO:   cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
 			BackgroundRestore:    cfg.RuntimeConfig.Runsc.BackgroundRestore,
 			AutomaticCheckpoints: automatic,
-			catalog:              store,
+			views:                store,
 			LazyDemandOnly:       rc.LazyDemandOnly,
 			RestoreMapUnit:       rc.RestoreMapUnit,
 		}),
@@ -273,6 +270,15 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 		if err := r.ValidateCheckpointOutput(config.Directory); err != nil {
 			return err
 		}
+		if c.Options.views != nil {
+			pending, err := c.Options.views.stopping(config.ID)
+			if err != nil {
+				return err
+			}
+			if pending {
+				return c.Checkpoint(ctx, config.ID, config.Directory, config.Compress, config.LeaveRunning)
+			}
+		}
 		if err := writeCheckpointHosts(bundle, config.Directory); err != nil {
 			return err
 		}
@@ -330,7 +336,7 @@ func (r *Handler) Restore(
 		return err
 	}
 	if client, ok := r.runsc.(*Client); ok {
-		if client.Options.catalog != nil {
+		if client.Options.views != nil {
 			config.CheckpointDir, err = r.RestoreSource(config.CheckpointDir)
 		}
 		if err != nil {

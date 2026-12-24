@@ -59,7 +59,7 @@ func (r *Handler) CheckpointPending(id string) (bool, error) {
 	if !ok || !c.Options.AutomaticCheckpoints {
 		return false, nil
 	}
-	if store := c.Options.catalog; store != nil {
+	if store := c.Options.views; store != nil {
 		if stop, err := store.stopping(id); stop || err != nil {
 			return stop, err
 		}

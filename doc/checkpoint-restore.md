@@ -707,37 +707,47 @@ Runtime snapshots preserve process credentials during checkpoint and restore. `S
 
 ## Dual-view incremental checkpoints
 
-For dual-view incremental mode use these settings with a matching runsc supporting `checkpoint --copy-sources`. Set `checkpoint_sync.sync_output = true` on the runtime. Remove the single-view pin option from extra_args.
+Use a matched AgentDX deployment with distributed filesystem storage, including
+execution input retention and the Coordinator reclaimer. Enable output sync.
+Keep the default single-view policy for standalone callers without such an owner.
 
 ```toml
 [plugin.runtime.runsc]
 platform = "systrap"
 checkpoint_mode = "incremental"
-checkpoint_rw_root = "/shared"
-checkpoint_ro_root = "/read"
-checkpoint_reference_root = "/catalog"
+checkpoint_rw_root = "/shared/ax"
+checkpoint_ro_root = "/read/ax"
 background_restore = true
 lazy_demand_only = true
 restore_map_unit = 65536
 extra_args = ["--restore-parent-pages=immutable"]
 ```
 
-The public request path is under /shared. Use two independent clients for one immutable namespace. Disable access-time updates and use coherent metadata and directory lookups, including link counts. The read client must be genuinely read-only with no background uploads or compaction. A bind alias of a writable client is insufficient. Startup validates both namespace markers and read-only enforcement without creating a data probe. Keep all runtime state, writable layers, local captures, retry receipts, logs and caches on node-local storage. The only shared runtime mutations outside publication and explicit cleanup are small reference transactions on the separate control volume.
+Before starting sandboxd, initialize the AgentDX storage prefix including
+`store-scope`. Both paths expose that same namespace through independent clients.
+Use a genuinely read-only client without atime updates, compaction or uploads.
+Provide coherent metadata and stable identities on each view. Keep both mounts
+stable across restarts. Keep runtime state, live overlays, capture and retry
+workspaces on private node storage. Omit the single-view pin option.
 
-Start resolves the input through /read before checking server metadata. The runtime retains original read descriptors. When publishing, sandboxd opens read-only directory descriptors in /shared for the original root and the candidate RAM generations. Runsc matches the actual head, manifest digest and file identities and opens the copy sources relative to those descriptors. The verification directory FD names the same newly reserved generation through /read. The publisher syncs the completed root before reading the two fingerprint blocks from that view. Metadata prefetch is limited to restore. Avoid reusing the restore prefetch path to inspect files on /shared because it can trigger storage-side rewrites. The publication view must maintain stable file IDs across publishing nodes. The two views need coherent directory lookup immediately after publication. Retain both mounts across node daemon restarts and pending retries. Replacing a mount can invalidate saved identities. A missing marker or substituted resource rejects the operation. Unmanaged single-view images cannot be imported through this mode. Drain old instances before switching modes.
+The execution owner reserves a unique `artifacts/<uuid>` directory and durably
+records its hold before capture. It negotiates this contract with gRPC metadata
+`x-checkpoint-retention: execution-v1`. Restrict access to the daemon socket.
+This metadata declares a caller capability and does not authenticate the caller.
+The server maps the path to the read view before restore metadata validation.
+During publication, runsc receives read-only copy sources on the destination
+mount, plus a directory descriptor for read-view verification.
 
-If a stopping save loses its reply, retry into an empty public directory on the same node. A completed private image can be relinked without recapturing the stopped sandbox. Keep the node runtime root and control records if a failure occurs. Teardown records deletion intent first. On restart the same node finishes reference release only for a deleting owner with no remaining native runsc state. Other uncertain records are retained for reconciliation.
+The immutable `runsc/reference.json` binds the scope, slot, generation, manifest
+and file identities. Its origin and previous slot tell AgentDX which execution
+input can be released after a successful publication. The original lazy input
+stays protected until execution ends. Pending or ambiguous captures retain
+their reservations. Retry a stopping save on the same node with the same
+reserved path. Preserve the node runtime root through retries and fence a
+lost node before releasing unresolved execution holds.
 
-### Operator lifecycle
-
-For an operator-managed pair of mounts, provision one trusted, durable POSIX control directory on a separate filesystem accessible to every participating node. It must support coherent flock across nodes, atomic rename, file and directory fsync. A private local directory per host is unsafe. Use one control directory per data namespace. Keep the catalog and immutable data directories inaccessible to tenants. Do not clone a live node's runtime identity or restore the control volume separately from the data.
-
-Run `sandboxd checkpoint-store --rw-root /shared --reference-root /catalog init` once before enabling writers. It binds the two volumes with a random namespace identifier. Reserve `.sandboxd-generations` for the runtime. The public runsc directory contains a complete image and reference.json linked to immutable generation files. Removing a public directory or reusing its name cannot replace those files. Public removal must unlink names without truncating or changing their contents. Preserve the marker and hard links when moving public directories within the volume.
-
-Run `sandboxd checkpoint-store --rw-root /shared --reference-root /catalog gc` separately after public cleanup. GC holds an exclusive fence while checking published manifest links and all persisted node owners, including original lazy readers, current heads, pending saves and stopping retries. It never visits user directories. Owner changes take a shared fence and a per-bucket lock. A publication is reserved before creating data. Uncertain writers are retained until superseded or safely torn down. There is no lease timeout. If a node is lost, fence it and reconcile its runtime and pending recovery records before administrative reclamation. Missing namespace markers and malformed owner records abort the sweep. The data filesystem must support hard links and coherent link counts for the collector.
-
-#### Metadata caching for retained checkpoints
-
-An immutable publication may use a short attribute cache on its writer. For example, test a one-second attribute timeout with file entry caching disabled, while leaving the restore client read-only with fresh attributes and file entries. Use an independent, uncached view for collection so a stale manifest link count cannot cause premature reclamation. Keep public path deletion and reuse in the qualification workload. Do not enable writeback or remove any publication sync to reduce latency.
-
-Measure the three clients separately. Check namespace changes, filesystem writes, object PUTs and compaction over restore and guest execution. Count publication and explicit collection separately. During high concurrency, compare metadata operation counts and checkpoint RPC tails alongside uploaded bytes. Sharing a verified generation directory for the two copy sources still requires independent role, identity and size validation.
+AgentDX owns public names, logical deletion, execution references and physical
+reclamation. Never remove or reuse an artifact UUID out of band. Drain existing
+instances and finish pending operations before switching storage layouts.
+Generate new checkpoints with matching binaries. Prior experimental images
+and incomplete captures cannot be imported into this layout.

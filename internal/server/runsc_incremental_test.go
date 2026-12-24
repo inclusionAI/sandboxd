@@ -271,9 +271,6 @@ func publicationService(t *testing.T, root, rw, ro string) (*sandboxService, *ru
 	if os.Getenv("TEST_RUNSC_FULL") == "1" {
 		cfg.RuntimeConfig.Runsc = config.RunscConfig{Platform: "systrap"}
 	}
-	if rw != "" {
-		cfg.RuntimeConfig.Runsc.CheckpointReferenceRoot = os.Getenv("INCREMENTAL_REFERENCES")
-	}
 	loader, err := svc.NewBundleLoader("", filepath.Join(root, "containers"))
 	require.NoError(t, err)
 	h, err := runsc.NewHandler(cfg, bin, loader)

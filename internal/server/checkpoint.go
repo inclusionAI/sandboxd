@@ -35,8 +35,9 @@ import (
 )
 
 type checkpointDirectory struct {
-	path    string
-	created bool
+	path     string
+	created  bool
+	external bool
 }
 
 func (h *sandboxService) Checkpoint(
@@ -125,15 +126,25 @@ func (h *sandboxService) Checkpoint(
 	if !retry && current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "sandbox %s is not running", request.ID)
 	}
-	if guard, ok := handler.(interface{ ValidateCheckpointOutput(string) error }); ok {
-		if err := guard.ValidateCheckpointOutput(request.CheckpointDir); err != nil {
+	// An external execution owner reserves a unique directory before capture.
+	// It alone may reclaim it after an uncertain outcome or failed outer sync.
+	var managed bool
+	if guard, ok := handler.(interface {
+		ValidateCaptureOwner(context.Context, string, string, bool) (bool, error)
+	}); ok {
+		managed, err = guard.ValidateCaptureOwner(ctx, request.ID, request.CheckpointDir, retry)
+		if err != nil {
 			return nil, errord.ToGRPCf(errord.ErrInvalidArgument, "checkpoint output: %v", err)
 		}
 	}
-	directory, err := prepareCheckpointOutputDirectory(request.CheckpointDir)
-	if err != nil {
-		return nil, errord.ToGRPC(err)
+	directory := &checkpointDirectory{path: request.CheckpointDir}
+	if !managed || !retry {
+		directory, err = prepareCheckpointOutputDirectory(request.CheckpointDir)
+		if err != nil {
+			return nil, errord.ToGRPC(err)
+		}
 	}
+	directory.external = managed
 	cgroupPath := ""
 	var resources *runtime.LinuxSandboxResources
 	if config.IsFirecrackerFamily(sandbox.Metadata.RuntimeHandler) {
@@ -186,6 +197,9 @@ func (h *sandboxService) Checkpoint(
 	if captureErr != nil && !stopPending {
 		if publisher != nil && !request.LeaveRunning {
 			pending, stateErr := publisher.CheckpointPending(request.ID)
+			if managed && pending && stateErr == nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "CHECKPOINT_RETRY_RESERVED: %s: %v", request.ID, captureErr)
+			}
 			if pending || stateErr != nil {
 				return nil, status.Errorf(codes.FailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: %s: %v", request.ID, captureErr)
 			}
@@ -524,6 +538,9 @@ func validateCheckpointPath(path string, mustExist bool) (string, error) {
 }
 
 func (directory *checkpointDirectory) cleanup() error {
+	if directory.external {
+		return nil
+	}
 	if directory.created {
 		return os.RemoveAll(directory.path)
 	}

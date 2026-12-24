@@ -66,7 +66,7 @@ type Client struct {
 }
 
 type Options struct {
-	catalog              *catalog
+	views                *checkpointViews
 	AutomaticCheckpoints bool
 	LazyDemandOnly       bool
 	RestoreMapUnit       uint64
@@ -513,7 +513,7 @@ func (c *Client) Checkpoint(
 			"--filestore-snapshot-dir="+filepath.Join(imageDir, filestoreDirectoryName),
 		)
 	}
-	if c.Options.catalog != nil {
+	if c.Options.views != nil {
 		return c.publishRetained(ctx, id, imageDir, leaveRunning, args)
 	}
 	args = append(args, "--image-path", imageDir, id)
@@ -613,11 +613,11 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 			}
 			defer in.close()
 		}
-		if store := c.Options.catalog; store != nil {
+		if store := c.Options.views; store != nil {
 			if state.Sandbox.CheckpointPins != "" {
 				return errors.New("retained restore cannot use checkpoint pins")
 			}
-			if err := store.acquire(args.ID, in); err != nil {
+			if err := store.acquire(args.ID, filepath.Dir(imagePath), in); err != nil {
 				return err
 			}
 		} else if err := in.retain(state.Sandbox.CheckpointPins); err != nil {
@@ -1003,9 +1003,11 @@ func decodeWaitStatus(raw *uint32) (int, error) {
 // Delete delegates to runsc delete because that path is upstream's host-side
 // cleanup boundary and calls Container.Destroy() internally.
 func (c *Client) Delete(ctx context.Context, id string, force bool) error {
-	if store := c.Options.catalog; store != nil {
-		if err := store.beginDelete(id); err != nil {
+	if store := c.Options.views; store != nil {
+		if pending, err := store.stopping(id); err != nil {
 			return err
+		} else if pending {
+			return errors.New("CHECKPOINT_PUBLISH_PENDING")
 		}
 	}
 	pending, _ := c.startupWaits.Load(id)
@@ -1031,8 +1033,8 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 	if pending != nil && c.startupWaits.CompareAndDelete(id, pending) {
 		pending.(*rpcClient).Close()
 	}
-	if c.Options.catalog != nil {
-		return c.Options.catalog.release(id)
+	if c.Options.views != nil {
+		return c.Options.views.release(id)
 	}
 	return nil
 }
