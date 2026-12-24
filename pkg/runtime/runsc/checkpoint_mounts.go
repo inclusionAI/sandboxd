@@ -110,9 +110,11 @@ func (r *Handler) ValidateCheckpointOutput(path string) error {
 	if !validArtifact(roots.rw, path) {
 		return errors.New("invalid retained checkpoint output")
 	}
-	if err := roots.checkCloneMount(path); err != nil {
+	fd, err := openCheckpointSubdir(roots.rw, &roots.rwDev, path)
+	if err != nil {
 		return err
 	}
+	defer unix.Close(fd)
 	return c.verify(roots.rw)
 }
 

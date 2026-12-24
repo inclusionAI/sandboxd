@@ -80,7 +80,7 @@ func TestIncompleteRestoreMarker(t *testing.T) {
 func TestOpenCheckpointSubdirRejectsSameDeviceBindMount(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "rw")
-	sub := filepath.Join(root, "sub")
+	sub := artifactPath(root, "e23df965-5a99-49f0-a8b5-90c319024b3b")
 	other := filepath.Join(base, "other")
 	for _, d := range []string{sub, other} {
 		require.NoError(t, os.MkdirAll(d, 0700))
@@ -102,6 +102,6 @@ func TestOpenCheckpointSubdirRejectsSameDeviceBindMount(t *testing.T) {
 	require.ErrorIs(t, err, unix.EXDEV, "same-device sub-bind-mount must be rejected by RESOLVE_NO_XDEV")
 
 	roots := checkpointRoots{rw: root, ro: filepath.Join(base, "ro"), rwDev: dev, roDev: dev + 1}
-	require.ErrorIs(t, roots.checkCloneMount(sub), unix.EXDEV)
-
+	h := Handler{runsc: &Client{Options: Options{views: &checkpointViews{roots: roots}}}}
+	require.ErrorIs(t, h.ValidateCheckpointOutput(sub), unix.EXDEV)
 }

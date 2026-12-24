@@ -150,36 +150,6 @@ func checkpointFileStat(dir int, name string) (unix.Stat_t, error) {
 	return st, err
 }
 
-func sameCheckpointFile(rw, ro int, name string, optional bool) error {
-	src, srcErr := checkpointFileStat(rw, name)
-	view, viewErr := checkpointFileStat(ro, name)
-	if optional && errors.Is(srcErr, os.ErrNotExist) && errors.Is(viewErr, os.ErrNotExist) {
-		return nil
-	}
-	if err := errors.Join(srcErr, viewErr); err != nil {
-		return err
-	}
-	if src.Mode&unix.S_IFMT != unix.S_IFREG || view.Mode&unix.S_IFMT != unix.S_IFREG ||
-		src.Ino != view.Ino || src.Size != view.Size {
-		return fmt.Errorf("checkpoint views disagree on regular file %q", name)
-	}
-	return nil
-}
-
-func (r checkpointRoots) checkCloneMount(dir string) error {
-	if r.rw == "" {
-		return nil
-	}
-	if dir == r.rw || underRoot(dir, filepath.Join(r.rw, ".sandboxd-pins")) || !underRoot(dir, r.rw) || filepath.Clean(dir) != dir {
-		return errors.New("mapped checkpoint path must remain under checkpoint_rw_root")
-	}
-	fd, err := openCheckpointSubdir(r.rw, &r.rwDev, dir)
-	if err != nil {
-		return err
-	}
-	return unix.Close(fd)
-}
-
 func rejectIncomplete(dir string) error {
 	for _, sub := range []string{"", filestoreDirectoryName} {
 		path := filepath.Join(dir, sub)
@@ -212,6 +182,3 @@ func rejectIncomplete(dir string) error {
 	}
 	return nil
 }
-
-// Resolve every component from a checked mount. Never traverse a caller
-// symlink when creating a pin or linking a public generation.
