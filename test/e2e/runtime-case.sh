@@ -71,7 +71,7 @@ case "${E2E_CASE}" in
         needs_kvm=1
         run_cgroup_disabled=0
         ;;
-    runsc-full|runsc-auto)
+    runsc-full|runsc-incremental)
         runtime=runsc
         platform=systrap
         needs_kvm=0
@@ -108,7 +108,7 @@ case "${E2E_CASE}" in
         run_cgroup_disabled=0
         ;;
     *)
-        fail "E2E_CASE must be runsc-systrap, runsc-kvm, runsc-full, runsc-auto, kata, firecracker, firecracker-incremental, firecracker-virtiofs, firecracker-pvm, firecracker-pvm-incremental, firecracker-pvm-virtiofs, or runc"
+        fail "E2E_CASE must be runsc-systrap, runsc-kvm, runsc-full, runsc-incremental, kata, firecracker, firecracker-incremental, firecracker-virtiofs, firecracker-pvm, firecracker-pvm-incremental, firecracker-pvm-virtiofs, or runc"
         ;;
 esac
 

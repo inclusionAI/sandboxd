@@ -88,8 +88,8 @@ When sandboxd runs as a systemd system service, the observer joins a transient s
 | Policy | runsc (Systrap) | Firecracker and Firecracker PVM |
 |---|---|---|
 | `full` or omitted | Full checkpoint | Full snapshot |
-| `auto` | runsc selects the baseline and publishes a complete image | Existing VMM tier selection and explicit snapshot overrides |
-| `incremental` | Configuration error | Compatible spelling of `auto` |
+| `incremental` | runsc selects the baseline and publishes a complete image | Existing VMM tier selection and explicit snapshot overrides |
+| `auto` | Configuration error | Configuration error |
 | `reflink` | Configuration error | Configuration error |
 
 The common names describe policy. Snapshot formats, VM capabilities and
@@ -101,7 +101,7 @@ The default `full` policy serializes memory and writable-layer pages.
 A file-backed tmpfs explicitly requested by the sandbox uses the existing
 managed filestore format. The runtime can clone the anonymous files under
 the freeze lock on a compatible filesystem. This is a property of that
-mount type. The only alternate node checkpoint policy is `auto`.
+mount type. The only alternate node checkpoint policy is `incremental`.
 
 Restore detects this artifact layout independently of the current save mode. Before the existing Restore control RPC, sandboxd passes the artifact directory and `--filestore-clone-on-adopt=true` to `runsc create`. Each target adopts a private, immediately unlinked CoW copy; it never consumes or mutates the saved filestores. The caller can reuse the checkpoint. Restored filestores use private copies after restoration, but checkpoint memory-image and split-page files must remain available while background page loading can access them. Runsc verifies mount identities, sizes and sampled fingerprints. Sandboxd rejects partial manifests, symlinks and artifact names that escape the checkpoint directory. Checkpoints without the filestores directory retain the legacy restore path.
 
@@ -111,9 +111,9 @@ Save and restore must use matching runtime builds. Drain sandboxes before replac
 
 Runsc checkpoints preserve managed `/etc/hosts` contents and existence, including empty or deleted files, without replay or regeneration for a new IP. For the writable layout, retain top-level `managed-hosts.json` and SHA-256-verified `rootfs-seed.tar` with the native checkpoint; the source sandbox may be deleted. Corrupt artifacts, incompatible layouts, checkpoint outputs overlapping the source bundle or another active output, and restore inputs overlapping the target bundle are rejected; output reservations last through cleanup. Old snapshots keep their original hosts layout; new-layout snapshots are not guaranteed to work with older sandboxd. Caller-owned mounts remain external.
 
-## Automatic runsc checkpoints
+## Incremental runsc checkpoints
 
-The experimental `auto` policy delegates incremental tracking and publication to a matching Systrap runsc build. It requires no parent path, generation selection, Python composer or reflink probe. Use the complete matching runtime bundle on both nodes. The default remains `full`.
+The experimental `incremental` policy delegates incremental tracking and publication to a matching Systrap runsc build. It requires no parent path, generation selection, Python composer or reflink probe. Use the complete matching runtime bundle on both nodes. The default remains `full`.
 
 ```toml
 [plugin.runtime.checkpoint_sync]
@@ -121,7 +121,7 @@ sync_output = true
 
 [plugin.runtime.runsc]
 platform = "systrap"
-checkpoint_mode = "auto"
+checkpoint_mode = "incremental"
 background_restore = true
 lazy_demand_only = true
 restore_map_unit = 65536
@@ -137,16 +137,16 @@ Request uncompressed checkpoints. This mode supports a single writable root file
 ### Migrating from the experimental daemon publisher
 
 Drain every live instance and complete pending saves using the original
-paired binaries before changing formats. The old publisher wrote
-`incremental.json` and used a private `.generations` directory. Keep that directory until recovery finishes. Both legacy policy names
-(`incremental` and `reflink`) are rejected during configuration.
+paired binaries before changing formats. Keep the original pair for old
+images. A nonempty local `.generations` directory blocks startup, and
+restore rejects a legacy `incremental.json` receipt. Recover or retire that
+state with the old binaries before switching.
 
-Replace the experimental runsc mode `incremental` with `auto`, remove
-`memory_dirty_tracking` and install the matching runsc bundle. Use the
-reference store described above for two views. The automatic policy owns
-the generation and assembles a complete image. No Python publisher runs.
-Old experimental images remain consumable with their original binary pair.
-The Firecracker checkpoint policy is unchanged.
+The name `incremental` stays the same. The old publisher and its wire
+format have been removed. Remove `memory_dirty_tracking`, install the
+matching bundle and start a fresh chain. The first capture is full.
+Use the [dual-view reference store](#dual-view-incremental-checkpoints) for two views. Runsc owns the
+generation and assembles a complete image. Firecracker is unchanged.
 
 ## Checkpoint output synchronization
 
@@ -287,7 +287,7 @@ artifact; checkpoint success is reported only after the manifest is published.
   `Full`; an explicit `Full` is allowed; an explicit `SoftDirty` or
   `Incremental` is rejected with a configuration error rather than silently
   reinterpreted. An unknown `checkpoint_mode` value fails sandboxd startup.
-- **`checkpoint_mode = "auto"`** (Firecracker also accepts `"incremental"` for existing deployments, requires a fork VMM with the
+- **`checkpoint_mode = "incremental"`** (requires a fork VMM with the
   incremental snapshot API): an empty `snapshot_type` keeps the automatic
   tier selection (a pagemap `Incremental` generation against the memory file
   a restore loaded, `SoftDirty` windows against a previous checkpoint
@@ -297,7 +297,7 @@ artifact; checkpoint success is reported only after the manifest is published.
   requires the restore-established pagemap base and fails otherwise. An
   explicit `SoftDirty` requires a usable base.
 
-Runsc ignores this per-request field. The node selects full or auto.
+Runsc ignores this per-request field. The node selects full or incremental.
 
 Lineage-loss rules: the VMM keeps its soft-dirty ledger in process memory, and
 an armed ledger writes only the window delta regardless of which base sandboxd
@@ -705,14 +705,14 @@ Managed profile Registry transport is operator-owned and keyed by the complete R
 
 Runtime snapshots preserve process credentials during checkpoint and restore. `StartRequest.process_user` configures the target OCI bundle user: fresh starts use it to launch a process, while restore resumes credentials from the runtime snapshot. Callers supply compatible target OCI configuration; runsc validates its User against the checkpoint spec. Omitting the field retains the configured base user. `SandboxStatus.process_user` reports that bundle configuration rather than observing credentials inside the resumed snapshot. Callers own business-identity and shared-storage configuration. See [initial process UID/GID](process-user.md) for fresh-start defaults and filesystem preparation.
 
-## Retained automatic checkpoints
+## Dual-view incremental checkpoints
 
-For dual-view automatic mode use these settings with a matching runsc supporting `checkpoint --copy-sources`. Set `checkpoint_sync.sync_output = true` on the runtime. Remove the single-view pin option from extra_args.
+For dual-view incremental mode use these settings with a matching runsc supporting `checkpoint --copy-sources`. Set `checkpoint_sync.sync_output = true` on the runtime. Remove the single-view pin option from extra_args.
 
 ```toml
 [plugin.runtime.runsc]
 platform = "systrap"
-checkpoint_mode = "auto"
+checkpoint_mode = "incremental"
 checkpoint_rw_root = "/shared"
 checkpoint_ro_root = "/read"
 checkpoint_reference_root = "/catalog"

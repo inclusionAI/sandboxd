@@ -259,7 +259,7 @@ type RunscConfig struct {
 	// an explicitly empty list disables that default.
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
 	// CheckpointMode selects full page serialization (default) or automatic
-	// tracking and publication by runsc ("auto").
+	// tracking and publication by runsc ("incremental").
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
 	// CheckpointDirectIO uses direct I/O for uncompressed checkpoint pages.
 	CheckpointDirectIO bool `toml:"checkpoint_direct_io" json:"checkpointDirectIO"`
@@ -316,8 +316,7 @@ type FirecrackerConfig struct {
 	ShrinkBeforeCheckpoint bool `toml:"shrink_before_checkpoint" json:"shrinkBeforeCheckpoint"`
 	// CheckpointMode selects the checkpoint algorithm Firecracker uses.
 	// "full" (the default, and the meaning of an unset value) writes every
-	// generation as a Full snapshot. "auto" (also "incremental" on this
-	// backend for existing deployments) enables the three-tier
+	// generation as a Full snapshot. "incremental" enables the three-tier
 	// chain against a VMM that supports Incremental and SoftDirty snapshots.
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
 	// VirtioFSEnabled allows directory-backed root filesystems and read-only
@@ -419,8 +418,8 @@ func NormalizeRunscPlatform(value string) (string, error) {
 
 // Node checkpoint policies. Each runtime chooses its own capture algorithm.
 const (
-	CheckpointModeFull = "full"
-	CheckpointModeAuto = "auto"
+	CheckpointModeFull        = "full"
+	CheckpointModeIncremental = "incremental"
 )
 
 // NormalizeRunscCheckpointMode validates the node-owned checkpoint policy.
@@ -428,10 +427,10 @@ func NormalizeRunscCheckpointMode(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", CheckpointModeFull:
 		return CheckpointModeFull, nil
-	case CheckpointModeAuto:
-		return CheckpointModeAuto, nil
+	case CheckpointModeIncremental:
+		return CheckpointModeIncremental, nil
 	default:
-		return "", fmt.Errorf("runsc checkpoint_mode must be full or auto, got %q", value)
+		return "", fmt.Errorf("runsc checkpoint_mode must be full or incremental, got %q", value)
 	}
 }
 

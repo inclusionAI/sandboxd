@@ -479,7 +479,7 @@ EOF
     if [ -n "${RUNSC_CHECKPOINT_MODE:-}" ]; then
         e2e_runsc_checkpoint_mode_cfg="$(printf 'checkpoint_mode = "%s"' "${RUNSC_CHECKPOINT_MODE:-}")"
     fi
-    if [ "${RUNSC_CHECKPOINT_MODE:-}" = "auto" ]; then
+    if [ "${RUNSC_CHECKPOINT_MODE:-}" = "incremental" ]; then
         # Keep live and saved filestores on the same host XFS fixture;
         # the ordinary bounded ext4 filestore is a different filesystem.
         filestore_size_cfg='filestore_dir_size = ""'
@@ -984,7 +984,7 @@ run_checkpoint_restore_check() {
     local rootfs="$2"
     local suffix="${runtime}"
     local compress=true
-    if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = auto ]; then
+    if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
         compress=false
     fi
     local storage_mb=64
@@ -1100,7 +1100,7 @@ run_checkpoint_restore_check() {
             --leave-running=true
         # Accept both the legacy v1 single-file archive and the v2 directory
         # layout (manifest.json + vmstate + memory + overlay.ext4).
-        if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = auto ]; then
+        if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
             jq -e '.version == 1 and (.generation | length > 0) and .root.file == "filestore-0"' \
                 "${checkpoint_dir}/runsc/manifest.json" >/dev/null ||
                 fail "${suffix} invalid automatic checkpoint"
@@ -1422,7 +1422,7 @@ run_runsc_clone_check() {
     local restored_point="${checkpoint_dir}-after-restore"
     local before_hash after_hash
     local -a saved=("${checkpoint_dir}/checkpoint.img")
-    if [ "${RUNSC_CHECKPOINT_MODE}" = auto ]; then
+    if [ "${RUNSC_CHECKPOINT_MODE}" = incremental ]; then
         saved=("${checkpoint_dir}"/runsc/*)
     fi
     before_hash="$(sha256sum "${saved[@]}")"

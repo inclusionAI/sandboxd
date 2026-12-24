@@ -28,6 +28,7 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewRunscHandlerUsesSharedLogFile(t *testing.T) {
@@ -47,7 +48,7 @@ func TestNewRunscHandlerUsesSharedLogFile(t *testing.T) {
 }
 
 func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
-	for _, mode := range []string{"full", "auto"} {
+	for _, mode := range []string{"full", "incremental"} {
 		for _, background := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mode=%s/background=%t", mode, background), func(t *testing.T) {
 				base := t.TempDir()
@@ -65,7 +66,7 @@ func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
 				client := handler.runsc.(*Client)
 				assert.True(t, client.Options.CheckpointDirectIO)
 				assert.Equal(t, background, client.Options.BackgroundRestore)
-				assert.Equal(t, mode == "auto", client.Options.AutomaticCheckpoints)
+				assert.Equal(t, mode == "incremental", client.Options.AutomaticCheckpoints)
 			})
 		}
 	}
@@ -106,6 +107,17 @@ func TestNewRunscHandlerRejectsInvalidPlatform(t *testing.T) {
 	assert.ErrorContains(t, err, "runsc platform must be")
 }
 
+func TestRunscProbeChecksModeValue(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "runsc")
+	require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+case "$1" in
+  --checkpoint-mode=incremental) exit 128 ;;
+  *) echo --checkpoint-mode ;;
+esac
+`), 0755))
+	require.ErrorContains(t, probeRunscFlags(context.Background(), bin, false, false, true, false), "--checkpoint-mode=incremental")
+}
+
 func TestNewRunscHandlerRejectsMissingFilestore(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "sandboxd", "root")
 	_, err := NewHandler(config.Config{RootDir: rootDir}, "/usr/local/bin/runsc", nil)
@@ -134,7 +146,7 @@ exit 0
 
 	cfg := config.Config{RootDir: filepath.Join(base, "root")}
 	cfg.RuntimeConfig.FilestoreDir = "rel-cache"
-	cfg.RuntimeConfig.Runsc.CheckpointMode = "auto"
+	cfg.RuntimeConfig.Runsc.CheckpointMode = "incremental"
 	cfg.RuntimeConfig.Runsc.Platform = config.RunscPlatformSystrap
 
 	handler, err := NewHandler(cfg, bin, nil)

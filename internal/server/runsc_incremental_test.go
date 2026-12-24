@@ -61,7 +61,7 @@ func TestUnknownRunscOption(t *testing.T) {
 	require.NoError(t, decodeNodeConfig([]byte(`
 [plugin.runtime.runsc]
 platform = "systrap"
-checkpoint_mode = "auto"
+checkpoint_mode = "incremental"
 lazy_demand_only = true
 restore_map_unit = 4096
 restore_concurrency = 4
@@ -71,7 +71,7 @@ checkpoint_rw_root = "/rw"
 checkpoint_ro_root = "/ro"
 extra_args = []
 `), &cfg))
-	require.Equal(t, "auto", cfg.RuntimeConfig.Runsc.CheckpointMode)
+	require.Equal(t, "incremental", cfg.RuntimeConfig.Runsc.CheckpointMode)
 	require.Empty(t, cfg.RuntimeConfig.Runsc.ExtraArgs)
 	require.NotNil(t, cfg.RuntimeConfig.Runsc.ExtraArgs)
 	require.NoError(t, decodeNodeConfig([]byte("[Plugin.RuNtime.RunSC]\nCheckPoint_Mode=\"full\""), &cfg))
@@ -267,7 +267,7 @@ func publicationService(t *testing.T, root, rw, ro string) (*sandboxService, *ru
 	cfg := config.Config{RootDir: root}
 	cfg.DisableCgroup = true
 	cfg.RuntimeConfig.FilestoreDir = fs
-	cfg.RuntimeConfig.Runsc = config.RunscConfig{CheckpointMode: "auto", Platform: "systrap", CheckpointRWRoot: rw, CheckpointRORoot: ro, LazyDemandOnly: true}
+	cfg.RuntimeConfig.Runsc = config.RunscConfig{CheckpointMode: "incremental", Platform: "systrap", CheckpointRWRoot: rw, CheckpointRORoot: ro, LazyDemandOnly: true}
 	if os.Getenv("TEST_RUNSC_FULL") == "1" {
 		cfg.RuntimeConfig.Runsc = config.RunscConfig{Platform: "systrap"}
 	}
@@ -320,7 +320,7 @@ func TestRunscPreflight(t *testing.T) {
 		t.Skip("requires two runtime builds")
 	}
 	cfg := config.Config{RootDir: t.TempDir()}
-	cfg.RuntimeConfig.Runsc.CheckpointMode = "auto"
+	cfg.RuntimeConfig.Runsc.CheckpointMode = "incremental"
 	cfg.RuntimeConfig.Runsc.Platform = "systrap"
 	cfg.RuntimeConfig.FilestoreDir = os.Getenv("INCREMENTAL_XFS")
 	check := func(bin, want string) {
@@ -334,5 +334,5 @@ func TestRunscPreflight(t *testing.T) {
 	check(bin, "require systrap")
 	cfg.RuntimeConfig.Runsc.Platform = "systrap"
 	cfg.RuntimeConfig.Runsc.CheckpointMode = "reflink"
-	check(bin, "full or auto")
+	check(bin, "full or incremental")
 }

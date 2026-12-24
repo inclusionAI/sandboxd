@@ -90,7 +90,7 @@ Hosted CI runners must provide the required kernel features. The workflow instal
 The `runsc-full` case explicitly selects the default policy and verifies
 repeated online saves, independent restores, private writes, immutable
 checkpoint files, another save after restore and deletion of the source.
-Use `E2E_CASE=runsc-auto` with a matching release that advertises
+Use `E2E_CASE=runsc-incremental` with a matching release that advertises
 `--checkpoint-mode` for the same scenario with automatic publication.
 The released runtime pin still predates that option. The automatic case
 fails preflight against it. The regular matrix exercises explicit full

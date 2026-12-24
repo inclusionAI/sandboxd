@@ -239,9 +239,9 @@ func markManagedFilestores(t *testing.T, c *Client) {
 func TestHandlerRejectsRetiredModes(t *testing.T) {
 	cfg := config.Config{RootDir: filepath.Join(t.TempDir(), "root")}
 	cfg.RuntimeConfig.FilestoreDir = t.TempDir()
-	for _, mode := range []string{"reflink", "incremental"} {
+	for _, mode := range []string{"reflink", "auto"} {
 		cfg.RuntimeConfig.Runsc.CheckpointMode = mode
-		if _, err := NewHandler(cfg, "runsc", nil); err == nil || !strings.Contains(err.Error(), "full or auto") {
+		if _, err := NewHandler(cfg, "runsc", nil); err == nil || !strings.Contains(err.Error(), "full or incremental") {
 			t.Fatalf("mode %q: %v", mode, err)
 		}
 	}

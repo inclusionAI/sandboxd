@@ -198,6 +198,9 @@ func rejectIncomplete(dir string) error {
 			return err
 		}
 		for _, entry := range entries {
+			if entry.Name() == "incremental.json" {
+				return errors.New("legacy incremental.json checkpoint requires the original sandboxd and runsc pair")
+			}
 			if entry.Name() == "memory-delta.json" || strings.HasSuffix(entry.Name(), ".resume-publish.tmp") {
 				// Even a dangling link is evidence of incomplete publication.
 				if _, err := os.Lstat(filepath.Join(path, entry.Name())); err != nil {

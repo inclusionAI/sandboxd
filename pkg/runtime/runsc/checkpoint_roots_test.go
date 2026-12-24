@@ -56,6 +56,15 @@ func TestCheckpointProbeRejectsWritableAndMissing(t *testing.T) {
 	require.Equal(t, "intact", string(data))
 }
 
+func TestLegacyCheckpointReceipt(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "incremental.json"), []byte("{}"), 0600))
+	_, _, err := openRestoreFiles(filepath.Join(dir, checkpointImageName))
+	require.ErrorContains(t, err, "legacy incremental.json")
+	_, err = prepareAutomaticImage(filepath.Join(dir, checkpointImageName))
+	require.ErrorContains(t, err, "legacy incremental.json")
+}
+
 func TestIncompleteRestoreMarker(t *testing.T) {
 	for _, name := range []string{"memory-delta.json", "checkpoint.resume-publish.tmp", "filestores/filestores.resume-publish.tmp"} {
 		dir := t.TempDir()

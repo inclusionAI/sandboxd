@@ -87,7 +87,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	}
 	root := cfg.RootDir
 	rc := cfg.RuntimeConfig.Runsc
-	automatic := checkpointMode == config.CheckpointModeAuto
+	automatic := checkpointMode == config.CheckpointModeIncremental
 	if automatic && platform != config.RunscPlatformSystrap {
 		return nil, errors.New("incremental checkpoints require systrap")
 	}
@@ -106,6 +106,9 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	}
 	if err := validateCreateFlags(rc.ExtraArgs, rc.RestoreMapUnit); err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
+	}
+	if err := rejectLegacyGenerations(filestoreDir); err != nil {
+		return nil, err
 	}
 	if err := probeRunscFlags(context.Background(), bin, rc.LazyDemandOnly, rc.RestoreMapUnit > 0, automatic, store != nil); err != nil {
 		return nil, err

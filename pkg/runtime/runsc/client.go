@@ -30,9 +30,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/inclusionAI/sandboxd/config"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
+
+const incrementalModeFlag = "--checkpoint-mode=" + config.CheckpointModeIncremental
 
 const (
 	contMgrSetNetworkArgs     = "containerManager.SetNetworkArgs"
@@ -184,7 +187,7 @@ func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 		if args.ManagedFilestores || args.FilestoreAdoptDir != "" {
 			return errors.New("automatic checkpoints cannot use separate managed filestores")
 		}
-		cmdArgs = append(cmdArgs, "--checkpoint-mode=auto")
+		cmdArgs = append(cmdArgs, incrementalModeFlag)
 	}
 	if c.Options.AutomaticCheckpoints || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
 		// Older kernels require identical mount objects for FICLONE. Fresh

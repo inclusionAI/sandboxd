@@ -38,7 +38,7 @@ func TestAutomaticCheckpointFiles(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(dir, checkpointImageName), filepath.Join(dir, checkpointPagesName)))
 	_, err = prepareAutomaticImage(img)
 	require.Error(t, err)
-	require.Error(t, validateExtraArgs([]string{"--checkpoint-mode=auto"}))
+	require.Error(t, validateExtraArgs([]string{"--checkpoint-mode=incremental"}))
 }
 
 func TestAutomaticStopPending(t *testing.T) {
@@ -53,4 +53,15 @@ func TestAutomaticStopPending(t *testing.T) {
 	pending, err = h.CheckpointPending("x")
 	require.NoError(t, err)
 	require.True(t, pending)
+}
+
+func TestLegacyGenerationsMustBeDrained(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, rejectLegacyGenerations(root))
+	dir := filepath.Join(root, ".generations", "owner")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	path := filepath.Join(dir, "pending.json")
+	require.NoError(t, os.WriteFile(path, []byte("pending"), 0600))
+	require.ErrorContains(t, rejectLegacyGenerations(root), "drain")
+	require.FileExists(t, path)
 }

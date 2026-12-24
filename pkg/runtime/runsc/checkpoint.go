@@ -20,11 +20,29 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 )
+
+// Never sweep a stopped capture owned by a different runtime format.
+// Keep the old pair available to finish or explicitly discard it.
+func rejectLegacyGenerations(filestore string) error {
+	dir := filepath.Join(filestore, ".generations")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return fmt.Errorf("legacy runsc state in %s: drain using the original sandboxd and runsc pair before upgrade", dir)
+	}
+	return nil
+}
 
 func fsyncDir(path string) error {
 	f, err := os.Open(path)
@@ -73,14 +91,23 @@ func probeRunscFlags(ctx context.Context, bin string, demand, unit, automatic, r
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	flags := make(map[string]bool)
-	// Top-level help lists only common flags. The checkpoint command
-	// prints its own options and exits with status 128.
-	for _, args := range [][]string{{"--help"}, {"flags"}, {"checkpoint", "--help"}} {
+	// Validate the value too. Experimental builds listed the same flag
+	// but only understood a different spelling. Top-level --help exits
+	// before validating global options, whereas flags parses them.
+	global := []string{"flags"}
+	if automatic {
+		global = []string{incrementalModeFlag, "flags"}
+	}
+	commands := [][]string{global}
+	if retained {
+		commands = append(commands, []string{"checkpoint", "--help"})
+	}
+	for _, args := range commands {
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.WaitDelay = time.Second
 		out, err := cmd.CombinedOutput()
-		if err != nil && !(len(args) == 2 && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 128) {
-			return fmt.Errorf("probe runsc %v: %w", args, err)
+		if err != nil && !(args[0] == "checkpoint" && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 128) {
+			return fmt.Errorf("runsc %s lacks required options %v: %w", bin, args, err)
 		}
 		for line := range strings.Lines(string(out)) {
 			fields := strings.Fields(line)
