@@ -596,18 +596,16 @@ fragment_key(struct policy_v3_value *policy, __u32 ifindex, struct iphdr *iph, _
 static __always_inline int deliver_path(struct __sk_buff *skb, __u8 direction,
                                         struct policy_v3_value *policy, __u32 path)
 {
-    if (direction == ACL_EGRESS) {
-        skb->mark = (skb->mark & ~PATH_MASK) | path;
-        /* Enter L3 on the bridge master directly. br_netfilter can otherwise
-         * run TPROXY before the bridge hands the skb to the IPv4 stack,
-         * losing the assigned socket at the handoff. */
-        if (path == PATH_PROXY) {
-            if (!policy->bridge_ifindex || bpf_skb_change_type(skb, PACKET_HOST))
-                return TC_ACT_SHOT;
-            return bpf_redirect(policy->bridge_ifindex, BPF_F_INGRESS);
-        }
-    }
-    return TC_ACT_OK;
+    if (direction != ACL_EGRESS || !policy->dns_epoch)
+        return TC_ACT_OK;
+
+    /* All selected IPv4 traffic enters L3 on the master. This preserves the
+     * TPROXY socket and makes the same-bridge FORWARD guard cover DIRECT and
+     * replies too, without a separate bridge-family forwarding hook. */
+    skb->mark = (skb->mark & ~PATH_MASK) | path;
+    if (!policy->bridge_ifindex || bpf_skb_change_type(skb, PACKET_HOST))
+        return TC_ACT_SHOT;
+    return bpf_redirect(policy->bridge_ifindex, BPF_F_INGRESS);
 }
 
 static __always_inline int deliver_fragment(struct __sk_buff *skb, struct policy_v3_value *policy,
@@ -618,7 +616,9 @@ static __always_inline int deliver_fragment(struct __sk_buff *skb, struct policy
         return TC_ACT_SHOT;
     struct fragment_value saved = *value;
     if (!policy->dns_epoch || key->protocol != PROTOCOL_TCP)
-        return saved.peer_epoch == epoch && saved.expires_at >= now ? TC_ACT_OK : TC_ACT_SHOT;
+        return saved.peer_epoch == epoch && saved.expires_at >= now
+                   ? deliver_path(skb, key->direction, policy, PATH_DIRECT)
+                   : TC_ACT_SHOT;
     /* Generation is part of the key. DNS changes cannot reroute a datagram. */
     if (!saved.path || !saved.dns_epoch || saved.expires_at <= now)
         return TC_ACT_SHOT;
@@ -875,8 +875,6 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
         return TC_ACT_SHOT;
     protocol = iph->protocol;
     fragment = bpf_ntohs(iph->frag_off);
-    if (policy->dns_epoch && direction == ACL_EGRESS)
-        skb->mark = (skb->mark & ~PATH_MASK) | PATH_DIRECT;
     bool selective = policy->dns_epoch && protocol == PROTOCOL_TCP;
     __u32 fragment_path = selective ? PATH_DIRECT : 0;
     __u64 epoch = selective ? policy->dns_epoch : 0;
@@ -919,7 +917,7 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
             related_icmp(l4, data_end, policy, ifindex, direction, now, &allowed_until)) {
             if (first_fragment)
                 remember_fragment(&frag_key, now, allowed_until, fragment_path, epoch);
-            return TC_ACT_OK;
+            return deliver_path(skb, direction, policy, PATH_DIRECT);
         }
         if (icmp->type == ICMP_ECHO || icmp->type == ICMP_ECHOREPLY) {
             peer_port = icmp->un.echo.id;
@@ -935,7 +933,7 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
             return TC_ACT_SHOT;
         if (first_fragment)
             remember_fragment(&frag_key, now, 0, fragment_path, epoch);
-        return TC_ACT_OK;
+        return deliver_path(skb, direction, policy, PATH_DIRECT);
     }
 
     /* Removing the last PROXY rule restores the ordinary generation-scoped
@@ -957,7 +955,7 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
     if (!policy->traffic_enabled) {
         if (first_fragment)
             remember_fragment(&frag_key, now, 0, fragment_path, epoch);
-        return TC_ACT_OK;
+        return deliver_path(skb, direction, policy, PATH_DIRECT);
     }
 
     if (selective)
@@ -967,7 +965,7 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
         connection_allowed(&conn_key, now, refresh, &allowed_until, epoch)) {
         if (first_fragment)
             remember_fragment(&frag_key, now, allowed_until, fragment_path, epoch);
-        return TC_ACT_OK;
+        return deliver_path(skb, direction, policy, PATH_DIRECT);
     }
 
     /* ICMP identifiers are state only; ICMP policy rules do not match ports. */
@@ -985,7 +983,7 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
     }
     if (first_fragment)
         remember_fragment(&frag_key, now, decision.expires_at, fragment_path, epoch);
-    return TC_ACT_OK;
+    return deliver_path(skb, direction, policy, PATH_DIRECT);
 }
 
 SEC("tc/sandboxd_acl_egress")

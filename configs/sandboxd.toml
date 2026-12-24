@@ -30,9 +30,13 @@ enable_local_dnat = false
 # resolv.conf files and listens on sandbox0 TCP/UDP port 53. Drain the node
 # before changing this from false to true.
 enable_network_acl = false
-# Optional runsc IPv4 TCP delivery. Requires bpfnat, network ACL and a
-# trusted IP_TRANSPARENT listener in the bridge namespace. Zero disables.
+# Optional IPv4 TCP delivery. Requires network ACL, nft TPROXY and a
+# trusted IP_TRANSPARENT listener in the bridge namespace. The iptables
+# backend uses TC flower, skbedit and mirred. Zero disables delivery.
 selective_egress_port = 0
+# Optional bridge-only runtime control. Requires network ACL and nftables.
+# Also directs selective delivery to the exact bridge IPv4 when enabled.
+bridge_control_port = 0
 # Bound in-flight UDP requests and TCP connections before allocating handler
 # goroutines or upstream sockets. A zero value uses these defaults.
 dns_proxy_concurrency_limit = 256
@@ -66,7 +70,7 @@ max_instance_num = 32
 # Managed DNS upstreams and search/options; also the default direct resolver.
 # resolv_conf_path = "/etc/resolv.conf"
 # Optional resolver for any sandbox that does not use managed DNS, including
-# runc and all runtimes when network ACLs are disabled. Empty inherits the
+# runc without a policy and all runtimes when network ACLs are disabled. Empty inherits the
 # setting above. Existing runtime or explicit resolver mounts take precedence.
 # Nameservers must be reachable from the sandbox; this does not add forwarding.
 # direct_resolv_conf_path = "/etc/sandboxd/direct-resolv.conf"

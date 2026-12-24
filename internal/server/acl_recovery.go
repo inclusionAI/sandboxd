@@ -12,6 +12,7 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager/networkacl"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
@@ -107,8 +108,18 @@ func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string
 			}
 		}
 	}
+	runc, err := h.runcRestoreIDs(active, owners)
+	if err != nil {
+		return err
+	}
 	if err := restore(context.Background(), active, retained); err != nil {
 		return err
+	}
+	// A failed binding validation must not change any mounted resolver.
+	for _, id := range runc {
+		if err := h.syncRuncResolver(id, h.aclMgr.HasPolicy(id), nil); err != nil {
+			return fmt.Errorf("restore runc DNS for %s: %w", id, err)
+		}
 	}
 	if !h.runscACLRecoveryPending.Load() {
 		return nil
@@ -164,7 +175,7 @@ func (h *sandboxService) collectACLBindings(states []*svc.State, unknownRunsc, r
 		}
 	}
 	for _, current := range h.sandboxManager.List() {
-		if current == nil || current.Metadata == nil || current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
+		if current == nil || current.Metadata == nil {
 			continue
 		}
 		id := current.Metadata.ID
@@ -212,8 +223,64 @@ func (h *sandboxService) aclBinding(id string) (networkacl.Binding, error) {
 	if err != nil {
 		return networkacl.Binding{}, fmt.Errorf("decode network resource for sandbox %s: %w", id, err)
 	}
-	if network.Interface == nil || network.Interface.Name == "" {
+	return networkBinding(id, network)
+}
+
+func networkBinding(id string, network *networkmanager.NetResource) (networkacl.Binding, error) {
+	if network == nil || network.Interface == nil || network.Interface.Name == "" {
 		return networkacl.Binding{}, fmt.Errorf("sandbox %s network endpoint is missing", id)
 	}
-	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: network.Interface.Name}, nil
+	host := network.Interface.Name
+	if network.Lifecycle == networkmanager.InterfaceLifecycleEphemeral {
+		// The allocated peer moves into runc's namespace. Only its paired
+		// host link is visible to TC and the bridge netfilter hooks.
+		hv, peer := util.IpToVeth(network.Ip.String())
+		if network.Ip.To4() == nil || network.EndpointType != networkmanager.EndpointTypeVeth || host != peer {
+			return networkacl.Binding{}, fmt.Errorf("sandbox %s has inconsistent veth metadata", id)
+		}
+		host = hv
+	}
+	return networkacl.Binding{SandboxID: id, IP: network.Ip, HostVeth: host, GuestMAC: network.GuestHardwareAddr()}, nil
+}
+
+// A crash after runtime deletion and ACL retirement can leave metadata.
+// Skip only when both the owner and a fresh native inventory row are
+// missing. Live or unknown instances still require strict ACL restore.
+func (h *sandboxService) runcRestoreIDs(active map[string]networkacl.Binding, owners []string) ([]string, error) {
+	if h.aclMgr == nil {
+		return nil, nil
+	}
+	known := make(map[string]bool, len(owners))
+	for _, id := range owners {
+		known[id] = true
+	}
+	var ids []string
+	inspected := false
+	for id := range active {
+		current, err := h.sandboxManager.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		if current.Metadata.RuntimeHandler != config.RuntimeNameRunc {
+			continue
+		}
+		if !known[id] && !inspected {
+			states, err := h.sandboxManager.RuntimeInventory(config.RuntimeNameRunc, 10*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			for _, state := range states {
+				if state != nil {
+					known[state.ID] = true
+				}
+			}
+			inspected = true
+		}
+		if !known[id] {
+			delete(active, id)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
