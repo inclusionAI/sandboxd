@@ -441,11 +441,11 @@ func (h *sandboxService) deleteAttemptTimeout() time.Duration {
 // A stopped runsc sandbox can retain a publication even if its metadata is missing.
 func (h *sandboxService) checkPendingCheckpoint(runtimeName, id string) error {
 	handler, _ := h.serviceHandler.Get(runtimeName)
-	publisher, ok := handler.(svc.CheckpointPublisher)
+	publisher, ok := handler.(svc.CheckpointRecovery)
 	if !ok {
 		return nil
 	}
-	_, pending, err := publisher.CheckpointState(id)
+	pending, err := publisher.CheckpointPending(id)
 	if pending {
 		return errord.ToGRPCf(errord.ErrFailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: %s", id)
 	}

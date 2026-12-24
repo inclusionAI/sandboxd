@@ -63,23 +63,20 @@ type Client struct {
 }
 
 type Options struct {
-	catalog               *catalog
-	IncrementalFilestores bool
-	AutomaticCheckpoints  bool
-	LazyDemandOnly        bool
-	RestoreMapUnit        uint64
-	checkpointRoots       checkpointRoots
-	MemoryDirtyTracking   bool
-	ExtraArgs             []string
-	Platform              string
-	FilestoreDir          string
-	OverlayTmpfsSize      string
-	DebugLogPath          string
-	IgnoreCgroups         bool
-	PlatformDevicePath    string
-	CheckpointDirectIO    bool
-	BackgroundRestore     bool
-	ReflinkFilestores     bool
+	catalog              *catalog
+	AutomaticCheckpoints bool
+	LazyDemandOnly       bool
+	RestoreMapUnit       uint64
+
+	ExtraArgs          []string
+	Platform           string
+	FilestoreDir       string
+	OverlayTmpfsSize   string
+	DebugLogPath       string
+	IgnoreCgroups      bool
+	PlatformDevicePath string
+	CheckpointDirectIO bool
+	BackgroundRestore  bool
 }
 
 type StartArgs struct {
@@ -113,8 +110,6 @@ func NewClientWithOptions(binary, rootDir string, options Options) *Client {
 		Options: options,
 	}
 }
-
-var errGenerationSetup = errors.New("create generation state")
 
 // Create performs the single required runsc binary exec. It intentionally uses
 // regular files for stdio so the boot/gofer processes do not inherit pipes held
@@ -185,41 +180,20 @@ func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 		rootOverlay = RootFileOverlay(c.Options.FilestoreDir, c.Options.OverlayTmpfsSize)
 	}
 	cmdArgs = append(cmdArgs, "--overlay2="+rootOverlay)
-	incremental := c.Options.IncrementalFilestores && !args.ManagedFilestores && !args.ReadonlyRootfs
-	if args.ManagedFilestores && c.Options.checkpointRoots.rw != "" {
-		return errors.New("multiple managed filestores require a single reflink mount")
-	}
 	if c.Options.AutomaticCheckpoints {
 		if args.ManagedFilestores || args.FilestoreAdoptDir != "" {
 			return errors.New("automatic checkpoints cannot use separate managed filestores")
 		}
 		cmdArgs = append(cmdArgs, "--checkpoint-mode=auto")
 	}
-	if c.Options.AutomaticCheckpoints || incremental || c.Options.ReflinkFilestores || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
+	if c.Options.AutomaticCheckpoints || args.ManagedFilestores || args.FilestoreAdoptDir != "" {
 		// Older kernels require identical mount objects for FICLONE. Fresh
 		// backing files must use the launcher's mount, like checkpoint files.
 		cmdArgs = append(cmdArgs, "--filestore-parent-mountns=true")
 	}
 	if args.FilestoreAdoptDir != "" {
 		cmdArgs = append(cmdArgs, "--filestore-adopt-dir="+args.FilestoreAdoptDir)
-		if incremental {
-			cmdArgs = append(cmdArgs, "--filestore-lazy-restore=lazy")
-		} else {
-			cmdArgs = append(cmdArgs, "--filestore-clone-on-adopt=true")
-		}
-	}
-	if incremental {
-		if c.Options.MemoryDirtyTracking {
-			cmdArgs = append(cmdArgs, "--memory-dirty-tracking=write-protect")
-		}
-		if err := c.createGenerationState(args.ID, args.FilestoreAdoptDir); err != nil {
-			return fmt.Errorf("%w: %w", errGenerationSetup, err)
-		}
-		defer func() {
-			if retErr != nil {
-				retErr = errors.Join(retErr, c.removeGenerationState(args.ID))
-			}
-		}()
+		cmdArgs = append(cmdArgs, "--filestore-clone-on-adopt=true")
 	}
 	cmdArgs = append(cmdArgs, "create")
 	cmdArgs = append(cmdArgs,
@@ -514,11 +488,6 @@ func (c *Client) Checkpoint(
 		return fmt.Errorf("checkpoint image directory is empty for %s", id)
 	}
 
-	if active, err := c.hasGenerationState(id); err != nil {
-		return err
-	} else if active {
-		return errors.New("incremental checkpoint requires publication barrier")
-	}
 	args := append(c.globalArgs(), "checkpoint")
 	if compress {
 		args = append(args, "--compression=flate-best-speed")
@@ -569,9 +538,9 @@ func (c *Client) Checkpoint(
 }
 
 type restoreOpts struct {
-	AutoHead         bool        `json:"AutoHead,omitempty"`
-	MemoryGeneration string      `json:"memory_generation,omitempty"`
-	payload          filePayload `json:"-"`
+	AutoHead bool `json:"AutoHead,omitempty"`
+
+	payload filePayload `json:"-"`
 
 	HavePagesFile      bool
 	HaveDeviceFile     bool
@@ -665,23 +634,6 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 		payload:       filePayload{Files: files},
 		HavePagesFile: havePagesFile,
 		Background:    c.Options.BackgroundRestore || c.Options.LazyDemandOnly,
-	}
-	if havePagesFile && c.Options.MemoryDirtyTracking && !args.ManagedFilestores {
-		root, err := os.OpenRoot(filepath.Dir(imagePath))
-		if err != nil {
-			return err
-		}
-		defer root.Close()
-		receipt, err := readCompleteMemoryReceipt(root)
-		if err != nil {
-			return err
-		}
-		if receipt.Memory != nil {
-			if err := receipt.validatePages(files[2]); err != nil {
-				return err
-			}
-			opts.MemoryGeneration = receipt.Generation
-		}
 	}
 	device, err := c.openPlatformDevice()
 	if err != nil {
@@ -1053,21 +1005,6 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 			return err
 		}
 	}
-	active, err := c.hasGenerationState(id)
-	if err != nil {
-		return err
-	} else if active {
-		lock, err := lockGeneration(c.generationState(id))
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
-		if pending, err := pendingCapture(c.generationState(id)); err != nil {
-			return err
-		} else if pending {
-			return errors.New("CHECKPOINT_PUBLISH_PENDING")
-		}
-	}
 	pending, _ := c.startupWaits.Load(id)
 	args := append(c.globalArgs(), "delete")
 	if force {
@@ -1093,9 +1030,6 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 	}
 	if c.Options.catalog != nil {
 		return c.Options.catalog.release(id)
-	}
-	if active {
-		return c.removeLockedGeneration(id)
 	}
 	return nil
 }

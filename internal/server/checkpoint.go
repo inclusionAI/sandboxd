@@ -111,10 +111,10 @@ func (h *sandboxService) Checkpoint(
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "checkpoint source %s changed or stopped", request.ID)
 	}
 	sandbox = current
-	publisher, _ := handler.(svc.CheckpointPublisher)
-	var incremental, retry bool
+	publisher, _ := handler.(svc.CheckpointRecovery)
+	var retry bool
 	if publisher != nil {
-		incremental, retry, err = publisher.CheckpointState(request.ID)
+		retry, err = publisher.CheckpointPending(request.ID)
 		if err != nil {
 			return nil, errord.ToGRPC(err)
 		}
@@ -148,14 +148,10 @@ func (h *sandboxService) Checkpoint(
 			resources = sandbox.Status.Get().Resources
 		}
 	}
-	release := func() {}
-	// Only daemon-managed captures preserve an auxiliary copy for replay.
-	if !retry || !incremental {
-		release, err = h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.Labels[managedCollectionLabel], directory.path)
-		if err != nil {
-			cleanupErr := directory.cleanup()
-			return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare managed runtime checkpoint: %w", err), cleanupErr))
-		}
+	release, err := h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.Labels[managedCollectionLabel], directory.path)
+	if err != nil {
+		cleanupErr := directory.cleanup()
+		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare managed runtime checkpoint: %w", err), cleanupErr))
 	}
 	var syncDuration time.Duration
 	syncOutput := func(ctx context.Context, path string) error {
@@ -182,9 +178,6 @@ func (h *sandboxService) Checkpoint(
 				LeaveRunning: request.LeaveRunning,
 				SnapshotType: request.SnapshotType,
 			}
-			if incremental {
-				return publisher.PublishCheckpoint(checkpointCtx, cfg, retry, syncOutput)
-			}
 			return checkpointHandler.Checkpoint(checkpointCtx, cfg)
 		},
 	)
@@ -192,7 +185,7 @@ func (h *sandboxService) Checkpoint(
 	stopPending := errors.Is(captureErr, svc.ErrCheckpointSourceStopPending)
 	if captureErr != nil && !stopPending {
 		if publisher != nil && !request.LeaveRunning {
-			_, pending, stateErr := publisher.CheckpointState(request.ID)
+			pending, stateErr := publisher.CheckpointPending(request.ID)
 			if pending || stateErr != nil {
 				return nil, status.Errorf(codes.FailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: %s: %v", request.ID, captureErr)
 			}
@@ -214,11 +207,9 @@ func (h *sandboxService) Checkpoint(
 		}
 		return nil, errord.ToGRPC(operationErr)
 	}
-	captureDuration := time.Since(captureStarted) - syncDuration
+	captureDuration := time.Since(captureStarted)
 	syncState := "disabled"
-	if incremental {
-		syncState = "complete"
-	} else if h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput {
+	if h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput {
 		if err := syncOutput(checkpointCtx, directory.path); err != nil {
 			if stopPending {
 				captureErr = errors.Join(captureErr, fmt.Errorf("output synchronization incomplete: %w", err))
@@ -251,7 +242,7 @@ func (h *sandboxService) Checkpoint(
 	logrus.WithFields(logrus.Fields{
 		"sandbox_id":     request.ID,
 		"runtime_ms":     float64(captureDuration.Microseconds()) / 1000,
-		"sync_output":    incremental || h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput,
+		"sync_output":    h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput,
 		"sync_output_ms": float64(syncDuration.Microseconds()) / 1000,
 		"total_ms":       float64(time.Since(started).Microseconds()) / 1000,
 	}).Info("checkpoint stages completed")

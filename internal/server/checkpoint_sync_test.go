@@ -177,15 +177,11 @@ func (h *pendingOrphanTestHandler) Delete(_ context.Context, id string) error {
 	return nil
 }
 
-func (h *pendingOrphanTestHandler) CheckpointState(id string) (bool, bool, error) {
+func (h *pendingOrphanTestHandler) CheckpointPending(id string) (bool, error) {
 	if id != h.orphanID {
-		return false, false, nil
+		return false, nil
 	}
-	return true, h.pending.Load(), nil
-}
-
-func (h *pendingOrphanTestHandler) PublishCheckpoint(context.Context, svc.CheckpointConfig, bool, func(context.Context, string) error) error {
-	return nil
+	return h.pending.Load(), nil
 }
 
 func TestPendingOrphanBlocksDeleteUntilDiscardAndRestart(t *testing.T) {

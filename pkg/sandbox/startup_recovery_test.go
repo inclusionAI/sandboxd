@@ -163,16 +163,9 @@ func TestStartupRecoveryTimeoutUsesOnePollLane(t *testing.T) {
 
 type pendingOrphanHandler struct {
 	orphanRecoveryHandler
-	svc.CheckpointPublisher
-	activeIDs map[string]bool
 }
 
-func (*pendingOrphanHandler) CheckpointState(string) (bool, bool, error) { return true, true, nil }
-
-func (h *pendingOrphanHandler) ReconcileOrphanGenerations(_ context.Context, ids map[string]bool) error {
-	h.activeIDs = ids
-	return nil
-}
+func (*pendingOrphanHandler) CheckpointPending(string) (bool, error) { return true, nil }
 
 func TestStartupRetainsStoppedPendingOrphan(t *testing.T) {
 	const id = "sbox-pending-orphan"
@@ -185,7 +178,6 @@ func TestStartupRetainsStoppedPendingOrphan(t *testing.T) {
 		m, err := NewManager(root, handlers, make(chan bool), nil, 10)
 		require.NoError(t, err)
 		require.Empty(t, h.deleted)
-		require.True(t, h.activeIDs[id])
 		_, err = m.ReserveID(id)
 		require.Error(t, err)
 		m.Stop()

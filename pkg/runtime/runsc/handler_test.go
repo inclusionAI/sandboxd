@@ -47,29 +47,25 @@ func TestNewRunscHandlerUsesSharedLogFile(t *testing.T) {
 }
 
 func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
-	for _, mode := range []string{"full", "reflink"} {
+	for _, mode := range []string{"full", "auto"} {
 		for _, background := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mode=%s/background=%t", mode, background), func(t *testing.T) {
 				base := t.TempDir()
 				cfg := config.Config{RootDir: filepath.Join(base, "sandboxd", "root")}
 				cfg.RuntimeConfig.FilestoreDir = filepath.Join(base, "filestore")
 				cfg.RuntimeConfig.Runsc.CheckpointMode = mode
-				if mode == "reflink" {
-					cfg.RuntimeConfig.FilestoreDir = t.TempDir()
-					if err := probeReflink(cfg.RuntimeConfig.FilestoreDir); err != nil {
-						t.Skipf("requires reflink: %v", err)
-					}
-				}
+				bin := filepath.Join(base, "runsc")
+				assert.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho --checkpoint-mode\n"), 0755))
 				cfg.RuntimeConfig.Runsc.CheckpointDirectIO = true
 				cfg.RuntimeConfig.Runsc.BackgroundRestore = background
-				handler, err := NewHandler(cfg, "/usr/local/bin/runsc", nil)
+				handler, err := NewHandler(cfg, bin, nil)
 				if !assert.NoError(t, err) {
 					return
 				}
 				client := handler.runsc.(*Client)
 				assert.True(t, client.Options.CheckpointDirectIO)
 				assert.Equal(t, background, client.Options.BackgroundRestore)
-				assert.Equal(t, mode == "reflink", client.Options.ReflinkFilestores)
+				assert.Equal(t, mode == "auto", client.Options.AutomaticCheckpoints)
 			})
 		}
 	}
@@ -122,27 +118,11 @@ func TestNewRunscHandlerNormalizesRelativeFilestoreDir(t *testing.T) {
 	if err := os.MkdirAll(fsDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := probeReflink(fsDir); err != nil {
-		t.Skipf("requires reflink: %v", err)
-	}
-	// Fake runsc that reports all required incremental flags and succeeds on create/delete.
 	bin := filepath.Join(base, "fake-runsc")
 	script := `#!/bin/sh
 case "$*" in
   *"--help"*|*"flags"*)
-    printf '%s\n' \
-      --filestore-lazy-restore \
-      --filestore-parent-mountns \
-      --filestore-extent-snapshot \
-      --memory-dirty-tracking \
-      --memory-generation \
-      --memory-parent \
-      --resume-publish \
-      --restore-page-prefetch \
-      --restore-map-unit \
-      --skip-filestore-pages \
-      --filestore-snapshot-dir \
-      --filestore-adopt-dir
+    echo --checkpoint-mode
     ;;
 esac
 exit 0
@@ -154,7 +134,7 @@ exit 0
 
 	cfg := config.Config{RootDir: filepath.Join(base, "root")}
 	cfg.RuntimeConfig.FilestoreDir = "rel-cache"
-	cfg.RuntimeConfig.Runsc.CheckpointMode = "incremental"
+	cfg.RuntimeConfig.Runsc.CheckpointMode = "auto"
 	cfg.RuntimeConfig.Runsc.Platform = config.RunscPlatformSystrap
 
 	handler, err := NewHandler(cfg, bin, nil)
@@ -181,17 +161,9 @@ exit 0
 				SeededRootfs: seeded,
 			})
 			assert.NoError(t, err)
-			inc, pending, err := handler.CheckpointState(id)
-			assert.NoError(t, err)
-			assert.True(t, inc, "main client must observe generation created by seeded=%t Create", seeded)
-			assert.False(t, pending)
-			// Direct Checkpoint must hit the incremental publication barrier.
-			assert.ErrorContains(t, client.Checkpoint(context.Background(), id, filepath.Join(base, "ckpt-"+id), false, false), "publication barrier")
-			// Delete must clean up the generation directory.
+			assert.True(t, client.Options.AutomaticCheckpoints)
+			assert.NoDirExists(t, filepath.Join(fsDir, ".generations"))
 			assert.NoError(t, client.Delete(context.Background(), id, true))
-			inc, _, err = handler.CheckpointState(id)
-			assert.NoError(t, err)
-			assert.False(t, inc, "Delete must remove generation state for seeded=%t", seeded)
 		})
 	}
 }

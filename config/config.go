@@ -246,7 +246,6 @@ type RunscConfig struct {
 	CheckpointReferenceRoot string `toml:"checkpoint_reference_root" json:"checkpointReferenceRoot"`
 	CheckpointRWRoot        string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
 	CheckpointRORoot        string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
-	MemoryDirtyTracking     bool   `toml:"memory_dirty_tracking" json:"memoryDirtyTracking"`
 	LazyDemandOnly          bool   `toml:"lazy_demand_only" json:"lazyDemandOnly"`
 	RestoreMapUnit          uint64 `toml:"restore_map_unit" json:"restoreMapUnit"`
 
@@ -259,10 +258,8 @@ type RunscConfig struct {
 	// ExtraArgs supplies operator-owned runsc flags. Nil preserves --net-raw;
 	// an explicitly empty list disables that default.
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
-	// CheckpointMode selects full page serialization (default), runsc-managed
-	// automatic checkpoints ("auto"), or daemon-managed incremental or reflink
-	// snapshots of writable filestores. Reflink requires a matching runsc bundle
-	// and a shared reflink-capable filesystem for live and saved filestores.
+	// CheckpointMode selects full page serialization (default) or automatic
+	// tracking and publication by runsc ("auto").
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
 	// CheckpointDirectIO uses direct I/O for uncompressed checkpoint pages.
 	CheckpointDirectIO bool `toml:"checkpoint_direct_io" json:"checkpointDirectIO"`
@@ -424,10 +421,10 @@ func NormalizeRunscCheckpointMode(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", "full":
 		return "full", nil
-	case "reflink", "incremental", "auto":
+	case "auto":
 		return strings.ToLower(strings.TrimSpace(value)), nil
 	default:
-		return "", fmt.Errorf("runsc checkpoint_mode must be full, reflink, incremental or auto, got %q", value)
+		return "", fmt.Errorf("runsc checkpoint_mode must be full or auto, got %q", value)
 	}
 }
 

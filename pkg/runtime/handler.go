@@ -46,17 +46,10 @@ type CheckpointHandler interface {
 	Restore(context.Context, StartConfig) error
 }
 
-// OrphanGenerationReconciler cleans up unpublished generation directories (and
-// any remote pins they created) that have neither published sandbox metadata
-// nor native runtime state after a crash before runtime creation.
-type OrphanGenerationReconciler interface {
-	ReconcileOrphanGenerations(ctx context.Context, activeIDs map[string]bool) error
-}
-
-// CheckpointPublisher keeps the runtime lock through the server's durability barrier.
-type CheckpointPublisher interface {
-	CheckpointState(id string) (incremental, pending bool, err error)
-	PublishCheckpoint(context.Context, CheckpointConfig, bool, func(context.Context, string) error) error
+// CheckpointRecovery reports a stopped capture that must survive deletion
+// and restart until Checkpoint completes publication.
+type CheckpointRecovery interface {
+	CheckpointPending(id string) (bool, error)
 }
 
 // CheckpointRestoreCapabilities describes the optional application-facing

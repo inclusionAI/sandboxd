@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/google/uuid"
-	"github.com/inclusionAI/sandboxd/internal/util"
 	"golang.org/x/sys/unix"
 )
 
@@ -52,17 +50,6 @@ func checkpointRootPaths(rw, ro string) (checkpointRoots, error) {
 		return roots, errors.New("checkpoint_rw_root and checkpoint_ro_root must be disjoint")
 	}
 	roots.rw, roots.ro = rw, ro
-	return roots, nil
-}
-
-func newCheckpointRoots(rw, ro string) (checkpointRoots, error) {
-	roots, err := checkpointRootPaths(rw, ro)
-	if err != nil || roots.rw == "" {
-		return roots, err
-	}
-	if err := roots.probe(); err != nil {
-		return checkpointRoots{}, fmt.Errorf("verify runsc checkpoint roots %q and %q: %w", rw, ro, err)
-	}
 	return roots, nil
 }
 
@@ -126,38 +113,6 @@ func openCheckpointSubdir(rootPath string, dev *uint64, fullPath string) (int, e
 
 const checkpointResolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS
 
-// Prove namespace identity with a fresh empty file created only through RW.
-// Unrelated volumes can have identical inode numbers. A bind shares the
-// writable FUSE client and can still compact data on read.
-func (r *checkpointRoots) probe() (retErr error) {
-	rw, err := openCheckpointDir(r.rw, &r.rwDev)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(rw)
-	ro, err := openCheckpointDir(r.ro, &r.roDev)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(ro)
-	if r.rwDev == r.roDev {
-		return errors.New("requires an independent read-only client; both checkpoint roots share the same filesystem device")
-	}
-	name := ".sandboxd-probe-" + uuid.NewString()
-	fd, err := unix.Openat(rw, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return fmt.Errorf("create checkpoint_rw_root probe: %w", err)
-	}
-	defer func() { retErr = errors.Join(retErr, unix.Unlinkat(rw, name, 0)) }()
-	if err := unix.Close(fd); err != nil {
-		return err
-	}
-	if err := sameCheckpointFile(rw, ro, name, false); err != nil {
-		return fmt.Errorf("checkpoint roots must expose the same directory: %w", err)
-	}
-	return verifyCheckpointReadOnly(ro, name)
-}
-
 func verifyCheckpointReadOnly(ro int, name string) error {
 	var fs unix.Statfs_t
 	if err := unix.Fstatfs(ro, &fs); err != nil {
@@ -211,53 +166,6 @@ func sameCheckpointFile(rw, ro int, name string, optional bool) error {
 	return nil
 }
 
-// Validate both paths before handing the immutable generation to runsc.
-// The value receiver keeps the mount checks local to each restore.
-func (r checkpointRoots) restoreDir(path string) (string, error) {
-	if r.rw == "" {
-		return path, rejectIncomplete(path)
-	}
-	read, err := mapRoot(path, r.rw, r.ro)
-	if err != nil {
-		return "", err
-	}
-	if !underRoot(read, r.ro) || read == r.ro {
-		return "", errors.New("restore outside configured checkpoint roots")
-	}
-	write, err := mapRoot(read, r.ro, r.rw)
-	if err != nil {
-		return "", err
-	}
-	if !underRoot(write, r.rw) || underRoot(write, filepath.Join(r.rw, ".sandboxd-pins")) {
-		return "", errors.New("invalid restore root")
-	}
-	rw, err := openCheckpointSubdir(r.rw, &r.rwDev, write)
-	if err != nil {
-		return "", err
-	}
-	defer unix.Close(rw)
-	ro, err := openCheckpointSubdir(r.ro, &r.roDev, read)
-	if err != nil {
-		return "", err
-	}
-	defer unix.Close(ro)
-	for _, directory := range []string{read, write} {
-		if err := rejectIncomplete(directory); err != nil {
-			return "", err
-		}
-	}
-	if err := sameCheckpointFile(rw, ro, checkpointImageName, false); err != nil {
-		return "", err
-	}
-	for _, name := range []string{checkpointPagesName, checkpointPagesMetadataName, "incremental.json", "filestores/filestore-0", "filestores/filestores.json"} {
-		if err := sameCheckpointFile(rw, ro, name, true); err != nil {
-			return "", err
-		}
-	}
-	return read, nil
-}
-
-// A different FUSE device may silently perform the inherited copy client-side.
 func (r checkpointRoots) checkCloneMount(dir string) error {
 	if r.rw == "" {
 		return nil
@@ -304,105 +212,3 @@ func rejectIncomplete(dir string) error {
 
 // Resolve every component from a checked mount. Never traverse a caller
 // symlink when creating a pin or linking a public generation.
-func (r checkpointRoots) makePin(pin string) error {
-	fd, err := openCheckpointDir(r.rw, &r.rwDev)
-	if err != nil {
-		return err
-	}
-	defer func() { unix.Close(fd) }()
-	for _, name := range strings.Split(strings.TrimPrefix(pin, r.rw+"/"), "/") {
-		if name == "" || name == "." || name == ".." {
-			return errors.New("invalid pin component")
-		}
-		if err := unix.Mkdirat(fd, name, 0700); err != nil && (name == filepath.Base(pin) || !errors.Is(err, unix.EEXIST)) {
-			return err
-		}
-		child, err := unix.Openat2(fd, name, &unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: checkpointResolve})
-		if err != nil {
-			return err
-		}
-		unix.Close(fd)
-		fd = child
-	}
-	return fsyncDir(filepath.Dir(pin))
-}
-
-func (r checkpointRoots) linkPin(src, pin, name string, expected unix.Stat_t) error {
-	if !underRoot(src, r.rw) || filepath.Clean(src) != src {
-		return errors.New("pin source outside checkpoint root")
-	}
-	root, err := openCheckpointDir(r.rw, &r.rwDev)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(root)
-	dir, err := unix.Openat2(root, strings.TrimPrefix(filepath.Dir(src), r.rw+"/"), &unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: checkpointResolve})
-	if err != nil {
-		return err
-	}
-	defer unix.Close(dir)
-	dst, err := unix.Openat2(root, strings.TrimPrefix(pin, r.rw+"/"), &unix.OpenHow{Flags: unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: checkpointResolve})
-	if err != nil {
-		return err
-	}
-	defer unix.Close(dst)
-	if err := unix.Linkat(dir, filepath.Base(src), dst, name, 0); err != nil {
-		return err
-	}
-	got, err := checkpointFileStat(dst, name)
-	if err != nil {
-		return err
-	}
-	if got.Mode&unix.S_IFMT != unix.S_IFREG || got.Ino != expected.Ino || got.Size != expected.Size {
-		return errors.New("checkpoint file changed while pinning")
-	}
-	return unix.Fsync(dst)
-}
-
-func (r checkpointRoots) pinOrigin(dir, pin string) error {
-	view, err := r.restoreDir(dir)
-	if err != nil {
-		return err
-	}
-	if !underRoot(view, r.ro) {
-		return errors.New("restore origin outside checkpoint roots")
-	}
-	ro, err := openCheckpointSubdir(r.ro, &r.roDev, view)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(ro)
-	for _, name := range []string{"filestores/filestore-0", checkpointPagesName} {
-		st, err := checkpointFileStat(ro, name)
-		if name == checkpointPagesName && errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if err := r.linkPin(filepath.Join(dir, name), pin, filepath.Base(name), st); err != nil {
-			return err
-		}
-	}
-	data, err := os.ReadFile(filepath.Join(view, "incremental.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := util.AtomicWriteFile(filepath.Join(pin, "incremental.json"), data, 0600); err != nil {
-		return err
-	}
-	receipt, pages, err := openCompleteMemoryParent(pin)
-	if err != nil {
-		return err
-	}
-	if pages != nil {
-		pages.Close()
-	}
-	if receipt.Generation == "" {
-		return errors.New("missing generation")
-	}
-	return fsyncDir(pin)
-}

@@ -46,12 +46,11 @@ func TestAutomaticStopPending(t *testing.T) {
 	c := NewClientWithOptions("runsc", dir, Options{AutomaticCheckpoints: true})
 	h := &Handler{runsc: c}
 	require.NoError(t, os.WriteFile(c.stateFilePath("x"), []byte(`{"sandbox":{"controlSocketPath":"socket","checkpointRecovery":"`+dir+`"}}`), 0600))
-	_, pending, err := h.CheckpointState("x")
+	pending, err := h.CheckpointPending("x")
 	require.NoError(t, err)
 	require.False(t, pending)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "intent"), nil, 0600))
-	active, pending, err := h.CheckpointState("x")
+	pending, err = h.CheckpointPending("x")
 	require.NoError(t, err)
-	require.False(t, active)
 	require.True(t, pending)
 }

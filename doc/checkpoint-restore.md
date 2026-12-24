@@ -85,11 +85,11 @@ When sandboxd runs as a systemd system service, the observer joins a transient s
 
 ## Runsc filestore checkpoints
 
-Runsc normally serializes application memory and writable-layer pages into its checkpoint files. Set the node-owned `[plugin.runtime.runsc] checkpoint_mode = "reflink"` to capture writable filestores with the matching gVisor bundle's `FICLONE` support instead. An unset mode or `"full"` preserves page serialization; unknown modes fail runtime initialization. This setting does not change the meaning of `snapshot_type`, which runsc ignores, or enable dirty-page incremental application-memory checkpoints.
-
-Reflink mode passes `--skip-filestore-pages` and `--filestore-snapshot-dir=<checkpoint_dir>/filestores`. Runsc clones the backing files inside its freeze window, including for `leave_running=true`, and commits a `filestores/filestores.json` manifest. Keep this entire directory together with `checkpoint.img` and any split page files. Each checkpoint requires its own fresh directory. The live filestores and the checkpoint destination must be on the same reflink-capable filesystem, such as XFS with reflink enabled. Cross-device clones and unsupported filesystems fail; sandboxd does not silently fall back after beginning a reflink checkpoint.
-
-Fresh sandboxes in reflink mode also receive `--filestore-parent-mountns=true`, so anonymous backing files and later checkpoint destinations reference the same launcher mount. This avoids older kernels' `EXDEV` rejection of reflinks between namespace copies of the same filesystem. The matching runtime bundle must provide this option. It pins the backing mount while the sandbox holds its filestore descriptors, so drain sandboxes before unmounting or replacing the node's filestore. An already running sandbox created in full mode keeps its original backing descriptors; recreate it before enabling reflink mode.
+The default `full` policy serializes memory and writable-layer pages.
+A file-backed tmpfs explicitly requested by the sandbox uses the existing
+managed filestore format. The runtime can clone the anonymous files under
+the freeze lock on a compatible filesystem. This is a property of that
+mount type. The only alternate node checkpoint policy is `auto`.
 
 Restore detects this artifact layout independently of the current save mode. Before the existing Restore control RPC, sandboxd passes the artifact directory and `--filestore-clone-on-adopt=true` to `runsc create`. Each target adopts a private, immediately unlinked CoW copy; it never consumes or mutates the saved filestores. The caller can reuse the checkpoint. Restored filestores use private copies after restoration, but checkpoint memory-image and split-page files must remain available while background page loading can access them. Runsc verifies mount identities, sizes and sampled fingerprints. Sandboxd rejects partial manifests, symlinks and artifact names that escape the checkpoint directory. Checkpoints without the filestores directory retain the legacy restore path.
 
@@ -120,50 +120,21 @@ The example assumes trusted immutable images. The private directory is operator-
 
 The adapter supplies the normal OCI bundle, TAP and managed host files. On restore it opens the commit marker, state and page files, then the optional root filestore against one pinned directory, and donates the descriptors to the runtime. Runsc validates the image, tracks the immutable origin and promotes its own incremental head. The published runtime image is under `runsc/`. Transfer the entire checkpoint directory, including daemon-owned files. Restore into a new instance before deleting the source. Deletion means unlinking files, never changing their contents.
 
-Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. Leave `memory_dirty_tracking` unset. The automatic policy enables tracking internally. Omit both roots for a single view. Multiple managed file-backed tmpfs mounts require other modes. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
+Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. The automatic policy enables tracking internally. Omit both roots for a single view. Multiple managed file-backed tmpfs mounts require other modes. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
 
-## Incremental runsc checkpoints
+### Migrating from the experimental daemon publisher
 
-Install a matching Systrap runsc bundle with lazy filestore adoption, extent snapshots and resumable publication. Use a local reflink-enabled XFS filestore and /usr/bin/python3 version 3.11 or later. Startup checks the configured runsc features and probes FICLONE for both reflink and incremental modes. KVM cannot use incremental mode. Unknown runsc configuration options are rejected.
+Drain every live instance and complete pending saves using the original
+paired binaries before changing formats. The old publisher wrote
+`incremental.json` and used a private `.generations` directory. Keep that directory until recovery finishes. Both legacy policy names
+(`incremental` and `reflink`) are rejected during configuration.
 
-```toml
-[plugin.runtime.runsc]
-platform = "systrap"
-checkpoint_mode = "incremental"
-memory_dirty_tracking = true
-lazy_demand_only = true
-checkpoint_rw_root = "/mnt/checkpoints-rw"
-checkpoint_ro_root = "/mnt/checkpoints-ro"
-```
-
-Each successful RPC produces a complete checkpoint. Wait for success before making it visible to readers. Use a unique empty directory for each generation and never change published bytes in place. The daemon synchronizes incremental output even when `sync_output` is false. Local frozen files under `.generations` accelerate the next capture. Uncompressed checkpoints can inherit RAM pages when `memory_dirty_tracking` was enabled at instance creation. Changing that option on restart affects new instances. The optional `lazy_demand_only` setting disables page prefetch during background restore. Set `restore_map_unit` in bytes to a supported power of two or leave it zero for the runtime default.
-
-Configure both roots for two independent mounts of the same JuiceFS namespace. Publication uses RW and restore uses RO. Keep the mounts available across daemon restarts. **Never enable JuiceFS dirQuota on checkpoint_rw_root or .sandboxd-pins.** Cross-directory hard links are required. The daemon pins restored writable-layer data and available RAM on RW under `.sandboxd-pins/<node>/<uuid>` until Delete. A restored sandbox can outlive its public origin. Never remove or publish into that private subtree. A live capture holds an open RAM descriptor. A stopping capture may add one temporary link to its selected parent for retry. JuiceFS `--trash-days` can retain data and metadata even after unlink, so allow for that storage when sizing the volume.
-
-Read-only root filesystems without writable filestores use full checkpoints. Omit both roots for single-mount operation and retain public origins and required parents until their consumers finish. DinD and other instances with extra file-backed mounts use reflink-v1 and clone-on-adopt on this mount. Their live and saved filestores must share a reflink-capable mount. Dual-root mode rejects such instances.
-
-### Interrupted incremental publication
-
-A stopping incremental capture saves its sandbox ID, local image and frozen directory names, required RAM parent and auxiliary files under the local filestore before freeze. A failed publication returns `CHECKPOINT_PUBLISH_PENDING`. Keep the local volume, bundle, runtime state and all pending material. Delete is blocked before network cleanup. Retry Checkpoint with the same ID, a new empty directory and `leave_running=false`. The daemon confirms that runsc reports the source stopped, asks runsc to finish a receipted capture if necessary, then composes and synchronizes the output before advancing the local head. Missing completion evidence requires operator investigation. A successful retry immediately permits Delete. Losing the local disk, failure inside guest save, and losing the RPC reply after commit require caller-side reconciliation.
-
-To deliberately abandon an unrecoverable stopped capture, stop concurrent requests, inspect `pending.json` and confirm the ID and Frozen fields. Run the following as the daemon administrator with the absolute filestore directory and those exact values. Discard is irreversible. Follow it with normal Delete. If sandbox metadata is missing, restart the daemon after discard so startup recovery can retire the stopped orphan and release the ID.
-
-```sh
-state="$FILESTORE_DIR/.generations/$(printf %s "$ID" | sha256sum | cut -d' ' -f1)"
-(
-  flock -xn 3 || exit 1
-  cd "$state" || exit 1
-  python3 - "$ID" "$FROZEN" <<'PY'
-import json, os, sys
-with open("pending.json") as f:
-    p = json.load(f)
-if [p["ID"], p["Frozen"]] != sys.argv[1:]:
-    raise SystemExit("capture changed")
-os.unlink("pending.json")
-os.fsync(3)
-PY
-) 3<"$state"
-```
+Replace the experimental runsc mode `incremental` with `auto`, remove
+`memory_dirty_tracking` and install the matching runsc bundle. Use the
+reference store described above for two views. The automatic policy owns
+the generation and assembles a complete image. No Python publisher runs.
+Old experimental images remain consumable with their original binary pair.
+The Firecracker checkpoint policy is unchanged.
 
 ## Checkpoint output synchronization
 

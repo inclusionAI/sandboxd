@@ -42,6 +42,7 @@ func TestUnknownRunscOption(t *testing.T) {
 		raw  string
 		want string
 	}{
+		{"retired-tracking", "[plugin.runtime.runsc]\nmemory_dirty_tracking=true", "memory_dirty_tracking"},
 		{"lowercase-unknown", "[plugin.runtime.runsc]\nunknown_storage_key=true", "unknown_storage_key"},
 		{"uppercase-unknown", "[plugin.runtime.RUNSC]\nunknown_storage_key=true", "unknown_storage_key"},
 		{"titlecase-unknown", "[plugin.runtime.Runsc]\nunknown_storage_key=true", "unknown_storage_key"},
@@ -60,8 +61,7 @@ func TestUnknownRunscOption(t *testing.T) {
 	require.NoError(t, decodeNodeConfig([]byte(`
 [plugin.runtime.runsc]
 platform = "systrap"
-checkpoint_mode = "incremental"
-memory_dirty_tracking = true
+checkpoint_mode = "auto"
 lazy_demand_only = true
 restore_map_unit = 4096
 restore_concurrency = 4
@@ -71,15 +71,14 @@ checkpoint_rw_root = "/rw"
 checkpoint_ro_root = "/ro"
 extra_args = []
 `), &cfg))
-	require.Equal(t, "incremental", cfg.RuntimeConfig.Runsc.CheckpointMode)
+	require.Equal(t, "auto", cfg.RuntimeConfig.Runsc.CheckpointMode)
 	require.Empty(t, cfg.RuntimeConfig.Runsc.ExtraArgs)
 	require.NotNil(t, cfg.RuntimeConfig.Runsc.ExtraArgs)
 	require.NoError(t, decodeNodeConfig([]byte("[Plugin.RuNtime.RunSC]\nCheckPoint_Mode=\"full\""), &cfg))
 	require.Equal(t, "full", cfg.RuntimeConfig.Runsc.CheckpointMode)
 }
 
-// Use a private network namespace and disposable XFS. The optional fault
-// wrapper interrupts only the host publisher, never guest capture.
+// Run in private network and mount namespaces. A tiny tmpfs fails publication after capture.
 func TestRunscPublication(t *testing.T) {
 	bin := os.Getenv("INCREMENTAL_RUNSC")
 	if bin == "" {
@@ -100,15 +99,15 @@ func TestRunscPublication(t *testing.T) {
 		return strings.TrimSpace(string(b))
 	}
 	run("cc", "-static", "-O2", "-o", filepath.Join(guest, "probe"), "testdata/publication.c")
-	for _, scenario := range []string{"resume", "publish", "restart", "dind", "readonly", "chain", "parent"} {
+	for _, scenario := range []string{"full", "publish", "restart", "readonly", "chain", "parent"} {
 		t.Run(scenario, func(t *testing.T) {
+			if scenario == "full" {
+				t.Setenv("TEST_RUNSC_FULL", "1")
+			}
 			shared := base
 			rw, ro := "", ""
-			if scenario == "chain" || scenario == "parent" {
+			if scenario == "chain" && os.Getenv("INCREMENTAL_RW") != "" {
 				rw, ro = os.Getenv("INCREMENTAL_RW"), os.Getenv("INCREMENTAL_RO")
-				if rw == "" {
-					t.Skip("requires separate checkpoint mounts")
-				}
 				shared = rw
 			}
 			output, err := os.MkdirTemp(shared, "public-")
@@ -149,9 +148,6 @@ func TestRunscPublication(t *testing.T) {
 					start.WritableLayerLimitBytes = 0
 					start.Envs = []*api.KeyValue{{Key: "READONLY_ROOTFS", Value: "1"}}
 				}
-				if scenario == "dind" {
-					start.ExtraConfig = `{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":32}]}`
-				}
 				if origin == "" {
 					err = h.Start(ctx, start)
 				} else {
@@ -168,9 +164,9 @@ func TestRunscPublication(t *testing.T) {
 				waitCtx, cancelWait := context.WithCancel(ctx)
 				t.Cleanup(cancelWait)
 				go func(runtime *runsc.Handler) { _, _ = runtime.Wait(waitCtx, id) }(h)
-				inc, _, err := h.CheckpointState(id)
+				pending, err := h.CheckpointPending(id)
 				require.NoError(t, err)
-				require.Equal(t, scenario != "dind" && scenario != "readonly", inc)
+				require.False(t, pending)
 				probe := func(command string) string {
 					var out []byte
 					for range 40 {
@@ -195,6 +191,10 @@ func TestRunscPublication(t *testing.T) {
 			want := probe("?")
 			var saved string
 			switch scenario {
+			case "full":
+				saved = checkpoint(s, "full", false)
+				require.FileExists(t, filepath.Join(saved, "checkpoint.img"))
+				require.NoDirExists(t, filepath.Join(saved, "runsc"))
 			case "chain":
 				checkpoint(s, "G0", true)
 				want = probe("1")
@@ -205,60 +205,23 @@ func TestRunscPublication(t *testing.T) {
 				t.Log("removed public G1 before reading restored guest pages")
 				require.Equal(t, want, probe("?"))
 				saved = restart("G2")
-			case "dind":
-				saved = checkpoint(s, "multi", false)
-				files, err := filepath.Glob(filepath.Join(saved, "filestores", "filestore-*"))
-				require.NoError(t, err)
-				require.Len(t, files, 2)
-				t.Log("managed filestores", files)
 			case "readonly":
 				saved = checkpoint(s, "readonly", false)
 				require.NoDirExists(t, filepath.Join(saved, "filestores"))
 				t.Log("readonly full-mode checkpoint saved", saved)
 			default:
-				bad := filepath.Join(output, "bad")
-				t.Setenv("PUBLICATION_FAULT", scenario)
-				var prior string
+				full := filepath.Join(output, "full")
+				require.NoError(t, os.Mkdir(full, 0700))
+				run("mount", "-t", "tmpfs", "-o", "size=128k", "tmpfs", full)
+				defer syscall.Unmount(full, 0)
 				if scenario == "parent" {
-					prior = checkpoint(s, "prior", true)
+					prior := checkpoint(s, "prior", true)
 					want = probe("1")
-					t.Setenv("PUBLICATION_FAULT", "publish")
-				}
-				t.Setenv("PUBLICATION_TARGET", bad)
-				_, err = s.Checkpoint(ctx, &api.CheckpointRequest{ID: id, CheckpointDir: bad, TimeoutSeconds: 90})
-				require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
-				t.Logf("capture: %v", err)
-				t.Setenv("PUBLICATION_FAULT", "")
-				state := filepath.Join(base, scenario, "a", "cache", ".generations", "*")
-				markers := map[string]int{"pending.json": 1, "images-*/checkpoint.resume-publish.tmp": 0, "frozen-*/filestores.json": 1}
-				if scenario == "resume" {
-					markers["images-*/checkpoint.resume-publish.tmp"] = 1
-					markers["frozen-*/filestores.json"] = 0
-				}
-				var link string
-				if prior != "" {
-					markers["frozen-*/filestores.json"]++
-					pins, err := filepath.Glob(filepath.Join(state, "pin"))
-					require.NoError(t, err)
-					require.Len(t, pins, 1)
-					path, err := os.ReadFile(pins[0])
-					require.NoError(t, err)
-					link = filepath.Join(string(path), "stopping-parent-pages.img")
-					require.FileExists(t, link)
 					require.NoError(t, os.RemoveAll(prior))
-					t.Log("deleted public parent with pending intent", link)
 				}
-				for pattern, count := range markers {
-					matches, err := filepath.Glob(filepath.Join(state, pattern))
-					require.NoError(t, err)
-					require.Len(t, matches, count, pattern)
-					t.Logf("%s found %d", pattern, len(matches))
-				}
-				if scenario == "resume" {
-					require.ErrorContains(t, err, "exit status 42")
-				} else {
-					require.ErrorContains(t, err, "exit status 1")
-				}
+				_, err = s.Checkpoint(ctx, &api.CheckpointRequest{ID: id, CheckpointDir: filepath.Join(full, "bad"), TimeoutSeconds: 90})
+				require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
+				require.NoDirExists(t, filepath.Join(full, "bad", "runsc"))
 				if scenario == "restart" {
 					saved = restart("retry")
 					break
@@ -268,9 +231,6 @@ func TestRunscPublication(t *testing.T) {
 				require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
 				t.Logf("delete: %v", err)
 				saved = checkpoint(s, "retry", false)
-				if link != "" {
-					require.NoFileExists(t, link)
-				}
 			}
 			if scenario != "restart" && scenario != "chain" {
 				_, err = s.Delete(ctx, &api.DeleteRequest{ID: id})
@@ -307,8 +267,13 @@ func publicationService(t *testing.T, root, rw, ro string) (*sandboxService, *ru
 	cfg := config.Config{RootDir: root}
 	cfg.DisableCgroup = true
 	cfg.RuntimeConfig.FilestoreDir = fs
-	// Change the node setting on restart. Existing sandboxes retain their tracking epoch.
-	cfg.RuntimeConfig.Runsc = config.RunscConfig{CheckpointMode: "incremental", Platform: "systrap", MemoryDirtyTracking: os.Getenv("RECOVER_ROOT") == "", CheckpointRWRoot: rw, CheckpointRORoot: ro, LazyDemandOnly: true}
+	cfg.RuntimeConfig.Runsc = config.RunscConfig{CheckpointMode: "auto", Platform: "systrap", CheckpointRWRoot: rw, CheckpointRORoot: ro, LazyDemandOnly: true}
+	if os.Getenv("TEST_RUNSC_FULL") == "1" {
+		cfg.RuntimeConfig.Runsc = config.RunscConfig{Platform: "systrap"}
+	}
+	if rw != "" {
+		cfg.RuntimeConfig.Runsc.CheckpointReferenceRoot = os.Getenv("INCREMENTAL_REFERENCES")
+	}
 	loader, err := svc.NewBundleLoader("", filepath.Join(root, "containers"))
 	require.NoError(t, err)
 	h, err := runsc.NewHandler(cfg, bin, loader)
@@ -333,7 +298,7 @@ func TestRunscRecoveryProcess(t *testing.T) {
 	const id = "sbox-probe"
 	service, h := publicationService(t, root, os.Getenv("RECOVER_RW"), os.Getenv("RECOVER_RO"))
 	s := publicationRPC(t, service, t.TempDir())
-	_, pending, err := h.CheckpointState(id)
+	pending, err := h.CheckpointPending(id)
 	require.NoError(t, err)
 	dst := os.Getenv("RECOVER_DIR")
 	require.Equal(t, filepath.Base(dst) == "retry", pending)
@@ -355,7 +320,7 @@ func TestRunscPreflight(t *testing.T) {
 		t.Skip("requires two runtime builds")
 	}
 	cfg := config.Config{RootDir: t.TempDir()}
-	cfg.RuntimeConfig.Runsc.CheckpointMode = "incremental"
+	cfg.RuntimeConfig.Runsc.CheckpointMode = "auto"
 	cfg.RuntimeConfig.Runsc.Platform = "systrap"
 	cfg.RuntimeConfig.FilestoreDir = os.Getenv("INCREMENTAL_XFS")
 	check := func(bin, want string) {
@@ -368,8 +333,6 @@ func TestRunscPreflight(t *testing.T) {
 	cfg.RuntimeConfig.Runsc.Platform = "kvm"
 	check(bin, "require systrap")
 	cfg.RuntimeConfig.Runsc.Platform = "systrap"
-	cfg.RuntimeConfig.FilestoreDir = "/dev/shm"
-	check(bin, "FICLONE")
 	cfg.RuntimeConfig.Runsc.CheckpointMode = "reflink"
-	check(bin, "FICLONE")
+	check(bin, "full or auto")
 }

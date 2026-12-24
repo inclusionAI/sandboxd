@@ -45,29 +45,20 @@ type runscStorageConfig struct {
 func (c *Client) useReflinkCheckpoint(id string) (bool, error) {
 	data, err := os.ReadFile(c.stateFilePath(id))
 	if os.IsNotExist(err) {
-		return c.Options.ReflinkFilestores, nil
+		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
 	var state struct {
 		Spec struct {
-			Root *struct {
-				Readonly bool `json:"readonly"`
-			} `json:"root"`
 			Annotations map[string]string `json:"annotations"`
 		} `json:"spec"`
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
 		return false, fmt.Errorf("read filestore checkpoint mode: %w", err)
 	}
-	if state.Spec.Annotations[filestoreCheckpointAnnotation] == filestoreCheckpointFormat {
-		return true, nil
-	}
-	if state.Spec.Root != nil && state.Spec.Root.Readonly {
-		return false, nil
-	}
-	return c.Options.ReflinkFilestores, nil
+	return state.Spec.Annotations[filestoreCheckpointAnnotation] == filestoreCheckpointFormat, nil
 }
 
 // prepareFileBackedTmpfs reserves each mount's quota from the sandbox storage

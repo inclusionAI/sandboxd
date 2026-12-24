@@ -87,26 +87,19 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	}
 	root := cfg.RootDir
 	rc := cfg.RuntimeConfig.Runsc
-	incremental := checkpointMode == "incremental"
 	automatic := checkpointMode == "auto"
-	if (automatic || incremental) && platform != config.RunscPlatformSystrap {
+	if automatic && platform != config.RunscPlatformSystrap {
 		return nil, errors.New("incremental checkpoints require systrap")
 	}
-	if rc.MemoryDirtyTracking && !incremental {
-		return nil, errors.New("memory_dirty_tracking requires incremental checkpoints")
-	}
 	var store *catalog
-	var roots checkpointRoots
 	hasRoots := rc.CheckpointRWRoot != "" || rc.CheckpointRORoot != ""
 	if rc.CheckpointReferenceRoot != "" && (!automatic || !hasRoots) {
 		return nil, errors.New("checkpoint_reference_root requires automatic checkpoints with two roots")
 	}
 	if automatic && hasRoots {
 		store, err = retainedMounts(rc.CheckpointRWRoot, rc.CheckpointRORoot, rc.CheckpointReferenceRoot, rc.ExtraArgs)
-	} else if incremental {
-		roots, err = newCheckpointRoots(rc.CheckpointRWRoot, rc.CheckpointRORoot)
 	} else if hasRoots {
-		return nil, errors.New("checkpoint roots require incremental or retained automatic checkpoints")
+		return nil, errors.New("checkpoint roots require retained automatic checkpoints")
 	}
 	if err != nil {
 		return nil, err
@@ -114,20 +107,7 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 	if err := validateCreateFlags(rc.ExtraArgs, rc.RestoreMapUnit); err != nil {
 		return nil, fmt.Errorf("configure runsc: %w", err)
 	}
-	if err := checkRunscIncrementalFlags(context.Background(), bin, incremental, rc.MemoryDirtyTracking, rc.LazyDemandOnly, rc.RestoreMapUnit > 0); err != nil {
-		return nil, err
-	}
-	if automatic {
-		if err := probeRunscFlags(context.Background(), bin, false, false, false, false, true, store != nil); err != nil {
-			return nil, err
-		}
-	}
-	if checkpointMode != "full" && !automatic {
-		if err := probeReflink(filestoreDir); err != nil {
-			return nil, fmt.Errorf("filestore FICLONE probe: %w", err)
-		}
-	}
-	if err := recoverGenerationCaches(filestoreDir); err != nil {
+	if err := probeRunscFlags(context.Background(), bin, rc.LazyDemandOnly, rc.RestoreMapUnit > 0, automatic, store != nil); err != nil {
 		return nil, err
 	}
 	runscRoot := filepath.Join(root, config.RuntimeNameRunsc)
@@ -151,22 +131,18 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 
 	return &Handler{
 		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:             cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:              platform,
-			FilestoreDir:          filestoreDir,
-			OverlayTmpfsSize:      cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:          runscLogPath,
-			IgnoreCgroups:         cfg.DisableCgroup,
-			CheckpointDirectIO:    cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:     cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			ReflinkFilestores:     checkpointMode == "reflink",
-			IncrementalFilestores: incremental,
-			AutomaticCheckpoints:  automatic,
-			MemoryDirtyTracking:   rc.MemoryDirtyTracking,
-			checkpointRoots:       roots,
-			catalog:               store,
-			LazyDemandOnly:        rc.LazyDemandOnly,
-			RestoreMapUnit:        rc.RestoreMapUnit,
+			ExtraArgs:            cfg.RuntimeConfig.Runsc.ExtraArgs,
+			Platform:             platform,
+			FilestoreDir:         filestoreDir,
+			OverlayTmpfsSize:     cfg.RuntimeConfig.OverlayTmpfsSize,
+			DebugLogPath:         runscLogPath,
+			IgnoreCgroups:        cfg.DisableCgroup,
+			CheckpointDirectIO:   cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+			BackgroundRestore:    cfg.RuntimeConfig.Runsc.BackgroundRestore,
+			AutomaticCheckpoints: automatic,
+			catalog:              store,
+			LazyDemandOnly:       rc.LazyDemandOnly,
+			RestoreMapUnit:       rc.RestoreMapUnit,
 		}),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
@@ -353,8 +329,6 @@ func (r *Handler) Restore(
 	if client, ok := r.runsc.(*Client); ok {
 		if client.Options.catalog != nil {
 			config.CheckpointDir, err = r.RestoreSource(config.CheckpointDir)
-		} else {
-			config.CheckpointDir, err = client.Options.checkpointRoots.restoreDir(config.CheckpointDir)
 		}
 		if err != nil {
 			return err
@@ -477,12 +451,6 @@ func (r *Handler) Restore(
 		}
 	}
 	if err := errors.Join(createErr, prepErr); err != nil {
-		if errors.Is(err, errGenerationSetup) {
-			if cleanupNVProxyRootfs != nil {
-				err = errors.Join(err, cleanupNVProxyRootfs())
-			}
-			return err
-		}
 		return errors.Join(err, cleanupFailure())
 	}
 	if err := r.runsc.Restore(ctx, startArgs, imagePath); err != nil {
