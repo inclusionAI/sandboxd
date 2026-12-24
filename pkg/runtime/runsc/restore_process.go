@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"golang.org/x/sys/unix"
@@ -23,6 +24,19 @@ import (
 // its control listener before the guest's Wait can be accepted.
 const RestoreObserverCommand = "observe-runsc-create"
 const restoreExitFile = "runsc.restore-exit"
+
+// The observer and runsc create mostly wait for children. Avoid starting
+// two host-sized Go schedulers per restore on large machines. runsc sets
+// up separate environments for the sentry and gofer.
+func restoreObserverEnv(create *exec.Cmd) []string {
+	env := create.Environ()
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GOMAXPROCS=") {
+			return env
+		}
+	}
+	return append(env, "GOMAXPROCS=1")
+}
 
 func createObserved(ctx context.Context, create *exec.Cmd, statePath, bundle string) error {
 	if create.Err != nil {
@@ -54,7 +68,7 @@ func createObserved(ctx context.Context, create *exec.Cmd, statePath, bundle str
 	}
 	args := append([]string{RestoreObserverCommand, statePath, create.Path}, create.Args[1:]...)
 	observer := exec.Command("/proc/self/exe", args...)
-	observer.Dir, observer.Env = create.Dir, create.Env
+	observer.Dir, observer.Env = create.Dir, restoreObserverEnv(create)
 	observer.Stdin, observer.Stdout, observer.Stderr = create.Stdin, create.Stdout, create.Stderr
 	observer.ExtraFiles = []*os.File{writer, record}
 	observer.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
