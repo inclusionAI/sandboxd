@@ -420,9 +420,19 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		}
 	}
 	if id != "" {
-		// Keep all pool leases until the handoff is durable. If pinning
-		// fails, the original spec still describes resources we own.
-		if err := h.dindLeases().Pin(ctx, id, h.dindReleasePath(id)); err != nil {
+		// A cgroup path can be reused. Withdraw this attempt's snapshot
+		// while it still owns the bundle and both pool leases exclusively.
+		err := h.dindLeases().PinAfter(ctx, id, h.dindReleasePath(id), func() error {
+			name := resource.Resources[config.ResourceNameCgroup]
+			if name == "" {
+				return nil
+			}
+			if h.cgroupMgr == nil {
+				return errors.New("cgroup manager not configured")
+			}
+			return h.cgroupMgr.PrepareReturn(name)
+		})
+		if err != nil {
 			return fmt.Errorf("pin DinD deletion: %w", err)
 		}
 		h.dindPendingReturns.Store(id, resource.Resources)

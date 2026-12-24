@@ -7,6 +7,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
@@ -63,7 +65,18 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 			s := newTestService(t, map[string]svc.Handler{"runsc": handler})
 			handler.root = s.config.RootDir
 			s.store = db
-			s.config.DisableCgroup = true
+			s.config.DisableCgroup = !strings.HasPrefix(failure, "delete-")
+			if !s.config.DisableCgroup {
+				if os.Getenv("SANDBOXD_RUN_CGROUP_INTEGRATION") == "1" {
+					s.config.CgroupRootName = newTestCgroupRoot(t)
+					s.config.CgroupCacheSize = 1
+				}
+				openDinDTestCgroups(t, s)
+				require.Eventually(t, func() bool {
+					_, idle := s.cgroupMgr.Status()
+					return len(idle) == 1
+				}, 5*time.Second, time.Millisecond)
+			}
 			s.config.RuntimeConfig.FilestoreDir = t.TempDir()
 			s.volumeMgr = volumemanager.NewModule(s.config.RuntimeConfig.FilestoreDir, "", false, 1)
 			s.config.DinD = &config.DinDConfig{AllowedTenants: []string{"test"}}
@@ -198,9 +211,18 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 func checkDinDDeleteRetry(t *testing.T, s *sandboxService, handler *failedDinDDelete, meta *runtime.SandboxMetadata) {
 	ctx := t.Context()
 	pending := filepath.Join(s.config.DinDStateRoot(), "pending")
+	leased, _ := s.cgroupMgr.Status()
+	require.Len(t, leased, 1)
+	require.NoError(t, s.cgroupMgr.SaveState())
 	require.NoError(t, os.Rename(pending, pending+".away"))
 	require.ErrorContains(t, s.deleteSandboxRuntime(ctx, meta.ID), "pin DinD deletion")
 	require.NoError(t, os.Rename(pending+".away", pending))
+	// The snapshot was withdrawn before the link failed. The still
+	// published bundle must hold the very same slot across pool recovery.
+	require.NoError(t, s.cgroupMgr.ShutDown())
+	openDinDTestCgroups(t, s)
+	recovered, _ := s.cgroupMgr.Status()
+	require.Equal(t, leased, recovered)
 	_, err := s.interfaceMgr.Allocate()
 	require.ErrorIs(t, err, errord.ErrResourceExhausted, "a failed pin must retain the TAP")
 
@@ -248,38 +270,91 @@ func checkDinDDeleteRetry(t *testing.T, s *sandboxService, handler *failedDinDDe
 	require.Empty(t, idle)
 }
 
-// Stop with a verified release pin on either side of the TAP handoff. Reopen
-// the pool on the same bridge and database, without a final lease flush.
+func openDinDTestCgroups(t *testing.T, s *sandboxService) {
+	t.Helper()
+	leases, err := sandbox.PublishedCgroupLeases(filepath.Join(s.config.RootDir, "containers"))
+	require.NoError(t, err)
+	if s.config.CgroupRootName != "" {
+		s.cgroupMgr, err = cgroupmanager.NewCgroupManager(s.store, s.config.ResourceConfig, 1, leases...)
+	} else {
+		s.cgroupMgr, err = cgroupmanager.NewTestCgroupManager(s.store, leases...)
+	}
+	require.NoError(t, err)
+	manager := s.cgroupMgr
+	t.Cleanup(func() { require.NoError(t, manager.ShutDown()) })
+}
+
+// Stop with a verified release pin on either side of the pool handoff.
+// Keep a persisted cgroup lease and the same TAP, bridge and database.
 func checkDinDDeleteRestart(t *testing.T, s *sandboxService, handler *failedDinDDelete, meta *runtime.SandboxMetadata, reassign bool) {
 	t.Helper()
 	ctx := t.Context()
 	id := meta.ID
 	root := s.config.DinDStateRoot()
 	record := filepath.Join(root, "records", meta.DindCollectionID+".json")
+	leased, _ := s.cgroupMgr.Status()
+	require.Len(t, leased, 1)
+	checkSnapshot := func(want ...string) {
+		t.Helper()
+		data, err := s.store.LoadRaw(config.CgroupBucket)
+		require.NoError(t, err)
+		var saved struct{ Items []string }
+		require.NoError(t, json.Unmarshal(data, &saved))
+		require.ElementsMatch(t, want, saved.Items)
+	}
+	require.NoError(t, s.cgroupMgr.SaveState())
+	checkSnapshot(leased[0])
 	// Fail the record read in completeDinDDelete after the pin is published.
 	handler.onDelete = func() { require.NoError(t, os.Rename(record, record+".away")) }
 	require.ErrorIs(t, s.deleteSandboxRuntime(ctx, id), os.ErrNotExist)
 	handler.onDelete = nil
 	require.NoError(t, os.Rename(record+".away", record))
 	require.NoError(t, s.dindLeases().VerifyPin(ctx, meta.DindCollectionID, s.dindReleasePath(meta.DindCollectionID)))
+	// Check before any final flush could hide a missing durable return.
+	checkSnapshot()
 	_, err := s.interfaceMgr.Allocate()
 	require.ErrorIs(t, err, errord.ErrResourceExhausted)
+	_, err = s.cgroupMgr.Allocate()
+	require.ErrorIs(t, err, errord.ErrResourceExhausted)
+	// Exercise another periodic save while the pinned return is pending.
+	require.NoError(t, s.cgroupMgr.SaveState())
 
-	var b *preparedNetwork
+	startReplacement := func() {
+		req := fsTestStartRequest("sbox-b")
+		req.Runtime = "runsc"
+		req.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: "registry.example/replacement:latest"}
+		req.Mounts = nil
+		result := make(chan error, 1)
+		go func() { _, err := s.Start(ctx, req); result <- err }()
+		select {
+		case call := <-handler.started:
+			call.finish <- nil
+			require.NoError(t, <-result)
+		case err := <-result:
+			t.Fatalf("replacement Start failed before launch: %v", err)
+		}
+		require.NoError(t, s.cgroupMgr.SaveState())
+	}
 	if reassign {
-		// Finish the return but interrupt bundle cleanup, then reuse the TAP.
+		// Finish both returns, interrupt bundle cleanup, and reuse the pair.
 		state := filepath.Join(s.config.RootDir, "runsc", id+"_sandbox:"+id+".state")
 		require.NoError(t, os.MkdirAll(filepath.Dir(state), 0700))
 		require.NoError(t, os.WriteFile(state, nil, 0600))
 		require.ErrorContains(t, s.deleteSandboxRuntime(ctx, id), "cannot exclude")
 		require.NoError(t, os.Remove(state))
-		b, err = s.networkMgr.Prepare("runsc", "sbox-b")
-		require.NoError(t, err)
+		startReplacement()
 	}
 	s.sandboxManager.Stop()
 	require.NoError(t, s.interfaceMgr.AbortStartup())
+	require.NoError(t, s.cgroupMgr.ShutDown())
 	s.dindPendingReturns.Clear()
 	require.NoError(t, s.recoverPendingDinDStarts(ctx))
+	if reassign {
+		checkSnapshot(leased[0])
+	} else {
+		checkSnapshot()
+	}
+	openDinDTestCgroups(t, s)
 	s.interfaceMgr, err = networkmanager.NewInterfaceManager(s.store, "10.251.0.1/16", 1, 1, config.NatBackendIptables)
 	require.NoError(t, err)
 	s.networkMgr = newNetworkManager(s.interfaceMgr, config.NatBackendIptables, false)
@@ -289,14 +364,22 @@ func checkDinDDeleteRestart(t *testing.T, s *sandboxService, handler *failedDinD
 	require.NoError(t, s.deleteSandbox(ctx, id))
 	require.NoError(t, s.deleteSandbox(ctx, id))
 	if !reassign {
-		b, err = s.networkMgr.Prepare("runsc", "sbox-b")
-		require.NoError(t, err, "the interrupted return must not leak the only TAP")
+		startReplacement()
 	}
-	tap, err := net.InterfaceByName(b.config.Interface.Name)
+	b, err := s.sandboxManager.CollectResourceByID("sbox-b")
+	require.NoError(t, err)
+	require.Equal(t, leased[0], b.Resources[config.ResourceNameCgroup])
+	used, idle := s.cgroupMgr.Status()
+	require.Equal(t, leased, used)
+	require.Empty(t, idle)
+	network := b.Resources[config.ResourceNameInterface]
+	endpoint, err := networkmanager.NewNetResource(network)
+	require.NoError(t, err)
+	tap, err := net.InterfaceByName(endpoint.Interface.Name)
 	require.NoError(t, err)
 	require.NotZero(t, tap.Flags&net.FlagUp)
-	used, idle := s.interfaceMgr.Status()
-	require.Equal(t, []string{b.resource}, used)
+	used, idle = s.interfaceMgr.Status()
+	require.Equal(t, []string{network}, used)
 	require.Empty(t, idle)
-	require.NoError(t, s.networkMgr.Release(b.resource))
+	require.NoError(t, s.deleteSandbox(ctx, "sbox-b"))
 }
