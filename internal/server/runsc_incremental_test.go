@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	api "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -84,7 +86,6 @@ func TestRunscPublication(t *testing.T) {
 	if bin == "" {
 		t.Skip("requires instrumented runtime environment")
 	}
-	ctx := context.Background()
 	base, err := os.MkdirTemp(os.Getenv("INCREMENTAL_XFS"), "pub-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(base)) })
@@ -99,20 +100,29 @@ func TestRunscPublication(t *testing.T) {
 		return strings.TrimSpace(string(b))
 	}
 	run("cc", "-static", "-O2", "-o", filepath.Join(guest, "probe"), "testdata/publication.c")
-	for _, scenario := range []string{"full", "publish", "restart", "readonly", "chain", "parent"} {
+	for _, scenario := range []string{"full", "publish", "restart", "readonly", "chain", "parent", "retained"} {
 		t.Run(scenario, func(t *testing.T) {
 			if scenario == "full" {
 				t.Setenv("TEST_RUNSC_FULL", "1")
 			}
-			shared := base
+			ctx := context.Background()
 			rw, ro := "", ""
-			if scenario == "chain" && os.Getenv("INCREMENTAL_RW") != "" {
-				rw, ro = os.Getenv("INCREMENTAL_RW"), os.Getenv("INCREMENTAL_RO")
-				shared = rw
-			}
-			output, err := os.MkdirTemp(shared, "public-")
+			output, err := os.MkdirTemp(base, "public-")
 			require.NoError(t, err)
 			defer os.RemoveAll(output)
+			if scenario == "retained" {
+				if os.Getenv("INCREMENTAL_RW") == "" || os.Getenv("INCREMENTAL_RO") == "" {
+					t.Skip("requires independent writable and read-only clients")
+				}
+				rw, err = os.MkdirTemp(os.Getenv("INCREMENTAL_RW"), "pub-")
+				require.NoError(t, err)
+				defer os.RemoveAll(rw)
+				ro = filepath.Join(os.Getenv("INCREMENTAL_RO"), filepath.Base(rw))
+				require.NoError(t, os.WriteFile(filepath.Join(rw, "store-scope"), []byte(uuid.NewString()), 0600))
+				output = filepath.Join(rw, "artifacts")
+				require.NoError(t, os.Mkdir(output, 0700))
+				ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v1")
+			}
 			client := func(role, origin string) (api.SandboxServiceClient, func(string) string, func(string) string) {
 				root := filepath.Join(base, scenario, role)
 				// runsc leaves a shared namespace mount for the lifetime of its root.
@@ -191,6 +201,41 @@ func TestRunscPublication(t *testing.T) {
 			want := probe("?")
 			var saved string
 			switch scenario {
+			case "retained":
+				reserve := func() string {
+					name := uuid.NewString()
+					require.NoError(t, os.Mkdir(filepath.Join(output, name), 0700))
+					return name
+				}
+				g0 := checkpoint(s, reserve(), true)
+				child, write, recoverChild := client("b", g0)
+				require.Equal(t, want, write("?"))
+				childValue := write("1")
+				require.Equal(t, want, probe("?"))
+				g1 := checkpoint(child, reserve(), true)
+				want = write("2")
+				require.NotEqual(t, childValue, want)
+				name := reserve()
+				dest := filepath.Join(output, name)
+				_, err := child.Checkpoint(ctx, &api.CheckpointRequest{ID: id, CheckpointDir: dest, TimeoutSeconds: 90})
+				require.ErrorContains(t, err, "CHECKPOINT_RETRY_RESERVED")
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				t.Logf("outer sync failure kept the reserved slot: %v", err)
+				_, err = child.Delete(ctx, &api.DeleteRequest{ID: id})
+				require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
+				_, err = child.Checkpoint(ctx, &api.CheckpointRequest{ID: id, CheckpointDir: filepath.Join(output, reserve()), TimeoutSeconds: 90})
+				require.ErrorContains(t, err, "original reserved checkpoint")
+				marker := filepath.Join(dest, "runsc", "reference.json")
+				before, err := os.Stat(marker)
+				require.NoError(t, err)
+				require.NoError(t, os.Remove(filepath.Join(dest, "invalid-sync-entry")))
+				saved = recoverChild(name)
+				after, err := os.Stat(marker)
+				require.NoError(t, err)
+				require.True(t, os.SameFile(before, after))
+				t.Log("retry preserved the original marker, retiring both parent generations")
+				require.NoError(t, os.RemoveAll(g0))
+				require.NoError(t, os.RemoveAll(g1))
 			case "full":
 				saved = checkpoint(s, "full", false)
 				require.FileExists(t, filepath.Join(saved, "checkpoint.img"))
@@ -259,6 +304,16 @@ func publicationRPC(t *testing.T, s *sandboxService, root string) api.SandboxSer
 	return api.NewSandboxServiceClient(conn)
 }
 
+// Reject an otherwise complete image at the outer synchronization barrier.
+type failStoppedSync struct{ *runsc.Handler }
+
+func (h failStoppedSync) Checkpoint(ctx context.Context, cfg svc.CheckpointConfig) error {
+	if err := h.Handler.Checkpoint(ctx, cfg); err != nil || cfg.LeaveRunning {
+		return err
+	}
+	return os.Symlink("missing", filepath.Join(cfg.Directory, "invalid-sync-entry"))
+}
+
 func publicationService(t *testing.T, root, rw, ro string) (*sandboxService, *runsc.Handler) {
 	t.Helper()
 	bin := os.Getenv("INCREMENTAL_RUNSC")
@@ -275,7 +330,12 @@ func publicationService(t *testing.T, root, rw, ro string) (*sandboxService, *ru
 	require.NoError(t, err)
 	h, err := runsc.NewHandler(cfg, bin, loader)
 	require.NoError(t, err)
-	s := newTestService(t, map[string]svc.Handler{"runsc": h})
+	var runtime svc.Handler = h
+	if rw != "" && os.Getenv("RECOVER_ROOT") == "" {
+		runtime = failStoppedSync{h}
+	}
+	s := newTestService(t, map[string]svc.Handler{"runsc": runtime})
+	s.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput = true
 	s.sandboxManager.Stop()
 	m, err := sandbox.NewManager(root, s.serviceHandler, make(chan bool, 10), nil, 10)
 	require.NoError(t, err)
@@ -298,7 +358,11 @@ func TestRunscRecoveryProcess(t *testing.T) {
 	pending, err := h.CheckpointPending(id)
 	require.NoError(t, err)
 	dst := os.Getenv("RECOVER_DIR")
-	require.Equal(t, filepath.Base(dst) == "retry", pending)
+	retained := os.Getenv("RECOVER_RW") != ""
+	if retained {
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v1")
+	}
+	require.Equal(t, retained || filepath.Base(dst) == "retry", pending)
 	if pending {
 		_, err = s.Delete(ctx, &api.DeleteRequest{ID: id})
 		require.Equal(t, codes.FailedPrecondition, status.Code(err))
