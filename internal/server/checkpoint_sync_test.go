@@ -160,6 +160,66 @@ func TestStoppedCheckpointRetainsOnlyImage(t *testing.T) {
 	}
 }
 
+type retainedStopTestHandler struct {
+	*checkpointTestHandler
+	pending bool
+}
+
+func (h *retainedStopTestHandler) CheckpointPending(string) (bool, error) {
+	return h.pending, nil
+}
+
+func (*retainedStopTestHandler) ValidateCaptureOwner(context.Context, string, string, bool) (bool, error) {
+	return true, nil
+}
+
+func (h *retainedStopTestHandler) CompleteStoppedCheckpoint(string, string) error {
+	h.pending = false
+	return nil
+}
+
+func TestRetainedStopWaitsForOutputSync(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		h := &retainedStopTestHandler{checkpointTestHandler: newCheckpointTestHandler()}
+		s := newTestService(t, map[string]svc.Handler{"runsc": h})
+		s.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput = true
+		const id = "sbox-reserved"
+		storeRunningSandbox(t, s, id, "runsc")
+		req := &runtime.CheckpointRequest{ID: id, CheckpointDir: t.TempDir(), TimeoutSeconds: 5}
+		image := filepath.Join(req.CheckpointDir, "checkpoint.img")
+		bad := filepath.Join(req.CheckpointDir, "bad")
+		h.checkpointFn = func(context.Context, svc.CheckpointConfig) error {
+			if h.pending {
+				return nil // Reuse the stopped capture.
+			}
+			h.pending = true
+			if err := os.WriteFile(image, []byte("saved"), 0600); err != nil {
+				return err
+			}
+			if canceled {
+				cancel()
+				return nil
+			}
+			return os.Symlink("missing", bad)
+		}
+		_, err := s.Checkpoint(ctx, req)
+		cancel()
+		if canceled {
+			require.Equal(t, codes.Canceled, status.Code(err))
+		} else {
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			require.ErrorContains(t, err, "CHECKPOINT_RETRY_RESERVED")
+			require.NoError(t, os.Remove(bad))
+		}
+		require.True(t, h.pending)
+		require.FileExists(t, image)
+		_, err = s.Checkpoint(t.Context(), req)
+		require.NoError(t, err)
+		require.False(t, h.pending)
+	}
+}
+
 type pendingOrphanTestHandler struct {
 	*checkpointTestHandler
 	orphanID string

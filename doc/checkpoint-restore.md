@@ -135,7 +135,7 @@ The example assumes trusted immutable images. The private directory is operator-
 
 The adapter supplies the normal OCI bundle, TAP and managed host files. On restore it opens the commit marker, state and page files, then the optional root filestore against one pinned directory, and donates the descriptors to the runtime. Runsc validates the image, tracks the immutable origin and promotes its own incremental head. The published runtime image is under `runsc/`. Transfer the entire checkpoint directory, including daemon-owned files. Restore into a new instance before deleting the source. Deletion means unlinking files, never changing their contents.
 
-Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. The automatic policy enables tracking internally. Omit both roots for a single view. Managed file-backed tmpfs mounts require full mode. If a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
+Request uncompressed checkpoints. This mode supports a single writable root filestore or memory-only images. The automatic policy enables tracking internally. Omit both roots for a single view. Managed file-backed tmpfs mounts require full mode. For a single view, if a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. For two views, follow the [reserved-directory retry rules](#dual-view-incremental-checkpoints). Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
 
 ### Migrating from the experimental daemon publisher
 
@@ -731,6 +731,8 @@ stays protected until execution ends. Pending or ambiguous captures retain
 their reservations. Retry a stopping save on the same node with the same
 reserved path. Preserve the node runtime root through retries and fence a
 lost node before releasing unresolved execution holds.
+
+When a stopping save returns `FailedPrecondition` with `CHECKPOINT_RETRY_RESERVED`, retry with the same sandbox ID and reserved directory. This includes failures synchronizing the complete directory after runsc has stopped. Sandboxd keeps the local deletion guard across restarts, verifies any existing receipt, and retries the configured output barrier before releasing that guard. A timeout or lost response alone does not authorize another capture. Keep the reservation until the outcome is reconciled.
 
 AgentDX owns public names, logical deletion, execution references and physical
 reclamation. Never remove or reuse an artifact UUID out of band. Drain existing

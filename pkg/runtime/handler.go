@@ -52,6 +52,15 @@ type CheckpointRecovery interface {
 	CheckpointPending(id string) (bool, error)
 }
 
+// RetainedCheckpointHandler coordinates a caller-reserved directory with the
+// server's output barrier. A stopping capture stays pending until that barrier
+// succeeds. Completion only releases the local deletion guard.
+type RetainedCheckpointHandler interface {
+	CheckpointRecovery
+	ValidateCaptureOwner(ctx context.Context, id, directory string, retry bool) (bool, error)
+	CompleteStoppedCheckpoint(id, directory string) error
+}
+
 // CheckpointRestoreCapabilities describes the optional application-facing
 // handoff interface exposed inside a restored sandbox. Empty paths mean the
 // runtime supports transparent checkpoint/restore without application help.

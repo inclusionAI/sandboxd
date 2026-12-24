@@ -127,9 +127,13 @@ func TestStoppedReplyLost(t *testing.T) {
 	require.NoError(t, client.Checkpoint(t.Context(), "stopped", dir, false, false))
 	in, err := c.load("stopped")
 	require.NoError(t, err)
-	require.Empty(t, in.Stop)
-	require.Equal(t, slot, in.Head.Slot)
-	require.NoError(t, c.release("stopped"))
+	require.Equal(t, slot, in.Stop)
+	h := Handler{runsc: client}
+	require.Error(t, h.CompleteStoppedCheckpoint("stopped", artifactPath(c.roots.rw, uuid.NewString())))
+	require.ErrorContains(t, client.Delete(t.Context(), "stopped", true), "CHECKPOINT_PUBLISH_PENDING")
+	require.NoError(t, client.Checkpoint(t.Context(), "stopped", dir, false, false))
+	require.NoError(t, h.CompleteStoppedCheckpoint("stopped", dir))
+	require.NoFileExists(t, c.path("stopped"))
 	require.FileExists(t, filepath.Join(dir, "runsc", refFile))
 }
 

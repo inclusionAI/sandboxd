@@ -133,9 +133,8 @@ func (h *sandboxService) Checkpoint(
 	// An external execution owner reserves a unique directory before capture.
 	// It alone may reclaim it after an uncertain outcome or failed outer sync.
 	var managed bool
-	if guard, ok := handler.(interface {
-		ValidateCaptureOwner(context.Context, string, string, bool) (bool, error)
-	}); ok {
+	guard, _ := handler.(svc.RetainedCheckpointHandler)
+	if guard != nil {
 		managed, err = guard.ValidateCaptureOwner(ctx, request.ID, request.CheckpointDir, retry)
 		if err != nil {
 			return nil, errord.ToGRPCf(errord.ErrInvalidArgument, "checkpoint output: %v", err)
@@ -163,17 +162,15 @@ func (h *sandboxService) Checkpoint(
 			resources = sandbox.Status.Get().Resources
 		}
 	}
-	release, err := h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.GetDindCollectionID(), directory.path)
-	if err != nil {
-		cleanupErr := directory.cleanup()
-		return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare DinD checkpoint: %w", err), cleanupErr))
-	}
-	var syncDuration time.Duration
-	syncOutput := func(ctx context.Context, path string) error {
-		started := time.Now()
-		err := syncCheckpointOutput(ctx, path)
-		syncDuration = time.Since(started)
-		return err
+	// A reserved replay already has the daemon-owned metadata that was
+	// captured before the source stopped. Do not recapture it from live state.
+	release := func() {}
+	if !managed || !retry {
+		release, err = h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.GetDindCollectionID(), directory.path)
+		if err != nil {
+			cleanupErr := directory.cleanup()
+			return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare DinD checkpoint: %w", err), cleanupErr))
+		}
 	}
 	captureStarted := time.Now()
 	captureErr := h.withTransientFirecrackerCheckpointMemory(
@@ -226,9 +223,13 @@ func (h *sandboxService) Checkpoint(
 		return nil, errord.ToGRPC(operationErr)
 	}
 	captureDuration := time.Since(captureStarted)
+	var syncDuration time.Duration
 	syncState := "disabled"
 	if h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput {
-		if err := syncOutput(checkpointCtx, directory.path); err != nil {
+		syncStarted := time.Now()
+		err := syncCheckpointOutput(checkpointCtx, directory.path)
+		syncDuration = time.Since(syncStarted)
+		if err != nil {
 			if stopPending {
 				captureErr = errors.Join(captureErr, fmt.Errorf("output synchronization incomplete: %w", err))
 				return nil, retainedCheckpointError(checkpointCtx, directory.path, request.ID, "incomplete", captureErr)
@@ -237,6 +238,8 @@ func (h *sandboxService) Checkpoint(
 				code := codes.Unavailable
 				if checkpointCtx.Err() != nil {
 					code = status.FromContextError(checkpointCtx.Err()).Code()
+				} else if managed {
+					return nil, status.Errorf(codes.FailedPrecondition, "CHECKPOINT_RETRY_RESERVED: %s: output synchronization incomplete: %v", request.ID, err)
 				}
 				return nil, status.Errorf(code, "CHECKPOINT_OUTPUT_SYNC_INCOMPLETE: stopped checkpoint retained at %s: %v", directory.path, err)
 			}
@@ -256,6 +259,11 @@ func (h *sandboxService) Checkpoint(
 	}
 	if stopPending {
 		return nil, retainedCheckpointError(checkpointCtx, directory.path, request.ID, syncState, captureErr)
+	}
+	if managed && !request.LeaveRunning {
+		if err := guard.CompleteStoppedCheckpoint(request.ID, directory.path); err != nil {
+			return nil, errord.ToGRPC(fmt.Errorf("complete stopped checkpoint %s: %w", request.ID, err))
+		}
 	}
 	logrus.WithFields(logrus.Fields{
 		"sandbox_id":     request.ID,

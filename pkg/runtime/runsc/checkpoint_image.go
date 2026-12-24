@@ -131,8 +131,17 @@ func (c *checkpointViews) finish(in inputs, dir string) error {
 		if !reflect.DeepEqual(record, existing) {
 			return errors.New("checkpoint binding changed")
 		}
+		// A previous attempt may have renamed the marker but failed to
+		// synchronize its parent.
+		if err := fsyncDir(filepath.Dir(path)); err != nil {
+			return err
+		}
+	}
+	if in.Stop != "" {
+		// Preserve the original inputs for an identical replay after a crash
+		// or failed outer sync. A stopped execution needs no new head.
+		return nil
 	}
 	in.Head = &ref
-	in.Stop = ""
 	return writeRecord(c.path(in.ID), in)
 }

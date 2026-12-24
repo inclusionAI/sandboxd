@@ -36,6 +36,7 @@ import (
 
 var _ runtimecore.Handler = &Handler{}
 var _ runtimecore.CheckpointHandler = &Handler{}
+var _ runtimecore.RetainedCheckpointHandler = &Handler{}
 var _ runtimecore.CheckpointRestoreCapabilitiesProvider = &Handler{}
 var _ runtimecore.SandboxDefaultsProvider = &Handler{}
 

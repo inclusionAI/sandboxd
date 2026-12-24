@@ -147,3 +147,21 @@ func (r *Handler) ValidateCaptureOwner(ctx context.Context, id, path string, ret
 	}
 	return true, nil
 }
+
+// CompleteStoppedCheckpoint runs under the same per-instance lock as
+// ValidateCaptureOwner. The execution owner still holds the artifact.
+func (r *Handler) CompleteStoppedCheckpoint(id, path string) error {
+	client, ok := r.runsc.(*Client)
+	if !ok || client.Options.views == nil {
+		return errors.New("missing retained checkpoint views")
+	}
+	c := client.Options.views
+	in, err := c.load(id)
+	if err != nil {
+		return err
+	}
+	if in.Stop == "" || path != artifactPath(c.roots.rw, in.Stop) {
+		return errors.New("stopping checkpoint reservation changed")
+	}
+	return c.release(id)
+}
