@@ -20,6 +20,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
+	"github.com/inclusionAI/sandboxd/pkg/xpumanager"
 	"golang.org/x/sys/unix"
 )
 
@@ -142,6 +143,13 @@ func (h *sandboxService) configureDinDRequest(request *runtime.StartRequest, che
 			}
 		}
 		return nil, nil
+	}
+	// GPU starts can publish pending metadata before the OCI spec exists.
+	// DinD recovery needs that spec to identify the pool leases.
+	for _, allocation := range request.XpuAllocations {
+		if strings.ToLower(strings.TrimSpace(allocation.GetType())) == xpumanager.TypeGPU {
+			return nil, fmt.Errorf("dind=true cannot be combined with GPU allocations in xpu_allocations: %w", errord.ErrInvalidArgument)
+		}
 	}
 	policy := h.config.DinD
 	if policy == nil {

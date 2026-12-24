@@ -577,6 +577,10 @@ registry = "registry.example.com"
 
 Pass `extra_config={"dind": true, "dockerStorageMB": 49152}` in the sandboxd Start request. The standalone DinD mode requires a positive integer in MiB for the Docker writable layer. Supply the same value on restore. The checkpoint layout binds this size to the saved layout.
 
+On both start and restore, sandboxd rejects `dind=true` with a GPU allocation in `StartRequest.xpu_allocations` as `InvalidArgument` before creating a collection or acquiring resources. A GPU-capable node can still run DinD sandboxes without GPU allocations and GPU sandboxes without DinD.
+
+Before enabling the combination, verify recovery when only pending GPU metadata exists and runsc has yet to write the OCI spec. A failed deletion pin followed by restart and cleanup of the old sandbox must preserve another sandbox's live cgroup and TAP. A crash after pinning but before the first resource return must recover both slots for a replacement.
+
 The Start request's `writable_layer_limit_bytes` includes the root filesystem and all file-backed mounts. For example, a 56 GiB hard limit with `dockerStorageMB=49152` and no other file-backed mounts leaves 8 GiB for the root filesystem. Scheduling and overcommit policy are handled separately.
 
 This preserves the requested rootfs and adds a read-only bind at

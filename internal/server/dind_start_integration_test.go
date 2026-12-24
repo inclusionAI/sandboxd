@@ -26,6 +26,7 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
 	"github.com/inclusionAI/sandboxd/pkg/store"
 	"github.com/inclusionAI/sandboxd/pkg/volumemanager"
+	"github.com/inclusionAI/sandboxd/pkg/xpumanager"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,6 +94,10 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 				stateStore = store.NewMockStore()
 			}
 			s.fsMgr = newFSManager(images, stateStore)
+			if failure == "published" {
+				s.xpuMgr = xpumanager.NewTestGPUManager(filepath.Join(s.config.RootDir, "containers"))
+				require.Len(t, s.xpuMgr.Resources(), 1)
+			}
 			req := fsTestStartRequest(id)
 			req.Runtime = "runsc"
 			req.Labels = map[string]string{"adx.tenant_id": "test"}
@@ -203,8 +208,36 @@ func TestIntegrationDinDStartFilesystemOwnership(t *testing.T) {
 				require.Equal(t, expectedMounts, images.mountCalls(ref))
 				require.Equal(t, 1, images.umountCalls(ref))
 			}
+			if failure == "published" {
+				// A GPU-capable node can run DinD and GPU sandboxes separately.
+				t.Run("gpu-only", func(t *testing.T) { checkGPUOnlyStart(t, s, handler) })
+			}
 		})
 	}
+}
+
+func checkGPUOnlyStart(t *testing.T, s *sandboxService, handler *failedDinDDelete) {
+	t.Helper()
+	req := fsTestStartRequest("sbox-gpu")
+	req.Runtime = config.RuntimeNameRunsc
+	req.Rootfs.Source = &runtime.RootfsConfig_ImageUrl{ImageUrl: "registry.example/gpu:latest"}
+	req.Mounts = nil
+	req.XpuAllocations = []*runtime.XpuAllocation{{Type: " GpU ", DeviceIds: []uint32{0}}}
+	result := make(chan error, 1)
+	go func() { _, err := s.Start(t.Context(), req); result <- err }()
+	select {
+	case call := <-handler.started:
+		call.finish <- nil
+		require.NoError(t, <-result)
+		require.NotNil(t, call.config.SpecUpdates)
+		require.Contains(t, call.config.SpecUpdates.Annotations, xpumanager.AllocationAnnotation)
+	case err := <-result:
+		t.Fatalf("GPU-only Start returned before runtime launch: %v", err)
+	}
+	sb, err := s.sandboxManager.Get(req.SandboxID)
+	require.NoError(t, err)
+	require.Empty(t, sb.Metadata.DindCollectionID)
+	require.NoError(t, s.deleteSandbox(t.Context(), req.SandboxID))
 }
 
 // Exercise both sides of the handoff with a single pooled TAP.
