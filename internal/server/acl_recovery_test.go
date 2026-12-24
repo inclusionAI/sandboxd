@@ -376,7 +376,7 @@ func TestRuncResolverConcurrentReaders(t *testing.T) {
 	}()
 	defer func() { close(done); require.NoError(t, <-result) }()
 	for i := 0; i < 500; i++ {
-		err := s.syncRuncResolver("reader", i%2 == 0, func() error { return nil })
+		err := s.syncRuncResolver("reader", i%2 == 0, nil)
 		require.NoError(t, err)
 	}
 }

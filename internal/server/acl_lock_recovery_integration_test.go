@@ -7,11 +7,10 @@ package server
 
 import (
 	"context"
-	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
-	"github.com/inclusionAI/sandboxd/pkg/networkmanager/networkacl"
-	"golang.org/x/sys/unix"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -20,8 +19,12 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager/networkacl"
 	"github.com/inclusionAI/sandboxd/pkg/store"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -291,4 +294,61 @@ func TestIntegrationACLRecoverySelectiveAdmission(t *testing.T) {
 	after, err := os.ReadFile(name)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
+}
+
+func TestIntegrationACLRecoveryRuncClearWriteFailure(t *testing.T) {
+	for _, backend := range []string{config.NatBackendIptables, config.NatBackendBpfnat} {
+		t.Run(backend, func(t *testing.T) {
+			f := newACLStartFixture(t, backend)
+			s := f.service
+			const id = "sbox-clear"
+			call, done := f.start(t, id, config.RuntimeNameRunc)
+			call.finish <- nil
+			require.NoError(t, <-done)
+			name := filepath.Join(s.config.RootDir, "containers", id, "sandbox-files", "resolv.conf")
+			managed, err := os.ReadFile(name)
+			require.NoError(t, err)
+			gateway := s.interfaceMgr.BridgeIp.String()
+			ping := func() bool {
+				return exec.Command("ip", "netns", "exec", "runc-"+id, "ping", "-c1", "-W1", gateway).Run() == nil
+			}
+			require.False(t, ping())
+			clear := func() error {
+				_, err := s.SetNetworkPolicy(f.ctx, &runtime.SetNetworkPolicyRequest{SandboxID: id})
+				return err
+			}
+			// A sealed file opens for writing but fails the actual write after policy removal.
+			fd, err := unix.MemfdCreate("resolver", unix.MFD_ALLOW_SEALING)
+			require.NoError(t, err)
+			defer unix.Close(fd)
+			_, err = unix.Write(fd, managed)
+			require.NoError(t, err)
+			_, err = unix.FcntlInt(uintptr(fd), unix.F_ADD_SEALS, unix.F_SEAL_WRITE)
+			require.NoError(t, err)
+			require.NoError(t, os.Rename(name, name+".saved"))
+			require.NoError(t, os.Symlink(fmt.Sprintf("/proc/self/fd/%d", fd), name))
+			err = clear()
+			after, readErr := os.ReadFile(name)
+			require.NoError(t, readErr)
+			require.Equal(t, managed, after)
+			require.NoError(t, os.Rename(name+".saved", name))
+			assert.Equal(t, codes.Internal, status.Code(err))
+			assert.ErrorContains(t, err, "restore direct DNS")
+			assert.True(t, s.aclMgr.HasPolicy(id))
+			assert.False(t, ping(), "default deny must still be enforced")
+			require.NoError(t, s.aclMgr.Close())
+			s.aclMgr, err = networkacl.New(networkacl.Config{Backend: backend, BridgeIP: s.interfaceMgr.BridgeIp, Store: f.db, DisableProxy: true})
+			require.NoError(t, err)
+			assert.True(t, s.aclMgr.HasPolicy(id), "persisted policy")
+			binding, err := s.aclBinding(id)
+			require.NoError(t, err)
+			require.NoError(t, s.aclMgr.Restore(map[string]networkacl.Binding{id: binding}))
+			require.NoError(t, clear())
+			require.False(t, s.aclMgr.HasPolicy(id))
+			direct, err := os.ReadFile(name)
+			require.NoError(t, err)
+			require.NotEqual(t, managed, direct)
+			require.True(t, ping())
+		})
+	}
 }

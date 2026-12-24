@@ -509,7 +509,7 @@ func TestRuncDirectResolverOnACLNode(t *testing.T) {
 				if len(injected) != 0 {
 					t.Fatalf("owned resolver was overridden: %+v", injected)
 				}
-				if err := service.syncRuncResolver("sbox-runc", true, func() error { t.Fatal("unexpected apply"); return nil }); err == nil {
+				if err := service.syncRuncResolver("sbox-runc", true, func(restoreDNS func() error) error { t.Fatal("unexpected apply"); return nil }); err == nil {
 					t.Fatal("accepted a managed policy over a caller-owned resolver")
 				}
 				return
@@ -532,12 +532,15 @@ func TestRuncDirectResolverOnACLNode(t *testing.T) {
 			}
 			for _, managed := range []bool{true, false} {
 				applied := false
-				err := service.syncRuncResolver("sbox-runc", managed, func() error {
+				err := service.syncRuncResolver("sbox-runc", managed, func(restoreDNS func() error) error {
 					data, err := os.ReadFile(injected[0].GetHostPath())
 					if err != nil || !strings.Contains(string(data), "nameserver 10.88.0.1") {
 						t.Fatalf("expected managed DNS during ACL switch: %q, %v", data, err)
 					}
 					applied = true
+					if restoreDNS != nil {
+						return restoreDNS()
+					}
 					return nil
 				})
 				if err != nil || !applied {
@@ -556,7 +559,7 @@ func TestRuncDirectResolverOnACLNode(t *testing.T) {
 				}
 			}
 			failed := fmt.Errorf("apply failed")
-			err = service.syncRuncResolver("sbox-runc", true, func() error { return failed })
+			err = service.syncRuncResolver("sbox-runc", true, func(restoreDNS func() error) error { return failed })
 			if !errors.Is(err, failed) {
 				t.Fatal("failed to roll back resolver")
 			}

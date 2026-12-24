@@ -32,6 +32,8 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -355,7 +357,16 @@ func (h *sandboxService) resolverContent(managed bool) ([]byte, error) {
 // The guest has a read-only bind of this private inode. A rename would
 // leave the guest reading the old file. Called under the per-sandbox lock
 // or before admission during recovery. Never write a caller-owned resolver.
-func (h *sandboxService) syncRuncResolver(id string, managed bool, apply func() error) error {
+func (h *sandboxService) syncRuncResolver(id string, managed bool, apply func(restoreDNS func() error) error) error {
+	if apply == nil {
+		// Recovery already reconciled the kernel policy.
+		apply = func(restoreDNS func() error) error {
+			if restoreDNS != nil {
+				return restoreDNS()
+			}
+			return nil
+		}
+	}
 	name, err := util.JoinWithinRoot(h.config.RootDir, "containers", id, "sandbox-files", "resolv.conf")
 	if err != nil {
 		return err
@@ -363,7 +374,7 @@ func (h *sandboxService) syncRuncResolver(id string, managed bool, apply func() 
 	old, err := os.ReadFile(name)
 	if os.IsNotExist(err) {
 		if !managed {
-			return apply()
+			return apply(nil)
 		}
 		return fmt.Errorf("runc resolver is not managed by sandboxd: %w", errord.ErrFailedPrecondition)
 	}
@@ -388,20 +399,13 @@ func (h *sandboxService) syncRuncResolver(id string, managed bool, apply func() 
 		content = append(content, bytes.Repeat([]byte{'\n'}, len(old)-len(content))...)
 	}
 	if bytes.Equal(old, content) {
-		return apply()
+		return apply(nil)
 	}
 	f, err := os.OpenFile(name, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	// Prepare both files before changing kernel policy. Never expose direct
-	// DNS while the old ACL still requires queries through the bridge.
-	if !managed {
-		if err := apply(); err != nil {
-			return err
-		}
-	}
 	rollback := func() error {
 		if len(old) < len(content) {
 			old = append(old, bytes.Repeat([]byte{'\n'}, len(content)-len(old))...)
@@ -409,13 +413,29 @@ func (h *sandboxService) syncRuncResolver(id string, managed bool, apply func() 
 		_, err := f.WriteAt(old, 0)
 		return err
 	}
-	if _, err := f.WriteAt(content, 0); err != nil {
-		return errors.Join(err, rollback())
-	}
-	if managed {
-		if err := apply(); err != nil {
-			return errors.Join(err, rollback())
+	write := func() error {
+		n, err := f.WriteAt(content, 0)
+		if err == nil {
+			return nil
 		}
+		if n > 0 {
+			err = errors.Join(err, rollback())
+		}
+		if !managed {
+			return status.Errorf(codes.Internal, "restore direct DNS: %v", err)
+		}
+		return err
+	}
+	// Keep the managed resolver until the ACL is removed. Let the manager
+	// roll back the policy if the prepared direct resolver cannot be written.
+	if !managed {
+		return apply(write)
+	}
+	if err := write(); err != nil {
+		return err
+	}
+	if err := apply(nil); err != nil {
+		return errors.Join(err, rollback())
 	}
 	return nil
 }

@@ -696,6 +696,17 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 }
 
 func (m *Manager) SetPolicy(sandboxID string, policy Policy) error {
+	return m.setPolicy(sandboxID, policy, nil)
+}
+
+// ClearPolicy restores direct DNS only after removing the kernel policy.
+// A failed resolver write rolls back through the same endpoint operation,
+// including the old generation and its learned grants.
+func (m *Manager) ClearPolicy(sandboxID string, restoreDNS func() error) error {
+	return m.setPolicy(sandboxID, Policy{}, restoreDNS)
+}
+
+func (m *Manager) setPolicy(sandboxID string, policy Policy, restoreDNS func() error) error {
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 	op, old, err := m.acquireOperation(sandboxID, false)
@@ -730,7 +741,11 @@ func (m *Manager) SetPolicy(sandboxID string, policy Policy) error {
 	if err := m.persistEntry(sandboxID, &next); err != nil {
 		return fmt.Errorf("persist network ACL update for %s: %w", sandboxID, err)
 	}
-	if err := m.applyLocked(old, next, replacePolicy); err != nil {
+	err = m.applyLocked(old, next, replacePolicy)
+	if err == nil && restoreDNS != nil {
+		err = restoreDNS()
+	}
+	if err != nil {
 		old.KernelPolicyAbsent = false
 		old.Revision = next.Revision + 1
 		rollbackErr := m.rollbackApplyLocked(old, next)

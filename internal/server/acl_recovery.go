@@ -117,7 +117,7 @@ func (h *sandboxService) restoreACLState(restore aclRestoreFunc, owners []string
 	}
 	// A failed binding validation must not change any mounted resolver.
 	for _, id := range runc {
-		if err := h.syncRuncResolver(id, h.aclMgr.HasPolicy(id), func() error { return nil }); err != nil {
+		if err := h.syncRuncResolver(id, h.aclMgr.HasPolicy(id), nil); err != nil {
 			return fmt.Errorf("restore runc DNS for %s: %w", id, err)
 		}
 	}

@@ -1372,11 +1372,15 @@ func (h *sandboxService) SetNetworkPolicy(
 	if current.Status == nil || current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPC(fmt.Errorf("sandbox %s is not running: %w", request.SandboxID, errord.ErrFailedPrecondition))
 	}
-	apply := func() error { return h.aclMgr.SetPolicy(request.SandboxID, policy) }
 	if current.Metadata != nil && current.Metadata.RuntimeHandler == config.RuntimeNameRunc {
-		err = h.syncRuncResolver(request.SandboxID, !policy.Empty(), apply)
+		err = h.syncRuncResolver(request.SandboxID, !policy.Empty(), func(restoreDNS func() error) error {
+			if restoreDNS != nil {
+				return h.aclMgr.ClearPolicy(request.SandboxID, restoreDNS)
+			}
+			return h.aclMgr.SetPolicy(request.SandboxID, policy)
+		})
 	} else {
-		err = apply()
+		err = h.aclMgr.SetPolicy(request.SandboxID, policy)
 	}
 	if err != nil {
 		return nil, errord.ToGRPC(err)
