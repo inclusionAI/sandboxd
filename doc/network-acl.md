@@ -288,8 +288,12 @@ consume the bit owned by that endpoint's direction. Thus one sandbox cannot
 authorize state on behalf of another sandbox that denied the NEW flow. Policy
 replacement removes the affected sandbox's conntrack entries before the next
 generation becomes reachable.
-Both per-sandbox dispatchers remain on a drop barrier while a changed DNS grant
-and its dependent conntrack state are replaced.
+
+For iptables, a live renewal only refreshes the changed ipset timeouts. This requires identical address/rule memberships (including all names sharing an IP), no shortened deadline and no expiry during refresh. An expired grant, a partial refresh or a material change takes the guarded replacement path.
+
+On a healthy generation, temporary DROP rules precede stateful accepts in both directions for the changed peers only. They match packet addresses and the original destination and reply source in conntrack, including NAT. Both directions are guarded before the first ipset swap. The backend uses the existing filter transaction when available, otherwise inserts and removes individual guards. It removes the guards only after the sets and dependent flows have been reconciled. Failure and repair retain the endpoint-wide drop barrier until a complete reverse update succeeds.
+
+DNS cleanup requests IPv4 conntrack entries filtered by the sandbox's original source, then rechecks the endpoint and changed peer in userspace before deleting a flow. Kernels that do not support this filter can still return the full table. Even with filtering the kernel may walk unrelated buckets. The update remains synchronous for the affected peers; it does not wait behind a full-sandbox barrier on the normal path. Endpoint teardown and policy replacement keep their existing conntrack behavior.
 
 With bpfnat, renewing a still-valid DNS answer without changing any effective rule or shortening any deadline updates only the affected domain entries. It does not pause the endpoint or scan connection and fragment maps. This includes all rules sharing the same address. Renewal does not extend cached connection or fragment deadlines.
 
@@ -325,6 +329,8 @@ if destruction also fails, the lease remains quarantined and cannot be
 allocated to another sandbox.
 
 ## Verification
+
+`TestIPTablesLoadedDNS` creates a private network namespace and seeds 0, 10k, 50k and 100k unrelated UDP conntrack records over loopback. It runs the same unrelated ping and TCP echo probes through first resolution, renewal, rotation, shorter TTL and natural expiry. It reports the total table count; this is not a count of simultaneous clients.
 
 `TestSelectiveFragments` routes a 1,100-byte TCP echo over a 600-byte MTU hop before TC. It checks complete payloads, the original destination at the transparent listener, and both DIRECT and PROXY entries in the fragment map. `TestSelectiveCache` checks the classifier on first and later fragments, including replies and expiration. `TestIntegrationUpgradeV2PinsToV3` checks coexistence, isolation and cleanup of old and new pins.
 

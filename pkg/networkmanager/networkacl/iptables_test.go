@@ -474,7 +474,30 @@ func TestChangedIPSetPeersDetectsOneRuleRemovedForSharedAddress(t *testing.T) {
 		{IP: "192.0.2.10", RuleIndex: 2, ExpiresAt: 200},
 	}}
 
-	assert.Equal(t, map[string]struct{}{"192.0.2.10": {}}, changedIPSetPeers(previous, next))
+	assert.Equal(t, map[string]struct{}{"192.0.2.10": {}}, changedIPSetPeers(ipsetDeadlines(previous), ipsetDeadlines(next)))
+}
+
+func TestIPTablesLiveRenewal(t *testing.T) {
+	ip := net.ParseIP("10.88.0.2")
+	a, b := grantKey{"192.0.2.10", 1}, grantKey{"192.0.2.10", 2}
+	exp := time.Now().Add(time.Minute).UnixNano()
+	later := exp + int64(time.Minute)
+	old := map[grantKey]int64{a: exp, b: exp}
+	recorder := &recordingIPSet{}
+	backend := &iptablesBackend{ipset: recorder}
+	for _, next := range []map[grantKey]int64{
+		{a: later}, {a: later, b: exp - 1}, {a: later, {"192.0.2.11", 2}: exp},
+	} {
+		require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	}
+	require.False(t, backend.renewIPSetGrants(ip, 1, map[grantKey]int64{a: 1, b: exp}, old))
+	require.Empty(t, recorder.commands)
+	next := map[grantKey]int64{a: later, b: exp}
+	require.True(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Len(t, recorder.commands, 1)
+	require.Equal(t, []string{"add", domainSetName(ip, 1, 1, false), a.peer, "timeout"}, recorder.commands[0][:4])
+	recorder.failOne = func([]string) bool { return true }
+	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
 }
 
 func TestConntrackFiltersMatchNATRewrittenSandboxFlows(t *testing.T) {
@@ -567,6 +590,12 @@ func TestIPTablesDomainPreparationFailureInstallsBarrierFirst(t *testing.T) {
 	require.Error(t, backend.applyDomainGrants(previous, next))
 	assert.Equal(t, dropBarrierChain, client.target(t, stableEgress))
 	assert.Equal(t, dropBarrierChain, client.target(t, stableIngress))
+	_, _, out, in := iptablesChainNames(net.ParseIP(previous.IP), previous.Generation)
+	for _, chain := range []string{out, in} {
+		for _, rule := range client.chains[chain] {
+			require.NotContains(t, rule, dropBarrierChain, "failed publication left a temporary guard")
+		}
+	}
 }
 
 func TestIPTablesFirstActivationFailureStaysBlockedAndRetries(t *testing.T) {

@@ -354,6 +354,12 @@ func aclConformanceScenarios() []aclConformanceScenario {
 			}})
 			f.assertTCP(t, f.topology.remoteIP, 18080, true)
 			f.assertTCP(t, f.topology.remoteAliasIP, 18080, false)
+			f.assertActiveTCP(t, func() {
+				f.setDomainGrants(t, []persistedDomainGrant{{
+					Question: "service.example", IP: f.topology.remoteIP.String(),
+					ExpiresAt: time.Now().Add(2 * time.Minute).UnixNano(), RuleIndex: 0,
+				}})
+			}, true)
 			f.assertActiveTCPInvalidated(t, func() {
 				f.setDomainGrants(t, []persistedDomainGrant{{
 					Question: "service.example", IP: f.topology.remoteAliasIP.String(),
@@ -943,6 +949,8 @@ func TestACLConformanceHelper(t *testing.T) {
 		size = 64
 	}
 	switch mode {
+	case "iptables-loaded":
+		runIPTablesLoadedDNS(t)
 	case "tcp-server":
 		runACLTCPEchoServer(t, address)
 	case "udp-server":
@@ -958,7 +966,7 @@ func TestACLConformanceHelper(t *testing.T) {
 	case "tcp-session":
 		runACLTCPInvalidationSession(t, address, size)
 	case "tcp-latency":
-		runTCPLatency(t, address)
+		runTCPLatency(t, address, size)
 	case "dns-query":
 		runACLQuery(t, address)
 	default:
