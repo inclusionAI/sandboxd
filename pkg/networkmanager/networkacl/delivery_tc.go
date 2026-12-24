@@ -59,7 +59,7 @@ func (m *Manager) updateFDB(old, next persistedEntry) error {
 	pin := next.Policy.RequiresProxy()
 	e := next
 	if !pin {
-		if !old.Policy.RequiresProxy() {
+		if !old.Policy.RequiresProxy() && !old.PendingFDBRemoval {
 			return nil
 		}
 		e = old

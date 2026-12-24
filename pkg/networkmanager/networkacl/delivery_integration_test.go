@@ -157,18 +157,13 @@ func testSelectiveLocalAndRestore(t *testing.T, backend string) {
 	t.Run("bridge forwarding follows selective policy", func(t *testing.T) {
 		require.NoError(t, m.Register(binding, policy(actionAllow, target)))
 		defer m.Remove(binding.SandboxID)
-		pinned := func() bool {
-			out, err := runNetworkTool("", "bridge", "fdb", "show", "dev", binding.HostVeth)
-			require.NoError(t, err)
-			return strings.Contains(out, mac.String()+" master "+topo.sandboxBridge+" static")
-		}
-		require.True(t, pinned())
+		require.True(t, bridgePinned(t, binding, topo.sandboxBridge))
 		require.NoError(t, m.SetPolicy(binding.SandboxID, policy(actionAllow, local)))
-		require.False(t, pinned())
+		require.False(t, bridgePinned(t, binding, topo.sandboxBridge))
 		require.NoError(t, m.SetPolicy(binding.SandboxID, policy(actionAllow, target)))
-		require.True(t, pinned())
+		require.True(t, bridgePinned(t, binding, topo.sandboxBridge))
 		require.NoError(t, m.Remove(binding.SandboxID))
-		require.False(t, pinned())
+		require.False(t, bridgePinned(t, binding, topo.sandboxBridge))
 	})
 	t.Run("local services", func(t *testing.T) {
 		require.NoError(t, m.Register(binding, policy(actionAllow, local)))
@@ -1025,5 +1020,84 @@ func TestBridgeControl(t *testing.T) {
 			require.NoError(t, CleanupDisabled(cfg.Store, cfg.BridgeName))
 			f.assertTCP(t, topo.gatewayIP, 19003, true)
 		})
+	}
+}
+
+func bridgePinned(t *testing.T, binding Binding, bridge string) bool {
+	t.Helper()
+	out, err := runNetworkTool("", "bridge", "fdb", "show", "dev", binding.HostVeth)
+	require.NoError(t, err)
+	return strings.Contains(out, binding.GuestMAC.String()+" master "+bridge+" static")
+}
+
+// Stop at the durable commit, before SetPolicy can change kernel state.
+type interruptedFDBStore struct {
+	*store.BboltStoreImp
+	interrupt bool
+}
+
+func (s *interruptedFDBStore) StoreRecords(bucket string, records map[string][]byte) error {
+	if err := s.BboltStoreImp.StoreRecords(bucket, records); err != nil {
+		return err
+	}
+	if bucket == entryStoreKey && s.interrupt {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func TestSelectiveFDBRecovery(t *testing.T) {
+	for _, backend := range []string{aclBackendBPFNAT, aclBackendIPTables} {
+		for _, empty := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/empty=%t", backend, empty), func(t *testing.T) {
+				topo := newACLConformanceTopology(t)
+				listener, _ := transparentEcho(t)
+				path := t.TempDir() + "/acl.db"
+				db, err := store.Open(path)
+				require.NoError(t, err)
+				records := &interruptedFDBStore{BboltStoreImp: db}
+				cfg := Config{Backend: backend, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, Store: records, SelectiveEgressPort: uint16(listener.Addr().(*net.TCPAddr).Port)}
+				m, err := New(cfg)
+				require.NoError(t, err)
+				const id = "fdb"
+				defer func() {
+					if m != nil {
+						_ = m.Remove(id)
+						_ = m.Close()
+					}
+					if db != nil {
+						_ = db.Close()
+					}
+				}()
+				mac := net.HardwareAddr{2, 0, 0, 0, 1, 2}
+				b := Binding{SandboxID: id, IP: topo.sandboxIP, HostVeth: topo.sandboxHostVeth, GuestMAC: mac}
+				target := peerRule(actionAllow, directionEgress, 6, topo.remoteIP, 0, 0)
+				target.PeerPrefix, target.PeerPortFirst, target.PeerPortLast, target.Proxy = 32, 18080, 18080, true
+				proxy := Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny, Rules: []TrafficRule{target}}}
+				require.NoError(t, m.Register(b, proxy))
+				next := Policy{}
+				if !empty {
+					next.Traffic = &TrafficPolicy{DefaultAction: actionDeny}
+				}
+				records.interrupt = true
+				require.ErrorIs(t, m.SetPolicy(id, next), io.ErrUnexpectedEOF)
+				require.NoError(t, m.Close())
+				require.NoError(t, db.Close())
+				db, err = store.Open(path)
+				require.NoError(t, err)
+				cfg.Store = db
+				m, err = New(cfg)
+				require.NoError(t, err)
+				require.True(t, bridgePinned(t, b, topo.sandboxBridge))
+				require.NoError(t, m.Restore(map[string]Binding{id: b}))
+				require.True(t, m.reconcileDeliveryPorts())
+				require.Equal(t, !empty, m.HasPolicy(id))
+				require.False(t, bridgePinned(t, b, topo.sandboxBridge))
+				// Replaying recovery must leave a subsequently added external pin alone.
+				runACLCommand(t, "bridge", "fdb", "replace", mac.String(), "dev", b.HostVeth, "master", "static")
+				require.NoError(t, m.Restore(map[string]Binding{id: b}))
+				require.True(t, bridgePinned(t, b, topo.sandboxBridge))
+			})
+		}
 	}
 }

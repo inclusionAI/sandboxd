@@ -82,6 +82,8 @@ type persistedEntry struct {
 	// True only for a fresh empty policy that has never attempted kernel rules.
 	// Missing in older records means cleanup must conservatively inspect rules.
 	KernelPolicyAbsent bool `json:"kernel_policy_absent,omitempty"`
+	// A non-PROXY replacement is durable before the old bridge pin is removed.
+	PendingFDBRemoval bool `json:"pending_fdb_removal,omitempty"`
 }
 
 type persistedDomainGrant struct {
@@ -518,6 +520,11 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		if err != nil {
 			return fmt.Errorf("restore network ACL for %s: find host endpoint %s: %w", sandboxID, binding.HostVeth, err)
 		}
+		// Never transfer a pending removal to a replacement port or guest.
+		if entry.PendingFDBRemoval && (entry.IfIndex != link.Attrs().Index ||
+			entry.HostVeth != binding.HostVeth || !slices.Equal(entry.GuestMAC, binding.GuestMAC)) {
+			entry.PendingFDBRemoval = false
+		}
 		oldEntry := entry
 		entry.IP = binding.IP.String()
 		entry.HostVeth = binding.HostVeth
@@ -571,12 +578,15 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 	}
 
 	for sandboxID, entry := range resolved {
-		m.entries[sandboxID] = entry
 		if err := m.applyLocked(entryRestoreOld[sandboxID], entry, reconcileEndpoint); err != nil {
 			return errors.Join(
 				fmt.Errorf("restore network ACL for %s: %w", sandboxID, err),
 				m.persistLocked(),
 			)
+		}
+		if entry.PendingFDBRemoval {
+			entry.PendingFDBRemoval = false
+			m.entries[sandboxID] = entry
 		}
 		m.sourceIndex[entry.IP] = sandboxID
 	}
@@ -738,10 +748,15 @@ func (m *Manager) setPolicy(sandboxID string, policy Policy, restoreDNS func() e
 		next.Generation = 1
 	}
 	next.Revision++
+	next.PendingFDBRemoval = old.Policy.RequiresProxy() && !policy.RequiresProxy() && len(old.GuestMAC) != 0
 	if err := m.persistEntry(sandboxID, &next); err != nil {
 		return fmt.Errorf("persist network ACL update for %s: %w", sandboxID, err)
 	}
 	err = m.applyLocked(old, next, replacePolicy)
+	if err == nil && next.PendingFDBRemoval {
+		next.PendingFDBRemoval = false
+		err = wrapOptionalError("commit bridge pin removal", m.persistEntry(sandboxID, &next))
+	}
 	if err == nil && restoreDNS != nil {
 		err = restoreDNS()
 	}
