@@ -333,8 +333,23 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		return errord.ToGRPC(err)
 	}
 
-	ownerPath, err := h.dindOwnerPin(ctx, sandboxID, c.Metadata)
-	if err != nil {
+	// A prior attempt may have returned the host resources already.
+	// Retry only the verified final handoff, never their release.
+	id := c.Metadata.GetDindCollectionID()
+	if collectionIDPattern.MatchString(id) && c.Metadata.ID == sandboxID && c.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
+		path := h.dindReleasePath(id)
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			if err := h.dindLeases().VerifyPin(ctx, id, path); err != nil {
+				return err
+			}
+			if h.aclMgr != nil {
+				h.aclRecoveryMu.RLock()
+				defer h.aclRecoveryMu.RUnlock()
+			}
+			return h.completeDinDDelete(ctx, sandboxID, id)
+		}
+	}
+	if _, err := h.dindOwnerPin(ctx, sandboxID, c.Metadata); err != nil {
 		return fmt.Errorf("verify DinD sandbox ownership: %w", err)
 	}
 	if h.checkRuntime(c.Metadata.RuntimeHandler) != nil {
@@ -406,8 +421,11 @@ func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID str
 		return err
 	}
 
-	if err := h.releaseDinDOwner(ctx, c.Metadata.GetDindCollectionID(), ownerPath); err != nil {
-		return fmt.Errorf("release DinD sandbox ownership: %w", err)
+	if id != "" {
+		if err := h.dindLeases().Pin(ctx, id, h.dindReleasePath(id)); err != nil {
+			return fmt.Errorf("pin DinD deletion: %w", err)
+		}
+		return h.completeDinDDelete(ctx, sandboxID, id)
 	}
 	// Retire a failed start's ACL owner before releasing the ID for reuse.
 	// The ACL recovery read lock above already protects this retirement.
