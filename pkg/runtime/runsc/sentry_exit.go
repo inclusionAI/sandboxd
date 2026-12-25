@@ -44,7 +44,9 @@ func (s *containerState) waitError(ctx context.Context, id string, cause error) 
 // The pidfd pins the same process across the identity and readiness checks.
 func sentryStopped(pid int, identity uint64) (bool, error) {
 	fd, err := unix.PidfdOpen(pid, 0)
-	if errors.Is(err, unix.ESRCH) {
+	// With a validated positive PID and zero flags, a non-leader thread
+	// reusing the sentry PID yields EINVAL or ENOENT depending on the kernel.
+	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 		return true, nil
 	}
 	if err != nil {

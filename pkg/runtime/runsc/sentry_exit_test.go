@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -165,6 +166,34 @@ func TestWaitRejectsUnverifiedSentryState(t *testing.T) {
 	require.NoError(t, os.Remove(c.stateFilePath(id)))
 	_, err := h.Wait(t.Context(), id)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestWaitSentryPIDReusedAsThreadID(t *testing.T) {
+	// Pin two threads so we can put a live non-leader TID in the stale
+	// sentry record without waiting for the kernel to recycle a PID.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	other := make(chan int)
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		other <- unix.Gettid()
+		<-release
+	}()
+	tid := <-other
+	if tid == os.Getpid() {
+		tid = unix.Gettid()
+	}
+	require.NotEqual(t, os.Getpid(), tid)
+
+	const id = "reused-tid"
+	h, _, _ := disconnectedSentry(t, id, tid)
+	exit, err := h.Wait(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, runtimecore.ExitFromRuntimeStop, exit.Source)
+	require.Equal(t, 255, exit.ExitCode)
 }
 
 func TestWaitSentryIdentity(t *testing.T) {
