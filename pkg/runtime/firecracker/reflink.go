@@ -18,8 +18,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"syscall"
+
+	"github.com/inclusionAI/sandboxd/pkg/errord"
 )
 
 // ioctlFICLONE clones an entire file into the destination file descriptor
@@ -40,6 +43,12 @@ var cloneFileIoctl = func(destination, source *os.File) error {
 		return errno
 	}
 	return nil
+}
+
+// statfsFile queries filesystem statistics for an open file descriptor,
+// replaceable in tests to exercise fallback space rejection deterministically.
+var statfsFile = func(file *os.File, stat *syscall.Statfs_t) error {
+	return syscall.Fstatfs(int(file.Fd()), stat)
 }
 
 // cloneFile creates dst as a copy of src, preferring a copy-on-write reflink
@@ -76,31 +85,102 @@ func cloneFileOpts(
 		0600,
 	)
 	if err != nil {
-		return false, fmt.Errorf("create reflink destination %s: %w", destinationPath, err)
+		return false, wrapCloneStorageError("create reflink destination "+destinationPath, err)
 	}
 	defer func() {
-		if sync {
-			retErr = errors.Join(retErr, destination.Sync())
+		if retErr == nil && sync {
+			if syncErr := destination.Sync(); syncErr != nil {
+				retErr = errors.Join(retErr, wrapCloneStorageError(
+					"sync reflink destination "+destinationPath,
+					syncErr,
+				))
+			}
 		}
-		retErr = errors.Join(retErr, destination.Close())
+		if closeErr := destination.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, wrapCloneStorageError(
+				"close reflink destination "+destinationPath,
+				closeErr,
+			))
+		}
+		if retErr != nil {
+			reflinked = false
+			if rmErr := os.Remove(destinationPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("remove failed reflink destination %s: %w", destinationPath, rmErr))
+			}
+		}
 	}()
 
 	if err := cloneFileIoctl(destination, source); err == nil {
 		return true, nil
 	} else if !isReflinkUnsupported(err) {
-		return false, fmt.Errorf("reflink %s to %s: %w", sourcePath, destinationPath, err)
+		return false, wrapCloneStorageError(fmt.Sprintf("reflink %s to %s", sourcePath, destinationPath), err)
 	}
 
-	// Filesystem-level reflink unavailable: degrade to a full copy. The
-	// destination was created empty, so rewind it defensively before copying.
+	// Filesystem-level reflink unavailable: degrade to a full copy. Verify the
+	// destination filesystem has enough unscaled physical free space for the
+	// full source size before writing so non-reflink restores fail fast with
+	// ResourceExhausted instead of copying until ENOSPC.
+	if err := checkCloneFallbackSpace(source, sourcePath, destination, destinationPath); err != nil {
+		return false, err
+	}
+
+	// The destination was created empty, so rewind it defensively before copying.
 	if _, err := destination.Seek(0, io.SeekStart); err != nil {
 		return false, fmt.Errorf("rewind reflink fallback destination: %w", err)
 	}
 	if _, err := io.Copy(destination, source); err != nil {
-		return false, fmt.Errorf("copy %s to %s after missing reflink support: %w",
-			sourcePath, destinationPath, err)
+		return false, wrapCloneStorageError(
+			fmt.Sprintf("copy %s to %s after missing reflink support", sourcePath, destinationPath),
+			err,
+		)
 	}
 	return false, nil
+}
+
+func checkCloneFallbackSpace(
+	source *os.File,
+	sourcePath string,
+	destination *os.File,
+	destinationPath string,
+) error {
+	info, err := source.Stat()
+	if err != nil {
+		return fmt.Errorf("stat reflink source %s: %w", sourcePath, err)
+	}
+	sourceSize := info.Size()
+	if sourceSize <= 0 {
+		return nil
+	}
+	var stat syscall.Statfs_t
+	if err := statfsFile(destination, &stat); err != nil {
+		return fmt.Errorf("statfs reflink destination %s: %w", destinationPath, err)
+	}
+	if stat.Bsize <= 0 {
+		return fmt.Errorf("statfs reflink destination %s returned invalid block size %d", destinationPath, stat.Bsize)
+	}
+	blockSize := uint64(stat.Bsize)
+	availableBytes := uint64(math.MaxUint64)
+	if stat.Bavail <= math.MaxUint64/blockSize {
+		availableBytes = stat.Bavail * blockSize
+	}
+	requiredBytes := uint64(sourceSize)
+	if availableBytes < requiredBytes {
+		return fmt.Errorf(
+			"insufficient physical free space on destination filesystem to copy %s: need %d bytes, available %d bytes: %w",
+			sourcePath,
+			requiredBytes,
+			availableBytes,
+			errord.ErrResourceExhausted,
+		)
+	}
+	return nil
+}
+
+func wrapCloneStorageError(action string, err error) error {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return fmt.Errorf("%s: %w: %w", action, err, errord.ErrResourceExhausted)
+	}
+	return fmt.Errorf("%s: %w", action, err)
 }
 
 // isReflinkUnsupported reports whether the ioctl error means "reflinks are

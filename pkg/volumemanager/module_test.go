@@ -15,14 +15,17 @@
 package volumemanager
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/inclusionAI/sandboxd/pkg/loopdevice"
+	"github.com/sirupsen/logrus"
 )
 
 func TestModuleStartUsesOrdinaryDirectoryWithoutSize(t *testing.T) {
@@ -94,6 +97,42 @@ func TestModuleStartUsesXFSWhenEnabled(t *testing.T) {
 	}
 	if !m.Healthy() {
 		t.Fatal("module is unhealthy")
+	}
+}
+
+func TestModuleStartWarnsWhenBoundedFilestoreBelowMinimumUsableSpace(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "filestore")
+	m := NewModule(dir, "64M", false, 1)
+	m.ensureMount = func(string, string, bool, *loopdevice.Manager) (*loopdevice.Device, error) {
+		return nil, nil
+	}
+	m.cleanupMount = func(string, bool, *loopdevice.Device) error { return nil }
+	m.statfs = func(_ string, out *syscall.Statfs_t) error {
+		out.Bsize = 4096
+		out.Blocks = (60 << 20) / 4096
+		out.Bavail = (51 << 20) / 4096
+		return nil
+	}
+
+	var buf bytes.Buffer
+	origOut := logrus.StandardLogger().Out
+	origLevel := logrus.GetLevel()
+	logrus.SetOutput(&buf)
+	logrus.SetLevel(logrus.WarnLevel)
+	defer func() {
+		logrus.SetOutput(origOut)
+		logrus.SetLevel(origLevel)
+	}()
+
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Healthy() {
+		t.Fatal("module is unhealthy")
+	}
+	logOutput := buf.String()
+	if !strings.Contains(logOutput, "below minimum") || !strings.Contains(logOutput, "filestore_dir_size") {
+		t.Fatalf("expected undersized bounded filestore warning, got %q", logOutput)
 	}
 }
 

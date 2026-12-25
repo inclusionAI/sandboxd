@@ -1643,6 +1643,18 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 				errord.ToGRPC(errord.ErrFailedPrecondition)
 		}
 	}
+
+	releaseRestore, err := h.acquireRestoreAdmission(ctx, startReq.Runtime, checkpointDir)
+	if err != nil {
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+	}
+	defer releaseRestore()
+	if err := h.checkStartRuntimeAdmission(ctx, startReq.Runtime, checkpointDir); err != nil {
+		return &runtime.StartResponse{
+			Code:    -1,
+			Message: fmt.Sprintf("runtime %q is not available: %v", startReq.Runtime, err),
+		}, err
+	}
 	if startReq.WritableLayerLimitBytes > 0 ||
 		(runtimeUsesFilestoreWritableLayer(startReq.Runtime) &&
 			strings.TrimSpace(h.config.RuntimeConfig.FilestoreDir) != "") {
@@ -1666,18 +1678,6 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrResourceExhausted))
 		}
-	}
-
-	releaseRestore, err := h.acquireRestoreAdmission(ctx, startReq.Runtime, checkpointDir)
-	if err != nil {
-		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
-	}
-	defer releaseRestore()
-	if err := h.checkStartRuntimeAdmission(ctx, startReq.Runtime, checkpointDir); err != nil {
-		return &runtime.StartResponse{
-			Code:    -1,
-			Message: fmt.Sprintf("runtime %q is not available: %v", startReq.Runtime, err),
-		}, err
 	}
 	if handler, ok := h.serviceHandler.Get(startReq.Runtime); ok {
 		if validator, ok := handler.(svc.StartRequestValidator); ok {

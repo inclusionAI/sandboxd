@@ -16,10 +16,16 @@ package firecracker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/inclusionAI/sandboxd/pkg/errord"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // sealV2ArtifactFixture writes a complete, sealed v2 checkpoint directory with
@@ -85,6 +91,75 @@ func TestInstantiateCheckpointV2UsesArtifactInPlace(t *testing.T) {
 	if string(after) != string(artifactOverlay) {
 		t.Fatal("writable-layer writes leaked into the checkpoint artifact")
 	}
+}
+
+func TestInstantiateCheckpointV2ForcedFallbackRejectsInsufficientSpaceAndRecovers(t *testing.T) {
+	origIoctl := cloneFileIoctl
+	origStatfs := statfsFile
+	defer func() {
+		cloneFileIoctl = origIoctl
+		statfsFile = origStatfs
+	}()
+
+	root := t.TempDir()
+	dir := filepath.Join(root, "gen1")
+	artifact := sealV2ArtifactFixture(t, dir)
+	info, err := os.Stat(artifact.Files.Overlay)
+	if err != nil {
+		t.Fatalf("stat fixture overlay: %v", err)
+	}
+	overlaySize := uint64(info.Size())
+
+	overlayCopy := filepath.Join(root, "storage", "overlay.ext4")
+	if err := os.Mkdir(filepath.Dir(overlayCopy), 0700); err != nil {
+		t.Fatalf("create storage dir: %v", err)
+	}
+
+	const blockSize = 4096
+	physicalFree := overlaySize / 2
+	cloneFileIoctl = func(_, _ *os.File) error { return syscall.EOPNOTSUPP }
+	statfsFile = func(_ *os.File, stat *syscall.Statfs_t) error {
+		stat.Bsize = blockSize
+		stat.Blocks = (512 << 20) / blockSize
+		stat.Bavail = physicalFree / blockSize
+		return nil
+	}
+
+	_, _, err = instantiateFirecrackerCheckpoint(
+		context.Background(),
+		artifact,
+		&checkpointDigestCache{},
+		dir,
+		filepath.Join(root, "state"),
+		overlayCopy,
+	)
+	if !errors.Is(err, errord.ErrResourceExhausted) {
+		t.Fatalf("instantiateFirecrackerCheckpoint low-space error = %v, want ErrResourceExhausted", err)
+	}
+	if gotCode := status.Code(errord.ToGRPC(err)); gotCode != codes.ResourceExhausted {
+		t.Fatalf("gRPC code = %v, want %v", gotCode, codes.ResourceExhausted)
+	}
+	if _, statErr := os.Lstat(overlayCopy); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected fallback left overlay copy behind: %v", statErr)
+	}
+
+	// Free space to fit the overlay copy and verify recovery succeeds.
+	physicalFree = overlaySize + (4 << 20)
+	files, memorySize, err := instantiateFirecrackerCheckpoint(
+		context.Background(),
+		artifact,
+		&checkpointDigestCache{},
+		dir,
+		filepath.Join(root, "state"),
+		overlayCopy,
+	)
+	if err != nil {
+		t.Fatalf("instantiateFirecrackerCheckpoint recovery failed: %v", err)
+	}
+	if memorySize != 1<<20 || files.Overlay != overlayCopy {
+		t.Fatalf("unexpected recovery result: files=%+v memorySize=%d", files, memorySize)
+	}
+	requireSameContent(t, artifact.Files.Overlay, overlayCopy)
 }
 
 func TestInstantiateCheckpointV2RejectsTamperedArtifact(t *testing.T) {

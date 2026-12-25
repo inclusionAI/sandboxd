@@ -15,10 +15,15 @@
 package firecracker
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/inclusionAI/sandboxd/pkg/errord"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func writeReflinkFixture(t *testing.T, path string, size int) {
@@ -65,6 +70,72 @@ func TestCloneFileFallsBackWhenReflinkRejected(t *testing.T) {
 		t.Fatal("cloneFile reported reflink on injected EOPNOTSUPP")
 	}
 	requireSameContent(t, source, filepath.Join(dir, "clone"))
+}
+
+func TestCloneFileFallbackRejectsInsufficientSpaceAndRecovers(t *testing.T) {
+	origIoctl := cloneFileIoctl
+	origStatfs := statfsFile
+	defer func() {
+		cloneFileIoctl = origIoctl
+		statfsFile = origStatfs
+	}()
+
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.ext4")
+	const sourceSize = 4 << 20
+	writeReflinkFixture(t, source, sourceSize)
+
+	const blockSize = 4096
+	var physicalFree uint64
+	statfsFile = func(_ *os.File, stat *syscall.Statfs_t) error {
+		stat.Bsize = blockSize
+		stat.Blocks = (512 << 20) / blockSize
+		stat.Bavail = physicalFree / blockSize
+		return nil
+	}
+
+	// Reflink success must bypass the full-copy space check so CoW clones
+	// remain viable even when available space is smaller than sourceSize.
+	cloneFileIoctl = func(_, _ *os.File) error { return nil }
+	physicalFree = 1 << 20
+	reflinkDst := filepath.Join(dir, "reflink-ok.ext4")
+	reflinked, err := cloneFileNoSync(source, reflinkDst)
+	if err != nil {
+		t.Fatalf("reflink path failed under low free space: %v", err)
+	}
+	if !reflinked {
+		t.Fatal("expected reflinked=true when FICLONE succeeds")
+	}
+
+	// Force full-copy fallback: insufficient destination space must fail fast
+	// with ErrResourceExhausted (gRPC ResourceExhausted) and leave no destination file.
+	cloneFileIoctl = func(_, _ *os.File) error { return syscall.EOPNOTSUPP }
+	physicalFree = 2 << 20
+	fallbackDst := filepath.Join(dir, "fallback.ext4")
+	reflinked, err = cloneFileNoSync(source, fallbackDst)
+	if reflinked {
+		t.Fatal("expected reflinked=false on forced fallback")
+	}
+	if !errors.Is(err, errord.ErrResourceExhausted) {
+		t.Fatalf("cloneFileNoSync low-space error = %v, want ErrResourceExhausted", err)
+	}
+	if gotCode := status.Code(errord.ToGRPC(err)); gotCode != codes.ResourceExhausted {
+		t.Fatalf("gRPC code = %v, want %v", gotCode, codes.ResourceExhausted)
+	}
+	if _, statErr := os.Lstat(fallbackDst); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed fallback left destination file behind: statErr=%v", statErr)
+	}
+
+	// Once enough physical free space is available, the forced fallback succeeds.
+	physicalFree = 8 << 20
+	reflinked, err = cloneFileNoSync(source, fallbackDst)
+	if err != nil {
+		t.Fatalf("cloneFileNoSync recovery failed: %v", err)
+	}
+	if reflinked {
+		t.Fatal("expected reflinked=false on forced fallback recovery")
+	}
+	requireSameContent(t, source, fallbackDst)
 }
 
 func TestCloneFileFailsOnUnexpectedIoctlError(t *testing.T) {

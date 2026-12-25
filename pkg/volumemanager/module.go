@@ -25,11 +25,15 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// MinEphemeralStoragePhysicalFreeBytes is the minimum unscaled physical free
-// space required on the filestore before advertising logical storage capacity
-// or admitting a new filestore-backed writable layer. Formatting a default
-// 10 GiB sparse ext4 overlay for Firecracker writes filesystem metadata and
-// journal blocks that fail with ENOSPC when only a few MiB remain.
+// MinEphemeralStoragePhysicalFreeBytes is the minimum unscaled usable physical
+// free space (statfs Bavail * Bsize, after filesystem formatting and reserved
+// block overhead) required on the filestore before advertising logical storage
+// capacity or admitting a new filestore-backed writable layer. Formatting a
+// default 10 GiB sparse ext4 overlay for Firecracker writes filesystem metadata
+// and journal blocks that fail with ENOSPC when only a few MiB remain. Bounded
+// filestores (filestore_dir_size) must be sized large enough that usable free
+// space after formatting exceeds this threshold (for example, a 64M ext4 image
+// leaves ~51.5 MiB usable and remains below the threshold).
 const MinEphemeralStoragePhysicalFreeBytes = uint64(64 << 20)
 
 // EphemeralStorageStats captures filestore capacity and availability at the
@@ -125,6 +129,17 @@ func (m *Module) Start() error {
 		return fmt.Errorf("mount filestore: %w", err)
 	}
 	m.loopDevice = device
+	if stats, statErr := m.EphemeralStorageStats(); statErr != nil {
+		logrus.Warnf("volumemanager: inspect bounded filestore %s (size=%s) after mount failed: %v", m.FilestoreDir, m.Size, statErr)
+	} else if !stats.HasMinimumFreeSpace() {
+		logrus.Warnf(
+			"volumemanager: bounded filestore %s (size=%s) has %d usable physical free bytes after mount, below minimum %d bytes; storage capacity will remain 0 and writable-layer starts will be rejected until space is freed or filestore_dir_size is increased",
+			m.FilestoreDir,
+			m.Size,
+			stats.PhysicalAvailableBytes,
+			MinEphemeralStoragePhysicalFreeBytes,
+		)
+	}
 	m.started.Store(true)
 	m.healthy.Store(true)
 	return nil

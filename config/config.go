@@ -204,6 +204,10 @@ type RuntimeConfig struct {
 
 	// FilestoreDirSize optionally bounds the shared filestore with a loop-backed
 	// filesystem. ext4 is used by default; XFS is selected explicitly below.
+	// Usable physical free space after formatting (statfs Bavail * Bsize) must
+	// be at least 64 MiB for logical storage reporting and writable-layer
+	// admission; size bounded volumes above 64 MiB to account for filesystem
+	// metadata and reserved blocks.
 	FilestoreDirSize string `toml:"filestore_dir_size" json:"filestoreDirSize"`
 
 	// FilestoreOvercommitRatio converts physical filestore capacity into the

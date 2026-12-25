@@ -714,6 +714,7 @@ type stubVolumeManager struct {
 	mu    sync.Mutex
 	stats volumemanager.EphemeralStorageStats
 	err   error
+	calls atomic.Int32
 }
 
 func (s *stubVolumeManager) Stop() error   { return nil }
@@ -731,6 +732,7 @@ func (s *stubVolumeManager) set(logicalCapacity, logicalAvailable, physicalAvail
 }
 
 func (s *stubVolumeManager) EphemeralStorageStats() (volumemanager.EphemeralStorageStats, error) {
+	s.calls.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stats, s.err
@@ -905,6 +907,121 @@ func TestStartDoesNotBlockKataAndFailsClosedWithoutVolumeManager(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Zero(t, fcHandler.validateCalls.Load())
 	require.Zero(t, fcHandler.startCalls.Load())
+}
+
+func TestStartReevaluatesFilestoreSpaceAfterRestorePermitWait(t *testing.T) {
+	const logicalCapacity = uint64(200 << 30)
+	stopAfterAdmission := errors.New("reached runtime request validation")
+
+	handler := &validatingFakeRuntimeHandler{
+		FakeRuntimeHandler: svc.NewFakeRuntimeHandler(),
+		validateErr:        stopAfterAdmission,
+	}
+	s := newTestService(t, map[string]svc.Handler{
+		config.RuntimeNameRunsc: handler,
+	})
+	s.config.RuntimeConfig.Runsc.RestoreConcurrency = 1
+	s.config.FilestoreDir = t.TempDir()
+	vol := &stubVolumeManager{}
+	vol.set(logicalCapacity, 90<<30, 45<<30, nil)
+	s.volumeMgr = vol
+
+	checkpointDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(checkpointDir, "checkpoint.img"), []byte("saved"), 0600))
+
+	// Hold the only runsc restore permit while space is still healthy.
+	release, err := s.acquireRestoreAdmission(context.Background(), config.RuntimeNameRunsc, "/held")
+	require.NoError(t, err)
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+
+	req := func(id string) *runtime.StartRequest {
+		return &runtime.StartRequest{
+			SandboxID: id,
+			Runtime:   config.RuntimeNameRunsc,
+			Rootfs: &runtime.RootfsConfig{
+				Type:   runtime.RootfsSrcType_LOCAL,
+				Source: &runtime.RootfsConfig_Path{Path: t.TempDir()},
+			},
+			CheckpointInfo: &runtime.CheckpointInfo{CheckpointDir: checkpointDir},
+		}
+	}
+
+	type startResult struct {
+		resp *runtime.StartResponse
+		err  error
+	}
+	queuedReq := req("sbox-queued-restore")
+	done := make(chan startResult, 1)
+	go func() {
+		resp, startErr := s.Start(context.Background(), queuedReq)
+		done <- startResult{resp: resp, err: startErr}
+	}()
+
+	// Confirm the request is queued behind the restore permit and has not
+	// sampled filestore space yet before lowering space.
+	select {
+	case res := <-done:
+		t.Fatalf("queued restore returned before permit release: resp=%+v err=%v", res.resp, res.err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	require.Zero(t, vol.calls.Load())
+	require.Zero(t, handler.validateCalls.Load())
+
+	// Lower physical free space to 1 MiB while the request is waiting on the permit.
+	vol.set(logicalCapacity, 1<<20, 1<<20, nil)
+	release()
+	released = true
+
+	select {
+	case res := <-done:
+		require.Equal(t, codes.ResourceExhausted, status.Code(res.err))
+		require.Contains(t, res.resp.Message, "filestore physical free space")
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued restore did not complete after permit release")
+	}
+	require.Equal(t, int32(1), vol.calls.Load())
+	require.Zero(t, handler.validateCalls.Load())
+	require.Zero(t, handler.startCalls.Load())
+
+	// Confirm the sandbox ID was never reserved before the fresh space check.
+	reservedID, reserveErr := s.sandboxManager.ReserveID("sbox-queued-restore")
+	require.NoError(t, reserveErr)
+	s.sandboxManager.ReleaseID(reservedID)
+
+	// After space recovers to the 64 MiB threshold, a subsequent restore passes
+	// the storage check and reaches runtime validation.
+	vol.set(
+		logicalCapacity,
+		volumemanager.MinEphemeralStoragePhysicalFreeBytes,
+		volumemanager.MinEphemeralStoragePhysicalFreeBytes,
+		nil,
+	)
+	_, err = s.Start(context.Background(), req("sbox-recovered-restore"))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.ErrorContains(t, err, stopAfterAdmission.Error())
+	require.Equal(t, int32(1), handler.validateCalls.Load())
+}
+
+func TestStartSandboxRuntimeMapsRestoreResourceExhausted(t *testing.T) {
+	handler := newCheckpointTestHandler()
+	handler.restoreFn = func(context.Context, svc.StartConfig) error {
+		return fmt.Errorf("instantiate Firecracker writable layer: %w", errord.ErrResourceExhausted)
+	}
+	s := newTestService(t, map[string]svc.Handler{
+		config.RuntimeNameRunsc: handler,
+	})
+	err := s.startSandboxRuntime(context.Background(), config.RuntimeNameRunsc, svc.StartConfig{
+		ID:            "sbox-restore-enospc",
+		CheckpointDir: t.TempDir(),
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	wrapped := startFailure(context.Background(), "runtime start (runsc)", err)
+	require.Equal(t, codes.ResourceExhausted, status.Code(wrapped))
 }
 
 func TestList_ById_NotFound(t *testing.T) {
