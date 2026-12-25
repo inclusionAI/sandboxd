@@ -249,7 +249,7 @@ func TestModuleServesAvailableResourceOverUnixSocket(t *testing.T) {
 		if err := json.Unmarshal(body, &fields); err != nil {
 			return false
 		}
-		if _, ok := fields["storage"]; !ok {
+		if fields["storage"] == nil || fields["storage_available"] == nil {
 			return false
 		}
 		if _, ok := fields["ephemeral_storage"]; ok {
@@ -260,7 +260,8 @@ func TestModuleServesAvailableResourceOverUnixSocket(t *testing.T) {
 		}
 		return info.Cpu == 2 && info.Mem == 5<<30 &&
 			assert.Equal(t, uint64(2<<30), *info.SandboxMemUsage) &&
-			assert.Equal(t, uint64(150<<30), *info.Storage) &&
+			assert.Equal(t, uint64(200<<30), *info.Storage) &&
+			assert.Equal(t, uint64(150<<30), *info.StorageAvailable) &&
 			assert.Equal(t, []string{storageQuotaFeature}, info.Features) &&
 			assert.Equal(t, []xpumanager.Resource{{
 				Type:         "gpu",
@@ -279,6 +280,11 @@ func TestModuleServesAvailableResourceOverUnixSocket(t *testing.T) {
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(&info))
 		return info
 	}
+
+	m.SetEphemeralStorageProvider(stubEphemeralStorageProvider{capacity: 200 << 30})
+	full := readResource()
+	require.Equal(t, uint64(200<<30), *full.Storage)
+	require.Zero(t, *full.StorageAvailable)
 
 	expired := time.Now().Add(-31 * time.Second).UnixNano()
 	m.lastMemSampleAt.Store(expired)
