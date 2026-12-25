@@ -85,19 +85,19 @@ func cloneFileOpts(
 		0600,
 	)
 	if err != nil {
-		return false, wrapCloneStorageError("create reflink destination "+destinationPath, err)
+		return false, wrapStorageSpaceError("create reflink destination "+destinationPath, err)
 	}
 	defer func() {
 		if retErr == nil && sync {
 			if syncErr := destination.Sync(); syncErr != nil {
-				retErr = errors.Join(retErr, wrapCloneStorageError(
+				retErr = errors.Join(retErr, wrapStorageSpaceError(
 					"sync reflink destination "+destinationPath,
 					syncErr,
 				))
 			}
 		}
 		if closeErr := destination.Close(); closeErr != nil {
-			retErr = errors.Join(retErr, wrapCloneStorageError(
+			retErr = errors.Join(retErr, wrapStorageSpaceError(
 				"close reflink destination "+destinationPath,
 				closeErr,
 			))
@@ -113,7 +113,7 @@ func cloneFileOpts(
 	if err := cloneFileIoctl(destination, source); err == nil {
 		return true, nil
 	} else if !isReflinkUnsupported(err) {
-		return false, wrapCloneStorageError(fmt.Sprintf("reflink %s to %s", sourcePath, destinationPath), err)
+		return false, wrapStorageSpaceError(fmt.Sprintf("reflink %s to %s", sourcePath, destinationPath), err)
 	}
 
 	// Filesystem-level reflink unavailable: degrade to a full copy. Verify the
@@ -129,7 +129,7 @@ func cloneFileOpts(
 		return false, fmt.Errorf("rewind reflink fallback destination: %w", err)
 	}
 	if _, err := io.Copy(destination, source); err != nil {
-		return false, wrapCloneStorageError(
+		return false, wrapStorageSpaceError(
 			fmt.Sprintf("copy %s to %s after missing reflink support", sourcePath, destinationPath),
 			err,
 		)
@@ -147,28 +147,36 @@ func checkCloneFallbackSpace(
 	if err != nil {
 		return fmt.Errorf("stat reflink source %s: %w", sourcePath, err)
 	}
-	sourceSize := info.Size()
-	if sourceSize <= 0 {
+	return checkDestinationFreeSpace(destination, destinationPath, sourcePath, info.Size())
+}
+
+func checkDestinationFreeSpace(
+	destination *os.File,
+	destinationPath string,
+	sourceLabel string,
+	requiredBytes int64,
+) error {
+	if requiredBytes <= 0 {
 		return nil
 	}
 	var stat syscall.Statfs_t
 	if err := statfsFile(destination, &stat); err != nil {
-		return fmt.Errorf("statfs reflink destination %s: %w", destinationPath, err)
+		return fmt.Errorf("statfs destination %s: %w", destinationPath, err)
 	}
 	if stat.Bsize <= 0 {
-		return fmt.Errorf("statfs reflink destination %s returned invalid block size %d", destinationPath, stat.Bsize)
+		return fmt.Errorf("statfs destination %s returned invalid block size %d", destinationPath, stat.Bsize)
 	}
 	blockSize := uint64(stat.Bsize)
 	availableBytes := uint64(math.MaxUint64)
 	if stat.Bavail <= math.MaxUint64/blockSize {
 		availableBytes = stat.Bavail * blockSize
 	}
-	requiredBytes := uint64(sourceSize)
-	if availableBytes < requiredBytes {
+	need := uint64(requiredBytes)
+	if availableBytes < need {
 		return fmt.Errorf(
-			"insufficient physical free space on destination filesystem to copy %s: need %d bytes, available %d bytes: %w",
-			sourcePath,
-			requiredBytes,
+			"insufficient physical free space on destination filesystem for %s: need %d bytes, available %d bytes: %w",
+			sourceLabel,
+			need,
 			availableBytes,
 			errord.ErrResourceExhausted,
 		)
@@ -176,7 +184,7 @@ func checkCloneFallbackSpace(
 	return nil
 }
 
-func wrapCloneStorageError(action string, err error) error {
+func wrapStorageSpaceError(action string, err error) error {
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 		return fmt.Errorf("%s: %w: %w", action, err, errord.ErrResourceExhausted)
 	}

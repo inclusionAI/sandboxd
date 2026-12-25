@@ -295,7 +295,9 @@ func extractFirecrackerCheckpointArchive(
 			return
 		}
 		for _, path := range created {
-			retErr = errors.Join(retErr, os.Remove(path))
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, rmErr)
+			}
 		}
 	}()
 	seen := make(map[string]bool, len(outputs))
@@ -332,9 +334,32 @@ func extractFirecrackerCheckpointArchive(
 		seen[header.Name] = true
 		output, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
-			return fmt.Errorf("create Firecracker checkpoint component %s: %w", header.Name, err)
+			return wrapStorageSpaceError(
+				fmt.Sprintf("create Firecracker checkpoint component %s", header.Name),
+				err,
+			)
 		}
 		created = append(created, path)
+		if header.Name == firecrackerCheckpointOverlayName {
+			requiredBytes := logicalSize
+			if sparse {
+				requiredBytes = firecrackerExtentStoredSize(extents)
+			}
+			if err := checkDestinationFreeSpace(
+				output,
+				path,
+				fmt.Sprintf("Firecracker checkpoint component %s", header.Name),
+				requiredBytes,
+			); err != nil {
+				if closeErr := output.Close(); closeErr != nil {
+					return errors.Join(err, wrapStorageSpaceError(
+						fmt.Sprintf("close Firecracker checkpoint component %s", header.Name),
+						closeErr,
+					))
+				}
+				return err
+			}
+		}
 		var written int64
 		var copyErr error
 		if sparse {
@@ -360,9 +385,16 @@ func extractFirecrackerCheckpointArchive(
 		} else {
 			written, copyErr = copyFirecrackerCheckpoint(ctx, output, archive)
 		}
-		closeErr := errors.Join(output.Sync(), output.Close())
-		if err := errors.Join(copyErr, closeErr); err != nil {
-			return fmt.Errorf("extract Firecracker checkpoint component %s: %w", header.Name, err)
+		var syncErr error
+		if copyErr == nil {
+			syncErr = output.Sync()
+		}
+		closeErr := output.Close()
+		if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+			return wrapStorageSpaceError(
+				fmt.Sprintf("extract Firecracker checkpoint component %s", header.Name),
+				err,
+			)
 		}
 		if written != header.Size {
 			return fmt.Errorf("Firecracker checkpoint component %s has truncated content", header.Name)
