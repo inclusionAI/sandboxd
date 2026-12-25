@@ -74,6 +74,55 @@ func Test_combineEnvs(t *testing.T) {
 	}
 }
 
+func TestGenerateOciAddsMissingBindOption(t *testing.T) {
+	loader, err := NewBundleLoader("", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyOptions := []string{"ro", "nosuid"}
+	bundle, _, err := loader.GenerateOci(OciLoadOptions{
+		SandboxID:  "sandbox-id",
+		CgroupPath: "/sandbox/test",
+		Config: StartConfig{
+			Rootfs:    t.TempDir(),
+			Resources: &runtime.LinuxSandboxResources{},
+			Mounts: []*runtime.Mount{
+				{Target: "/legacy", Type: "bind", Options: legacyOptions},
+				{Target: "/explicit", Type: "bind", Options: []string{"bind", "ro"}},
+				{Target: "/recursive", Type: "bind", Options: []string{"rbind", "ro"}},
+				{Target: "/erofs", Type: "erofs", Options: []string{"ro"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := LoadSpec(filepath.Join(bundle, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"/legacy":    {"bind", "ro", "nosuid"},
+		"/explicit":  {"bind", "ro"},
+		"/recursive": {"rbind", "ro"},
+		"/erofs":     {"ro"},
+	}
+	for _, mount := range spec.Mounts {
+		if expected, ok := want[mount.Destination]; ok {
+			if !reflect.DeepEqual(mount.Options, expected) {
+				t.Errorf("%s options = %v, want %v", mount.Destination, mount.Options, expected)
+			}
+			delete(want, mount.Destination)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing mounts: %v", want)
+	}
+	if !reflect.DeepEqual(legacyOptions, []string{"ro", "nosuid"}) {
+		t.Errorf("request options changed: %v", legacyOptions)
+	}
+}
+
 func TestGenerateOciPreservesEntrypoint(t *testing.T) {
 	loader, err := NewBundleLoader("", t.TempDir())
 	if err != nil {

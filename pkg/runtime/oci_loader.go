@@ -140,11 +140,15 @@ func (r *BundleLoader) GenerateOci(options OciLoadOptions) (string, *Spec, error
 
 	requestedMounts := make([]Mount, 0, len(options.Config.Mounts))
 	for _, mnt := range options.Config.Mounts {
+		mountOptions := mnt.GetOptions()
+		if mnt.GetType() == "bind" && !containsMountOption(mountOptions, "bind") && !containsMountOption(mountOptions, "rbind") {
+			mountOptions = append([]string{"bind"}, mountOptions...)
+		}
 		requestedMounts = append(requestedMounts, Mount{
 			Destination: mnt.GetTarget(),
 			Type:        mnt.GetType(),
 			Source:      mnt.GetHostPath(),
-			Options:     mnt.GetOptions(),
+			Options:     mountOptions,
 		})
 	}
 	mergedMounts, err := mergeOCIMounts(ociSpec.Mounts, requestedMounts)
