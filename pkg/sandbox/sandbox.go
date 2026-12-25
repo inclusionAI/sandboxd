@@ -35,6 +35,8 @@ type Sandbox struct {
 	PATH string
 	// Captured before the attempt is published, while its cgroup is owned.
 	oomEvent <-chan struct{}
+	// Wake the exit monitor without blocking image remount.
+	imageMountLoss chan struct{}
 }
 
 type EventType string

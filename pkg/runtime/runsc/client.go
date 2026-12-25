@@ -39,6 +39,7 @@ const (
 	contMgrRootContainerStart = "containerManager.StartRoot"
 	contMgrRestore            = "containerManager.Restore"
 	contMgrWait               = "containerManager.Wait"
+	contMgrSignal             = "containerManager.Signal"
 )
 
 type controlRPC interface {
@@ -767,6 +768,14 @@ func callContextWithTimeout(ctx context.Context, conn controlRPC, method string,
 }
 
 func (c *Client) Wait(ctx context.Context, id string) (int, error) {
+	status, err := c.waitStatus(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	return waitExitCode(status), nil
+}
+
+func (c *Client) waitStatus(ctx context.Context, id string) (unix.WaitStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -776,7 +785,7 @@ func (c *Client) Wait(ctx context.Context, id string) (int, error) {
 		err := withRPCContext(ctx, conn, func() error { return conn.readReply(contMgrWait, &status) })
 		conn.Close()
 		if err == nil {
-			return decodeWaitStatus(status)
+			return parseWaitStatus(status)
 		}
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
@@ -797,22 +806,64 @@ func (c *Client) Wait(ctx context.Context, id string) (int, error) {
 	if err := callContext(ctx, conn, contMgrWait, &id, &status); err != nil {
 		return 0, state.waitError(ctx, id, err)
 	}
-	return decodeWaitStatus(status)
+	return parseWaitStatus(status)
 }
 
 func decodeWaitStatus(raw *uint32) (int, error) {
+	status, err := parseWaitStatus(raw)
+	if err != nil {
+		return 0, err
+	}
+	return waitExitCode(status), nil
+}
+
+func parseWaitStatus(raw *uint32) (unix.WaitStatus, error) {
 	if raw == nil {
 		return 0, errors.New("runsc wait response is missing the process status")
 	}
 	status := unix.WaitStatus(*raw)
-	switch {
-	case status.Exited():
-		return status.ExitStatus(), nil
-	case status.Signaled():
-		return 128 + int(status.Signal()), nil
-	default:
+	if !status.Exited() && !status.Signaled() {
 		return 0, fmt.Errorf("runsc wait returned nonterminal status %#x", *raw)
 	}
+	return status, nil
+}
+
+func waitExitCode(status unix.WaitStatus) int {
+	if status.Exited() {
+		return status.ExitStatus()
+	}
+	return 128 + int(status.Signal())
+}
+
+func (c *Client) killForMountLoss(ctx context.Context, id string) (bool, error) {
+	// The CLI resolves prefixes even when the full container ID is supplied.
+	// Resolve the exact root state file and send the signal to its sentry.
+	state, err := c.loadState(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if state.ID != id || state.Sandbox.ID != id {
+		return false, fmt.Errorf("runsc state does not belong to root container %s", id)
+	}
+	// A full socket backlog must not block the manager's attempt lock.
+	// The stop worker retries a failed connection.
+	conn, err := dialRPC(state.Sandbox.ControlSocketPath, true)
+	if err != nil {
+		return false, fmt.Errorf("connect runsc control socket for %s: %w", id, err)
+	}
+	defer conn.Close()
+
+	const deliverToAllProcesses = 1 // gVisor's SignalDeliveryMode
+	args := struct {
+		CID   string
+		Signo int32
+		Mode  int
+	}{CID: id, Signo: int32(unix.SIGKILL), Mode: deliverToAllProcesses}
+	err = callContext(ctx, conn, contMgrSignal, &args, nil)
+	return err == nil, err
 }
 
 // Delete delegates to runsc delete because that path is upstream's host-side

@@ -92,7 +92,7 @@ func TestObserveRestoreCreate(t *testing.T) {
 
 type unavailableWaitClient struct{ successfulRunscClient }
 
-func (unavailableWaitClient) Wait(ctx context.Context, _ string) (int, error) {
+func (unavailableWaitClient) waitStatus(ctx context.Context, _ string) (unix.WaitStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}

@@ -32,6 +32,7 @@ import (
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 var _ runtimecore.Handler = &Handler{}
@@ -64,7 +65,8 @@ type runscClient interface {
 	Start(context.Context, StartArgs) error
 	Checkpoint(context.Context, string, string, bool, bool) error
 	Restore(context.Context, StartArgs, string) error
-	Wait(context.Context, string) (int, error)
+	waitStatus(context.Context, string) (unix.WaitStatus, error)
+	killForMountLoss(context.Context, string) (bool, error)
 	Delete(context.Context, string, bool) error
 	ListJSON(context.Context) ([]byte, error)
 }
@@ -402,6 +404,10 @@ func (r *Handler) resolveRootOverlay(limitBytes uint64) (string, string, error) 
 	return RootFileOverlay(r.filestoreDir, size), size, nil
 }
 
+func (r *Handler) StopForImageMountLoss(ctx context.Context, sandboxID string) (bool, error) {
+	return r.runsc.killForMountLoss(ctx, sandboxID)
+}
+
 func (r *Handler) Delete(ctx context.Context, sandboxID string) error {
 	traceID, _ := trace.GetContextID(ctx)
 	start := time.Now()
@@ -436,7 +442,7 @@ func (r *Handler) List(ctx context.Context) ([]*runtimecore.State, error) {
 }
 
 func (r *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit, error) {
-	status, err := r.runsc.Wait(ctx, sandboxID)
+	status, err := r.runsc.waitStatus(ctx, sandboxID)
 	if err != nil && ctx.Err() == nil {
 		bundle, pathErr := util.JoinWithinRoot(r.sandboxRoot, sandboxID)
 		if pathErr != nil {
@@ -455,8 +461,9 @@ func (r *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 		}
 	}
 	return runtimecore.Exit{
-		ExitedAt: time.Now(),
-		ExitCode: status,
+		ExitedAt:              time.Now(),
+		ExitCode:              waitExitCode(status),
+		ProcessExitedNormally: err == nil && status.Exited(),
 	}, err
 }
 

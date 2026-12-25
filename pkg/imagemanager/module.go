@@ -184,6 +184,14 @@ func parseOCIZeroRefTTL(value string) (time.Duration, error) {
 // 4-call-site sandboxd contract previously fronted by api.NewHttpClient().
 func (m *Module) Service() api.Service { return m.service }
 
+func (m *Module) AcquireNydusRoot(ctx context.Context, path string) (func(), error) {
+	return m.mgr.AcquireNydusRoot(ctx, path)
+}
+
+func (m *Module) SetNydusMountLossHandler(handler func(context.Context, string) error) {
+	m.mgr.SetNydusMountLossHandler(handler)
+}
+
 // Managed-image ownership shares ordinary rootfs reference counting.
 func (m *Module) AcquireManagedImage(ctx context.Context, owner, image string) (*api.OCIMountResponse, error) {
 	if m.management == nil {

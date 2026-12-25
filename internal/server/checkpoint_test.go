@@ -393,7 +393,7 @@ func TestStartSandboxRuntimeDispatchesRestore(t *testing.T) {
 		CheckpointDir: "/checkpoints/one",
 	}
 
-	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config))
+	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config, nil))
 	require.Len(t, handler.restores, 1)
 	assert.Equal(t, config, handler.restores[0])
 	assert.Equal(t, "/checkpoints/one", handler.restoreDirs[0])
@@ -405,10 +405,25 @@ func TestStartSandboxRuntimeUsesStartWithoutCheckpoint(t *testing.T) {
 	service := buildServiceWithOptions(AddHandler("runsc", handler))
 	config := svc.StartConfig{ID: "sbox-started"}
 
-	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config))
+	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", config, nil))
 	require.Len(t, handler.starts, 1)
 	assert.Equal(t, config, handler.starts[0])
 	assert.Empty(t, handler.restores)
+}
+
+func TestStartSandboxRuntimeDoesNotRecordLaunchWhenCgroupPreparationFails(t *testing.T) {
+	handler := newCheckpointTestHandler()
+	service := buildServiceWithOptions(AddHandler("runsc", handler))
+	called := false
+	err := service.startSandboxRuntime(t.Context(), "runsc", svc.StartConfig{
+		ID: "sbox-cgroup-failure", CgroupPath: "/missing",
+	}, func() error {
+		called = true
+		return nil
+	})
+	require.ErrorContains(t, err, "cgroup manager is not configured")
+	require.False(t, called)
+	require.Empty(t, handler.starts)
 }
 
 func TestStartSandboxRuntimeRejectsUnsupportedRestore(t *testing.T) {
@@ -416,7 +431,7 @@ func TestStartSandboxRuntimeRejectsUnsupportedRestore(t *testing.T) {
 	err := service.startSandboxRuntime(context.Background(), "runc", svc.StartConfig{
 		ID:            "sbox-restored",
 		CheckpointDir: "/checkpoints/one",
-	})
+	}, nil)
 	assert.Equal(t, codes.Unimplemented, status.Code(err))
 }
 

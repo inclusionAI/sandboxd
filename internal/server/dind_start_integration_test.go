@@ -16,11 +16,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agiledragon/gomonkey/v2"
+
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager"
+	imageapi "github.com/inclusionAI/sandboxd/pkg/imagemanager/api"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
@@ -415,4 +419,96 @@ func checkDinDDeleteRestart(t *testing.T, s *sandboxService, handler *failedDinD
 	require.Equal(t, []string{network}, used)
 	require.Empty(t, idle)
 	require.NoError(t, s.deleteSandbox(ctx, "sbox-b"))
+}
+
+type gpuStartRecordingRuntime struct {
+	*svc.FakeRuntimeHandler
+	starts  int
+	deletes int
+}
+
+func (r *gpuStartRecordingRuntime) Start(context.Context, svc.StartConfig) error {
+	r.starts++
+	return nil
+}
+
+func (r *gpuStartRecordingRuntime) Delete(context.Context, string) error {
+	r.deletes++
+	return nil
+}
+
+type gpuStartImageService struct {
+	*fsTestImageService
+	mount string
+}
+
+func (s *gpuStartImageService) MountOCI(ctx context.Context, req *imageapi.OCIMountRequest) (*imageapi.OCIMountResponse, error) {
+	resp, err := s.fsTestImageService.MountOCI(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	resp.MountPath = s.mount
+	return resp, nil
+}
+
+func TestIntegrationGPUStartRootLeaseFailure(t *testing.T) {
+	handler := &gpuStartRecordingRuntime{FakeRuntimeHandler: svc.NewFakeRuntimeHandler()}
+	s := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: handler})
+	t.Cleanup(s.sandboxManager.Stop)
+	s.config.DisableCgroup = true
+	patch := gomonkey.ApplyMethod(s.networkMgr, "Prepare", func(*networkManager, string, string) (*preparedNetwork, error) {
+		return &preparedNetwork{config: &networkmanager.NetResource{Ip: net.ParseIP("192.0.2.1")}}, nil
+	})
+	t.Cleanup(patch.Reset)
+
+	// The image service returns a prepared path, but the registered Nydus
+	// daemon has no bootstrap or registry client to recover that path.
+	imageRoot, mount := t.TempDir(), t.TempDir()
+	configs := filepath.Join(imageRoot, "daemon_configs")
+	require.NoError(t, os.Mkdir(configs, 0700))
+	daemonConfig := filepath.Join(imageRoot, "fixture.json")
+	require.NoError(t, os.WriteFile(daemonConfig, []byte("{}"), 0600))
+	meta, err := json.Marshal(distillfs.DaemonMeta{
+		ID: "fixture", SourceType: "nydus", CfgPath: daemonConfig, MountPoint: mount,
+		PidFilePath: filepath.Join(imageRoot, "fixture.pid"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(configs, "fixture.json"), meta, 0600))
+	s.imageMod, err = imagemanager.NewModule(imagemanager.Config{
+		Root: imageRoot, DisableCgroup: true,
+		OSSTemplate: "../../configs/oss.json", NydusTemplate: "../../configs/registry.json",
+		OSSAuthsPath: "../../configs/oss_auths.json", RegistryAuthsPath: "../../configs/registry_auths.json",
+	})
+	require.NoError(t, err)
+	t.Cleanup(s.imageMod.Stop)
+	images := &gpuStartImageService{fsTestImageService: newFSTestImageService(), mount: mount}
+	s.fsMgr = newFSManager(images, s.store)
+	s.xpuMgr = xpumanager.NewTestGPUManager(filepath.Join(s.config.RootDir, "containers"))
+
+	req := fsTestStartRequest("sbox-gpu-root-lease")
+	req.Runtime = config.RuntimeNameRunsc
+	req.Mounts = nil
+	req.XpuAllocations = []*runtime.XpuAllocation{{Type: "gpu", DeviceIds: []uint32{0}}}
+	_, err = s.Start(t.Context(), req)
+	require.ErrorContains(t, err, "image mount")
+	require.Zero(t, handler.starts)
+	require.Zero(t, handler.deletes)
+	require.Equal(t, 1, images.umountCalls(req.Rootfs.GetImageUrl()))
+	require.Empty(t, s.fsMgr.sandboxState)
+	require.NoFileExists(t, filepath.Join(s.config.RootDir, "containers", req.SandboxID, config.SandboxMetaFile))
+	lease, err := s.xpuMgr.Acquire(t.Context(), "sbox-next", req.Runtime, req.XpuAllocations)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	s.xpuMgr.Release("sbox-next")
+
+	// A failed non-XPU Start leaves only the parent of its temporary files.
+	// The same custom ID must still be available to a subsequent Start.
+	req.XpuAllocations = nil
+	_, err = s.Start(t.Context(), req)
+	require.ErrorContains(t, err, "image mount")
+	require.Zero(t, handler.starts)
+	require.Zero(t, handler.deletes)
+	_, err = s.sandboxManager.ReserveID(req.SandboxID)
+	require.NoError(t, err)
+	s.sandboxManager.ReleaseID(req.SandboxID)
 }

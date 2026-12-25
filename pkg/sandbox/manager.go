@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,7 @@ type Manager struct {
 	cgroupMgr *cgroupmanager.CgroupManager
 
 	monitorStopChan cmap.ConcurrentMap[string, chan struct{}]
+	imageStopSlots  chan struct{}
 
 	// Each notifier belongs to one attempt, including across metadata updates.
 	exitNotifiers cmap.ConcurrentMap[string, *exitNotifier]
@@ -121,6 +123,7 @@ func NewManager(
 		sandboxes:       cmap.New[*Sandbox](),
 		serviceHandler:  handlers,
 		monitorStopChan: cmap.New[chan struct{}](),
+		imageStopSlots:  make(chan struct{}, 4),
 		exitNotifiers:   cmap.New[*exitNotifier](),
 		cgroupMgr:       cgroupMgr,
 		idGenerator:     util.NewUUIDGenerator(config.SandboxPrefix, nil),
@@ -282,6 +285,7 @@ func (m *Manager) trackPersistedSandbox(id string) error {
 	}
 	if existing, ok := m.sandboxes.Get(id); ok {
 		stored.Status, stored.oomEvent = existing.Status, existing.oomEvent
+		stored.imageMountLoss = existing.imageMountLoss
 	} else {
 		m.bindOOM(stored)
 	}
@@ -450,6 +454,16 @@ func (m *Manager) loadSandbox(sandboxRoot string) (*Sandbox, error) {
 		return nil, err
 	}
 
+	if HandlesNydusRootLoss(meta.GetRuntimeHandler()) {
+		sb.imageMountLoss = make(chan struct{}, 1)
+		status := sb.Status.Get()
+		if !status.hasExitResult() && (status.ImageMountLost || status.ImageMountStopPending) {
+			// The normal monitor consumes the pending notification for this
+			// attempt when it becomes eligible for exit observation.
+			sb.imageMountLoss <- struct{}{}
+		}
+	}
+
 	sb.Spec = new(spec.Spec)
 	specByte, err := os.ReadFile(filepath.Join(sandboxRoot, config.SandboxSpecFile))
 	if err != nil {
@@ -525,10 +539,22 @@ func (m *Manager) startMonitorGoroutine(metaData *runtime.SandboxMetadata, stop 
 	m.monitorStopChan.Set(metaData.ID, stop)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		select {
-		case <-stop:
-			cancel()
-		case <-ctx.Done():
+		stopper, supportsMountLoss := handler.(svc.ImageMountLossStopper)
+		var mountLoss chan struct{}
+		if supportsMountLoss {
+			mountLoss = sb.imageMountLoss
+		}
+		for {
+			select {
+			case <-stop:
+				cancel()
+				return
+			case <-ctx.Done():
+				return
+			case <-mountLoss:
+				mountLoss = nil
+				go m.stopAfterImageMountLoss(ctx, sb, stopper)
+			}
 		}
 	}()
 	go func() {
@@ -807,19 +833,49 @@ func (m *Manager) ReserveID(requestedID string) (string, error) {
 	if m.idGenerator.Len() >= m.maxSandboxNum {
 		return "", errord.ErrSandboxNumExceed
 	}
-	if requestedID != "" {
-		if !config.IsValidSandboxID(requestedID) {
+	id := requestedID
+	if id == "" {
+		var err error
+		id, err = m.idGenerator.Next()
+		if err != nil {
+			return "", err
+		}
+	} else {
+		if !config.IsValidSandboxID(id) {
 			return "", fmt.Errorf(
 				"sandbox id %q must use %s<suffix> as one path component: %w",
-				requestedID, config.SandboxIDPrefix, errord.ErrInvalidArgument,
+				id, config.SandboxIDPrefix, errord.ErrInvalidArgument,
 			)
 		}
-		if !m.idGenerator.Reserve(requestedID) {
-			return "", fmt.Errorf("sandbox %s: %w", requestedID, errord.ErrAlreadyExists)
+		if !m.idGenerator.Reserve(id) {
+			return "", fmt.Errorf("sandbox %s: %w", id, errord.ErrAlreadyExists)
 		}
-		return requestedID, nil
 	}
-	return m.idGenerator.Next()
+	// An incomplete Delete may leave a status checkpoint, even if the ID
+	// has been retired in memory. A new attempt must own a fresh bundle.
+	root := filepath.Join(m.root, id)
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return id, nil
+	}
+	if err == nil && info.IsDir() {
+		// Preparations that fail before publication can leave an empty
+		// parent after rolling back their files. It contains no old state.
+		var dir *os.File
+		dir, err = os.Open(root)
+		if err == nil {
+			_, err = dir.Readdirnames(1)
+			_ = dir.Close()
+			if errors.Is(err, io.EOF) {
+				return id, nil
+			}
+		}
+	}
+	m.ReleaseID(id)
+	if err != nil {
+		return "", fmt.Errorf("inspect sandbox %s bundle: %w", id, errors.Join(errord.ErrUnavailable, err))
+	}
+	return "", fmt.Errorf("sandbox %s still has a bundle: %w", id, errord.ErrAlreadyExists)
 }
 
 func (m *Manager) ReleaseID(id string) {

@@ -32,6 +32,7 @@ import (
 	spec "github.com/opencontainers/runtime-spec/specs-go"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewManager(t *testing.T) {
@@ -281,6 +282,7 @@ func TestDeleteKeepsIDReservedUntilCleanupFinishes(t *testing.T) {
 		assert.Equal(t, id, sandboxID)
 		_, err := manager.ReserveID(sandboxID)
 		assert.ErrorIs(t, err, errord.ErrAlreadyExists, "old cleanup must not race a new sandbox with the same ID")
+		require.NoError(t, os.RemoveAll(filepath.Join(manager.root, sandboxID)))
 		cleaned = true
 	})
 	defer patches.Reset()
@@ -297,6 +299,29 @@ func TestDeleteKeepsIDReservedUntilCleanupFinishes(t *testing.T) {
 	}
 	_, err := m.ReserveID(id)
 	assert.NoError(t, err, "ID should be reusable after cleanup and notifications finish")
+}
+
+func TestReserveIDRejectsBundleLeftByFailedDelete(t *testing.T) {
+	m, id := newWaitForExitManager(t, "sbox-stale-stop")
+	m.idGenerator = util.NewUUIDGenerator(config.SandboxPrefix, []string{id})
+	m.maxSandboxNum = 10
+	sb, ok := m.sandboxes.Get(id)
+	require.True(t, ok)
+	require.NoError(t, sb.Status.UpdateSync(func(s Status) (Status, error) {
+		s.ImageMountStopPending = true
+		return s, nil
+	}))
+
+	// The old bundle remains on disk when Delete cannot remove it.
+	patch := gomonkey.ApplyMethod(m, "CleanSandboxRoot", func(*Manager, string) {})
+	m.Delete(id)
+	patch.Reset()
+
+	_, err := m.ReserveID(id)
+	require.ErrorIs(t, err, errord.ErrAlreadyExists)
+	m.CleanSandboxRoot(id)
+	_, err = m.ReserveID(id)
+	require.NoError(t, err)
 }
 
 func collectStrings(values <-chan string) []string {
@@ -809,4 +834,17 @@ func TestCleanSandboxRootRejectsPathEscape(t *testing.T) {
 	m.CleanSandboxRoot("../outside")
 
 	assert.True(t, dirExists(outside))
+}
+
+func TestReserveIDAllowsEmptyBundleAfterPrelaunchRollback(t *testing.T) {
+	m, id := newWaitForExitManager(t, "sbox-prelaunch-retry")
+	m.sandboxes.Remove(id) // Pre-launch rollback never published an attempt.
+	m.idGenerator = util.NewUUIDGenerator(config.SandboxPrefix, nil)
+	m.maxSandboxNum = 10
+	root := filepath.Join(m.root, id)
+	require.NoError(t, os.RemoveAll(root))
+	require.NoError(t, os.Mkdir(root, 0700))
+	reserved, err := m.ReserveID(id)
+	require.NoError(t, err)
+	require.Equal(t, id, reserved)
 }
