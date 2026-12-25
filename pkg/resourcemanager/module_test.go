@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inclusionAI/sandboxd/pkg/volumemanager"
 	"github.com/inclusionAI/sandboxd/pkg/xpumanager"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -130,33 +131,34 @@ type stubXPUProvider struct {
 }
 
 type stubEphemeralStorageProvider struct {
-	capacity    uint64
-	allocatable uint64
+	stats volumemanager.EphemeralStorageStats
 }
 
-func (s stubEphemeralStorageProvider) EphemeralStorageCapacity() (uint64, uint64, error) {
-	return s.capacity, s.allocatable, nil
+func (s stubEphemeralStorageProvider) EphemeralStorageStats() (volumemanager.EphemeralStorageStats, error) {
+	return s.stats, nil
 }
 
 type mutableEphemeralStorageProvider struct {
-	mu          sync.Mutex
-	capacity    uint64
-	allocatable uint64
-	err         error
+	mu    sync.Mutex
+	stats volumemanager.EphemeralStorageStats
+	err   error
 }
 
-func (s *mutableEphemeralStorageProvider) set(capacity, allocatable uint64, err error) {
+func (s *mutableEphemeralStorageProvider) set(logicalCapacity, logicalAvailable, physicalAvailable uint64, err error) {
 	s.mu.Lock()
-	s.capacity = capacity
-	s.allocatable = allocatable
+	s.stats = volumemanager.EphemeralStorageStats{
+		LogicalCapacityBytes:   logicalCapacity,
+		LogicalAvailableBytes:  logicalAvailable,
+		PhysicalAvailableBytes: physicalAvailable,
+	}
 	s.err = err
 	s.mu.Unlock()
 }
 
-func (s *mutableEphemeralStorageProvider) EphemeralStorageCapacity() (uint64, uint64, error) {
+func (s *mutableEphemeralStorageProvider) EphemeralStorageStats() (volumemanager.EphemeralStorageStats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.capacity, s.allocatable, s.err
+	return s.stats, s.err
 }
 
 func (s stubXPUProvider) Resources() []xpumanager.Resource {
@@ -244,8 +246,11 @@ func TestModuleServesAvailableResourceOverUnixSocket(t *testing.T) {
 	}
 	require.NoError(t, m.Start())
 	m.SetEphemeralStorageProvider(stubEphemeralStorageProvider{
-		capacity:    200 << 30,
-		allocatable: 150 << 30,
+		stats: volumemanager.EphemeralStorageStats{
+			LogicalCapacityBytes:   200 << 30,
+			LogicalAvailableBytes:  150 << 30,
+			PhysicalAvailableBytes: 75 << 30,
+		},
 	})
 
 	client := &http.Client{Transport: &http.Transport{
@@ -394,7 +399,7 @@ func TestModuleStorageCapacityDoesNotDoubleChargeLiveUsage(t *testing.T) {
 	)
 
 	storage := &mutableEphemeralStorageProvider{}
-	storage.set(logicalCapacity, 180<<30, nil)
+	storage.set(logicalCapacity, 180<<30, 90<<30, nil)
 	m.SetEphemeralStorageProvider(storage)
 
 	initial, initialFields := readResource()
@@ -407,10 +412,11 @@ func TestModuleStorageCapacityDoesNotDoubleChargeLiveUsage(t *testing.T) {
 	assert.Equal(t, uint64(180<<30), *initial.StorageAvailable)
 	assert.Equal(t, []string{storageQuotaFeature}, initial.Features)
 
-	// Step 1 (90 GiB available): live sandbox writes consume filestore space,
-	// yet storage stays pinned to 200 GiB so the 120 GiB reservation ledger
-	// keeps 80 GiB spare budget and admits a 4 GiB request.
-	storage.set(logicalCapacity, 90<<30, nil)
+	// Step 1 (90 GiB logical / 45 GiB physical free at 2x overcommit): live
+	// sandbox writes consume filestore space, yet storage stays pinned to
+	// 200 GiB so the 120 GiB reservation ledger keeps 80 GiB spare budget and
+	// admits a 4 GiB request.
+	storage.set(logicalCapacity, 90<<30, 45<<30, nil)
 	m.refreshOnce()
 
 	afterWrites, _ := readResource()
@@ -420,13 +426,46 @@ func TestModuleStorageCapacityDoesNotDoubleChargeLiveUsage(t *testing.T) {
 		"storage must keep logical capacity rather than subtracting live usage")
 	assert.Equal(t, uint64(90<<30), *afterWrites.StorageAvailable)
 	assert.True(t, admitsStorageRequest(afterWrites, reservedBytes, requestBytes),
-		"4 GiB request must pass admission with 90 GiB free and 80 GiB spare logical budget")
+		"4 GiB request must pass admission with 45 GiB physical free and 80 GiB spare logical budget")
 
-	// Step 2 (0 GiB available): filestore is physically full even though 80 GiB
+	// Step 2a (low positive physical free space at 1x overcommit, e.g. 1 MiB):
+	// storage must clamp to 0 before ext4 formatting can fail with ENOSPC while
+	// storage_available still exposes live free bytes.
+	storage.set(logicalCapacity, 1<<20, 1<<20, nil)
+	m.refreshOnce()
+
+	lowSpace, lowSpaceFields := readResource()
+	require.NotNil(t, lowSpace.Storage)
+	require.NotNil(t, lowSpace.StorageAvailable)
+	assert.Contains(t, lowSpaceFields, "storage")
+	assert.Contains(t, lowSpaceFields, "storage_available")
+	assert.Zero(t, *lowSpace.Storage,
+		"low positive physical free space below threshold must clamp storage to zero")
+	assert.Equal(t, uint64(1<<20), *lowSpace.StorageAvailable)
+	assert.False(t, admitsStorageRequest(lowSpace, reservedBytes, requestBytes),
+		"4 GiB request must be blocked with only 1 MiB physical free")
+
+	// Step 2b (overcommit trap: 32 MiB physical free at 2x overcommit scales to
+	// 64 MiB logical available, which equals the threshold if mistakenly checked
+	// after scaling): physical free space must be evaluated before overcommit
+	// scaling, so storage must still clamp to 0.
+	storage.set(logicalCapacity, volumemanager.MinEphemeralStoragePhysicalFreeBytes, 32<<20, nil)
+	m.refreshOnce()
+
+	overcommitLow, _ := readResource()
+	require.NotNil(t, overcommitLow.Storage)
+	require.NotNil(t, overcommitLow.StorageAvailable)
+	assert.Zero(t, *overcommitLow.Storage,
+		"minimum free space threshold must apply before overcommit scaling")
+	assert.Equal(t, volumemanager.MinEphemeralStoragePhysicalFreeBytes, *overcommitLow.StorageAvailable)
+	assert.False(t, admitsStorageRequest(overcommitLow, reservedBytes, requestBytes),
+		"4 GiB request must be blocked when unscaled physical free is below threshold")
+
+	// Step 2c (0 bytes free): filestore is physically full even though 80 GiB
 	// of logical budget remains. Storage must clamp to 0 while preserving an
 	// explicit 0 in storage_available so consumers reading only storage block
 	// the 4 GiB request even with disk pressure monitoring disabled.
-	storage.set(logicalCapacity, 0, nil)
+	storage.set(logicalCapacity, 0, 0, nil)
 	m.refreshOnce()
 
 	fullDisk, fullDiskFields := readResource()
@@ -441,9 +480,29 @@ func TestModuleStorageCapacityDoesNotDoubleChargeLiveUsage(t *testing.T) {
 	assert.False(t, admitsStorageRequest(fullDisk, reservedBytes, requestBytes),
 		"4 GiB request must be blocked when filestore has zero free space")
 
-	// Step 3 (170 GiB available): freeing disk space restores logical capacity
-	// and resumes disk admission without disturbing the capacity contract.
-	storage.set(logicalCapacity, 170<<30, nil)
+	// Step 3 (recovery at exact 64 MiB physical threshold -> 128 MiB logical at
+	// 2x): full logical capacity is restored so sparse layers can still be
+	// overcommitted without requiring the full sparse size to fit physically.
+	storage.set(
+		logicalCapacity,
+		2*volumemanager.MinEphemeralStoragePhysicalFreeBytes,
+		volumemanager.MinEphemeralStoragePhysicalFreeBytes,
+		nil,
+	)
+	m.refreshOnce()
+
+	atThreshold, _ := readResource()
+	require.NotNil(t, atThreshold.Storage)
+	require.NotNil(t, atThreshold.StorageAvailable)
+	assert.Equal(t, logicalCapacity, *atThreshold.Storage,
+		"reaching minimum physical free space must restore logical capacity for sparse overcommit")
+	assert.Equal(t, 2*volumemanager.MinEphemeralStoragePhysicalFreeBytes, *atThreshold.StorageAvailable)
+	assert.True(t, admitsStorageRequest(atThreshold, reservedBytes, requestBytes),
+		"4 GiB sparse request must pass admission once physical free reaches 64 MiB")
+
+	// Step 4 (170 GiB logical / 85 GiB physical available): freeing more space
+	// keeps logical capacity intact.
+	storage.set(logicalCapacity, 170<<30, 85<<30, nil)
 	m.refreshOnce()
 
 	afterRelease, _ := readResource()
@@ -469,7 +528,7 @@ func TestModuleExpiresStaleStorageAvailableIndependently(t *testing.T) {
 		stalenessWindow: expiry,
 	}
 	storage := &mutableEphemeralStorageProvider{}
-	storage.set(200<<30, 150<<30, nil)
+	storage.set(200<<30, 150<<30, 75<<30, nil)
 	m.SetEphemeralStorageProvider(storage)
 
 	require.NoError(t, m.start(15*time.Millisecond))
@@ -508,7 +567,7 @@ func TestModuleExpiresStaleStorageAvailableIndependently(t *testing.T) {
 
 	// Return repeated storage errors while CPU/memory keep refreshing cleanly.
 	failedAt := time.Now()
-	storage.set(0, 0, errors.New("statfs failed"))
+	storage.set(0, 0, 0, errors.New("statfs failed"))
 
 	require.Eventually(t, func() bool {
 		if m.lastRefresh.Load() <= failedAt.Add(expiry).UnixNano() {
@@ -533,7 +592,7 @@ func TestModuleExpiresStaleStorageAvailableIndependently(t *testing.T) {
 
 	// Recover with a fresh zero-byte full-disk sample: storage_available must
 	// reappear with explicit value 0 while storage remains 0.
-	storage.set(200<<30, 0, nil)
+	storage.set(200<<30, 0, 0, nil)
 	require.Eventually(t, func() bool {
 		info, fields := readResource()
 		_, hasAvailable := fields["storage_available"]
@@ -550,7 +609,7 @@ func TestModuleExpiresStaleStorageAvailableIndependently(t *testing.T) {
 	assert.Zero(t, *recoveredFull.Storage)
 
 	// Recover with freed space: both logical capacity and live free bytes return.
-	storage.set(200<<30, 170<<30, nil)
+	storage.set(200<<30, 170<<30, 85<<30, nil)
 	require.Eventually(t, func() bool {
 		info, _ := readResource()
 		return info.Storage != nil && *info.Storage == 200<<30 &&
@@ -593,7 +652,7 @@ func TestEphemeralStorageTransientFailureKeepsFreshSample(t *testing.T) {
 
 	// First-sample failure must omit both storage fields while keeping Healthy.
 	storage := &mutableEphemeralStorageProvider{}
-	storage.set(0, 0, errors.New("initial statfs error"))
+	storage.set(0, 0, 0, errors.New("initial statfs error"))
 	m.SetEphemeralStorageProvider(storage)
 
 	firstFail, firstFailFields := readResource()
@@ -605,14 +664,14 @@ func TestEphemeralStorageTransientFailureKeepsFreshSample(t *testing.T) {
 	assert.True(t, m.Healthy())
 
 	// Successful sample publishes both fields and records lastStorageSampleAt.
-	storage.set(200<<30, 120<<30, nil)
+	storage.set(200<<30, 120<<30, 60<<30, nil)
 	m.refreshOnce()
 	sampleAt := m.lastStorageSampleAt.Load()
 	require.NotZero(t, sampleAt)
 
 	// Transient error inside the freshness window keeps the previous sample
 	// without advancing lastStorageSampleAt.
-	storage.set(0, 0, errors.New("transient statfs error"))
+	storage.set(0, 0, 0, errors.New("transient statfs error"))
 	m.refreshOnce()
 	assert.Equal(t, sampleAt, m.lastStorageSampleAt.Load(),
 		"failing refresh must not extend storage sample freshness")

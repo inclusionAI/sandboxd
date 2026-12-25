@@ -25,6 +25,35 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// MinEphemeralStoragePhysicalFreeBytes is the minimum unscaled physical free
+// space required on the filestore before advertising logical storage capacity
+// or admitting a new filestore-backed writable layer. Formatting a default
+// 10 GiB sparse ext4 overlay for Firecracker writes filesystem metadata and
+// journal blocks that fail with ENOSPC when only a few MiB remain.
+const MinEphemeralStoragePhysicalFreeBytes = uint64(64 << 20)
+
+// EphemeralStorageStats captures filestore capacity and availability at the
+// boundary between physical filesystem statistics and scheduler-visible
+// overcommitted storage.
+type EphemeralStorageStats struct {
+	LogicalCapacityBytes   uint64
+	LogicalAvailableBytes  uint64
+	PhysicalAvailableBytes uint64
+}
+
+// HasMinimumEphemeralStorageFreeSpace reports whether physicalAvailableBytes
+// on the underlying filestore meets the shared minimum free-space threshold
+// before overcommit scaling.
+func HasMinimumEphemeralStorageFreeSpace(physicalAvailableBytes uint64) bool {
+	return physicalAvailableBytes >= MinEphemeralStoragePhysicalFreeBytes
+}
+
+// HasMinimumFreeSpace reports whether the sampled filestore meets the shared
+// physical free-space threshold before overcommit scaling.
+func (s EphemeralStorageStats) HasMinimumFreeSpace() bool {
+	return HasMinimumEphemeralStorageFreeSpace(s.PhysicalAvailableBytes)
+}
+
 // Module owns a shared filestore and its optional loop-backed filesystem.
 // An ordinary directory supports normal sandbox starts. A bounded ext4
 // filesystem adds an aggregate capacity limit, while XFS is available for
@@ -39,6 +68,7 @@ type Module struct {
 	loopDevice   *loopdevice.Device
 	ensureMount  func(string, string, bool, *loopdevice.Manager) (*loopdevice.Device, error)
 	cleanupMount func(string, bool, *loopdevice.Device) error
+	statfs       func(string, *syscall.Statfs_t) error
 
 	started atomic.Bool
 	healthy atomic.Bool
@@ -63,6 +93,7 @@ func NewModule(
 		overcommitRatio: overcommitRatio,
 		ensureMount:     ensureFilestoreMount,
 		cleanupMount:    cleanupFilestoreMount,
+		statfs:          syscall.Statfs,
 	}
 }
 
@@ -120,32 +151,53 @@ func (m *Module) Stop() error {
 // Healthy reports whether Start established the selected filestore mode.
 func (m *Module) Healthy() bool { return m.healthy.Load() }
 
-// EphemeralStorageCapacity reports logical total and available bytes on the
-// filestore. The overcommit ratio is applied exactly once here, at the boundary
-// between physical filesystem statistics and scheduler-visible storage.
-func (m *Module) EphemeralStorageCapacity() (uint64, uint64, error) {
+// EphemeralStorageStats reports logical total and available bytes alongside
+// unscaled physical available bytes on the filestore. The overcommit ratio is
+// applied exactly once here, at the boundary between physical filesystem
+// statistics and scheduler-visible storage, while PhysicalAvailableBytes stays
+// unscaled so admission checks evaluate the real mount before overcommit.
+func (m *Module) EphemeralStorageStats() (EphemeralStorageStats, error) {
 	if m.FilestoreDir == "" {
-		return 0, 0, fmt.Errorf("filestore_dir is not configured")
+		return EphemeralStorageStats{}, fmt.Errorf("filestore_dir is not configured")
+	}
+	statfsFn := m.statfs
+	if statfsFn == nil {
+		statfsFn = syscall.Statfs
 	}
 	var stat syscall.Statfs_t
-	if err := syscall.Statfs(m.FilestoreDir, &stat); err != nil {
-		return 0, 0, fmt.Errorf("statfs %s: %w", m.FilestoreDir, err)
+	if err := statfsFn(m.FilestoreDir, &stat); err != nil {
+		return EphemeralStorageStats{}, fmt.Errorf("statfs %s: %w", m.FilestoreDir, err)
 	}
 	if stat.Bsize <= 0 {
-		return 0, 0, fmt.Errorf("statfs %s returned invalid block size %d", m.FilestoreDir, stat.Bsize)
+		return EphemeralStorageStats{}, fmt.Errorf("statfs %s returned invalid block size %d", m.FilestoreDir, stat.Bsize)
 	}
 	blockSize := uint64(stat.Bsize)
 	physicalCapacity := stat.Blocks * blockSize
 	physicalAvailable := stat.Bavail * blockSize
 	capacity, err := scaleStorageBytes(physicalCapacity, m.overcommitRatio)
 	if err != nil {
-		return 0, 0, fmt.Errorf("scale filestore capacity: %w", err)
+		return EphemeralStorageStats{}, fmt.Errorf("scale filestore capacity: %w", err)
 	}
 	available, err := scaleStorageBytes(physicalAvailable, m.overcommitRatio)
 	if err != nil {
-		return 0, 0, fmt.Errorf("scale filestore available bytes: %w", err)
+		return EphemeralStorageStats{}, fmt.Errorf("scale filestore available bytes: %w", err)
 	}
-	return capacity, available, nil
+	return EphemeralStorageStats{
+		LogicalCapacityBytes:   capacity,
+		LogicalAvailableBytes:  available,
+		PhysicalAvailableBytes: physicalAvailable,
+	}, nil
+}
+
+// EphemeralStorageCapacity reports logical total and available bytes on the
+// filestore. The overcommit ratio is applied exactly once here, at the boundary
+// between physical filesystem statistics and scheduler-visible storage.
+func (m *Module) EphemeralStorageCapacity() (uint64, uint64, error) {
+	stats, err := m.EphemeralStorageStats()
+	if err != nil {
+		return 0, 0, err
+	}
+	return stats.LogicalCapacityBytes, stats.LogicalAvailableBytes, nil
 }
 
 func scaleStorageBytes(physicalBytes uint64, ratio float64) (uint64, error) {

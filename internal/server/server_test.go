@@ -711,38 +711,46 @@ func TestStartDoesNotApplyWritableLayerAdmission(t *testing.T) {
 }
 
 type stubVolumeManager struct {
-	mu          sync.Mutex
-	capacity    uint64
-	allocatable uint64
-	err         error
+	mu    sync.Mutex
+	stats volumemanager.EphemeralStorageStats
+	err   error
 }
 
 func (s *stubVolumeManager) Stop() error   { return nil }
 func (s *stubVolumeManager) Healthy() bool { return true }
 
-func (s *stubVolumeManager) set(capacity, allocatable uint64, err error) {
+func (s *stubVolumeManager) set(logicalCapacity, logicalAvailable, physicalAvailable uint64, err error) {
 	s.mu.Lock()
-	s.capacity = capacity
-	s.allocatable = allocatable
+	s.stats = volumemanager.EphemeralStorageStats{
+		LogicalCapacityBytes:   logicalCapacity,
+		LogicalAvailableBytes:  logicalAvailable,
+		PhysicalAvailableBytes: physicalAvailable,
+	}
 	s.err = err
 	s.mu.Unlock()
 }
 
-func (s *stubVolumeManager) EphemeralStorageCapacity() (uint64, uint64, error) {
+func (s *stubVolumeManager) EphemeralStorageStats() (volumemanager.EphemeralStorageStats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.capacity, s.allocatable, s.err
+	return s.stats, s.err
 }
 
 type validatingFakeRuntimeHandler struct {
 	*svc.FakeRuntimeHandler
 	validateCalls atomic.Int32
+	startCalls    atomic.Int32
 	validateErr   error
 }
 
 func (h *validatingFakeRuntimeHandler) ValidateStartRequest(*runtime.StartRequest) error {
 	h.validateCalls.Add(1)
 	return h.validateErr
+}
+
+func (h *validatingFakeRuntimeHandler) Start(ctx context.Context, cfg svc.StartConfig) error {
+	h.startCalls.Add(1)
+	return h.FakeRuntimeHandler.Start(ctx, cfg)
 }
 
 func TestStartBlocksWritableLayerWhenFilestoreFullAndResumes(t *testing.T) {
@@ -752,17 +760,26 @@ func TestStartBlocksWritableLayerWhenFilestoreFullAndResumes(t *testing.T) {
 	)
 	stopAfterAdmission := errors.New("reached runtime request validation")
 
-	for _, runtimeName := range []string{
-		config.RuntimeNameRunsc,
-		config.RuntimeNameFirecracker,
+	for _, tc := range []struct {
+		name        string
+		runtimeName string
+		limitBytes  uint64
+	}{
+		{name: "runsc_explicit_4GiB", runtimeName: config.RuntimeNameRunsc, limitBytes: requestBytes},
+		{name: "runsc_default_omitted", runtimeName: config.RuntimeNameRunsc, limitBytes: 0},
+		{name: "firecracker_explicit_4GiB", runtimeName: config.RuntimeNameFirecracker, limitBytes: requestBytes},
+		{name: "firecracker_default_omitted", runtimeName: config.RuntimeNameFirecracker, limitBytes: 0},
+		{name: "firecracker_pvm_explicit_4GiB", runtimeName: config.RuntimeNameFirecrackerPVM, limitBytes: requestBytes},
+		{name: "firecracker_pvm_default_omitted", runtimeName: config.RuntimeNameFirecrackerPVM, limitBytes: 0},
+		{name: "runc_default_omitted", runtimeName: config.RuntimeNameRunc, limitBytes: 0},
 	} {
-		t.Run(runtimeName, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			handler := &validatingFakeRuntimeHandler{
 				FakeRuntimeHandler: svc.NewFakeRuntimeHandler(),
 				validateErr:        stopAfterAdmission,
 			}
 			s := newTestService(t, map[string]svc.Handler{
-				runtimeName: handler,
+				tc.runtimeName: handler,
 			})
 			vol := &stubVolumeManager{}
 			s.volumeMgr = vol
@@ -770,44 +787,124 @@ func TestStartBlocksWritableLayerWhenFilestoreFullAndResumes(t *testing.T) {
 
 			req := func() *runtime.StartRequest {
 				return &runtime.StartRequest{
-					Runtime:                 runtimeName,
+					Runtime:                 tc.runtimeName,
 					Rootfs:                  &runtime.RootfsConfig{},
-					WritableLayerLimitBytes: requestBytes,
+					WritableLayerLimitBytes: tc.limitBytes,
 				}
 			}
 
-			// Step 1 (90 GiB free, 200 GiB logical capacity): passes storage
+			// Step 1 (90 GiB logical / 45 GiB physical free): passes storage
 			// admission and reaches runtime validation.
-			vol.set(logicalCapacity, 90<<30, nil)
+			vol.set(logicalCapacity, 90<<30, 45<<30, nil)
 			_, err := s.Start(context.Background(), req())
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
 			require.ErrorContains(t, err, stopAfterAdmission.Error())
 			require.Equal(t, int32(1), handler.validateCalls.Load())
+			require.Zero(t, handler.startCalls.Load())
 
-			// Step 2 (0 GiB free, 200 GiB logical capacity): blocked at the
-			// Start admission boundary before reaching runtime validation.
-			vol.set(logicalCapacity, 0, nil)
+			// Step 2a (1 MiB physical free at 1x overcommit): blocked before
+			// runtime validation or overlay formatting can fail with ENOSPC.
+			vol.set(logicalCapacity, 1<<20, 1<<20, nil)
 			resp, err := s.Start(context.Background(), req())
 			require.Equal(t, codes.ResourceExhausted, status.Code(err))
-			require.Contains(t, resp.Message, "filestore has no available storage space")
+			require.Contains(t, resp.Message, "filestore physical free space")
 			require.Equal(t, int32(1), handler.validateCalls.Load())
+			require.Zero(t, handler.startCalls.Load())
+
+			// Step 2b (20 MiB physical free at 4x overcommit -> 80 MiB logical
+			// available > 64 MiB threshold): threshold must apply BEFORE
+			// overcommit scaling, so Start still rejects before validation.
+			vol.set(logicalCapacity, 80<<20, 20<<20, nil)
+			resp, err = s.Start(context.Background(), req())
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+			require.Contains(t, resp.Message, "filestore physical free space")
+			require.Equal(t, int32(1), handler.validateCalls.Load())
+			require.Zero(t, handler.startCalls.Load())
+
+			// Step 2c (0 bytes free): blocked at the Start admission boundary
+			// before reaching runtime validation or formatting.
+			vol.set(logicalCapacity, 0, 0, nil)
+			resp, err = s.Start(context.Background(), req())
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+			require.Contains(t, resp.Message, "filestore physical free space")
+			require.Equal(t, int32(1), handler.validateCalls.Load())
+			require.Zero(t, handler.startCalls.Load())
 
 			// Filestore statfs errors also fail closed before runtime validation.
-			vol.set(0, 0, errors.New("statfs failed"))
+			vol.set(0, 0, 0, errors.New("statfs failed"))
 			resp, err = s.Start(context.Background(), req())
 			require.Equal(t, codes.Unavailable, status.Code(err))
 			require.Contains(t, resp.Message, "check filestore available storage")
 			require.Equal(t, int32(1), handler.validateCalls.Load())
+			require.Zero(t, handler.startCalls.Load())
 
-			// Step 3 (170 GiB free, 200 GiB logical capacity): storage admission
-			// resumes after space is freed.
-			vol.set(logicalCapacity, 170<<30, nil)
+			// Step 3 (recovery at exact 64 MiB physical threshold): admission
+			// resumes while keeping sparse layers overcommittable.
+			vol.set(
+				logicalCapacity,
+				volumemanager.MinEphemeralStoragePhysicalFreeBytes,
+				volumemanager.MinEphemeralStoragePhysicalFreeBytes,
+				nil,
+			)
 			_, err = s.Start(context.Background(), req())
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
 			require.ErrorContains(t, err, stopAfterAdmission.Error())
 			require.Equal(t, int32(2), handler.validateCalls.Load())
+			require.Zero(t, handler.startCalls.Load())
 		})
 	}
+}
+
+func TestStartDoesNotBlockKataAndFailsClosedWithoutVolumeManager(t *testing.T) {
+	stopAfterAdmission := errors.New("reached runtime request validation")
+
+	kataHandler := &validatingFakeRuntimeHandler{
+		FakeRuntimeHandler: svc.NewFakeRuntimeHandler(),
+		validateErr:        stopAfterAdmission,
+	}
+	fcHandler := &validatingFakeRuntimeHandler{
+		FakeRuntimeHandler: svc.NewFakeRuntimeHandler(),
+		validateErr:        stopAfterAdmission,
+	}
+	s := newTestService(t, map[string]svc.Handler{
+		config.RuntimeNameKata:        kataHandler,
+		config.RuntimeNameFirecracker: fcHandler,
+	})
+	vol := &stubVolumeManager{}
+	vol.set(200<<30, 0, 0, nil)
+	s.volumeMgr = vol
+	s.config.FilestoreDir = t.TempDir()
+
+	// Kata does not create a filestore-backed writable layer, so an exhausted
+	// filestore must not block Kata starts when WritableLayerLimitBytes is 0.
+	_, err := s.Start(context.Background(), &runtime.StartRequest{
+		Runtime: config.RuntimeNameKata,
+		Rootfs:  &runtime.RootfsConfig{},
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.ErrorContains(t, err, stopAfterAdmission.Error())
+	require.Equal(t, int32(1), kataHandler.validateCalls.Load())
+
+	// On the same service, Firecracker with omitted limit is blocked before
+	// reaching runtime validation or overlay formatting.
+	_, err = s.Start(context.Background(), &runtime.StartRequest{
+		Runtime: config.RuntimeNameFirecracker,
+		Rootfs:  &runtime.RootfsConfig{},
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.Zero(t, fcHandler.validateCalls.Load())
+	require.Zero(t, fcHandler.startCalls.Load())
+
+	// With filestore configured but volumeMgr missing, omitted-limit
+	// Firecracker fails closed with FailedPrecondition before validation.
+	s.volumeMgr = nil
+	_, err = s.Start(context.Background(), &runtime.StartRequest{
+		Runtime: config.RuntimeNameFirecracker,
+		Rootfs:  &runtime.RootfsConfig{},
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Zero(t, fcHandler.validateCalls.Load())
+	require.Zero(t, fcHandler.startCalls.Load())
 }
 
 func TestList_ById_NotFound(t *testing.T) {

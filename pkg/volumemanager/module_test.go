@@ -19,6 +19,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/inclusionAI/sandboxd/pkg/loopdevice"
@@ -111,6 +112,105 @@ func TestEphemeralStorageCapacityRequiresFilestore(t *testing.T) {
 	m := NewModule("", "", false, 1)
 	if _, _, err := m.EphemeralStorageCapacity(); err == nil {
 		t.Fatal("expected unconfigured filestore error")
+	}
+}
+
+func TestEphemeralStorageStatsMinimumPhysicalFreeSpaceBeforeOvercommit(t *testing.T) {
+	const (
+		blockSize        = uint64(4096)
+		physicalCapacity = uint64(8 << 30)
+	)
+	for _, tc := range []struct {
+		name           string
+		ratio          float64
+		physicalFree   uint64
+		wantLogicalCap uint64
+		wantLogicalAvl uint64
+		wantMinimum    bool
+	}{
+		{
+			name:           "zero physical free at 1x",
+			ratio:          1,
+			physicalFree:   0,
+			wantLogicalCap: physicalCapacity,
+			wantLogicalAvl: 0,
+			wantMinimum:    false,
+		},
+		{
+			name:           "1 MiB physical free at 1x blocks before formatting",
+			ratio:          1,
+			physicalFree:   1 << 20,
+			wantLogicalCap: physicalCapacity,
+			wantLogicalAvl: 1 << 20,
+			wantMinimum:    false,
+		},
+		{
+			name:           "below threshold with 4x overcommit still fails physical check",
+			ratio:          4,
+			physicalFree:   20 << 20,
+			wantLogicalCap: 4 * physicalCapacity,
+			wantLogicalAvl: 80 << 20,
+			wantMinimum:    false,
+		},
+		{
+			name:           "one block below threshold fails",
+			ratio:          2,
+			physicalFree:   MinEphemeralStoragePhysicalFreeBytes - blockSize,
+			wantLogicalCap: 2 * physicalCapacity,
+			wantLogicalAvl: 2 * (MinEphemeralStoragePhysicalFreeBytes - blockSize),
+			wantMinimum:    false,
+		},
+		{
+			name:           "exact 64 MiB threshold passes at 1x",
+			ratio:          1,
+			physicalFree:   MinEphemeralStoragePhysicalFreeBytes,
+			wantLogicalCap: physicalCapacity,
+			wantLogicalAvl: MinEphemeralStoragePhysicalFreeBytes,
+			wantMinimum:    true,
+		},
+		{
+			name:           "exact 64 MiB threshold passes at 4x and keeps logical capacity",
+			ratio:          4,
+			physicalFree:   MinEphemeralStoragePhysicalFreeBytes,
+			wantLogicalCap: 4 * physicalCapacity,
+			wantLogicalAvl: 4 * MinEphemeralStoragePhysicalFreeBytes,
+			wantMinimum:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewModule("/fake/filestore", "", false, tc.ratio)
+			m.statfs = func(_ string, out *syscall.Statfs_t) error {
+				out.Bsize = int64(blockSize)
+				out.Blocks = physicalCapacity / blockSize
+				out.Bavail = tc.physicalFree / blockSize
+				return nil
+			}
+			stats, err := m.EphemeralStorageStats()
+			if err != nil {
+				t.Fatalf("EphemeralStorageStats() error = %v", err)
+			}
+			if stats.LogicalCapacityBytes != tc.wantLogicalCap {
+				t.Fatalf("LogicalCapacityBytes = %d, want %d", stats.LogicalCapacityBytes, tc.wantLogicalCap)
+			}
+			if stats.LogicalAvailableBytes != tc.wantLogicalAvl {
+				t.Fatalf("LogicalAvailableBytes = %d, want %d", stats.LogicalAvailableBytes, tc.wantLogicalAvl)
+			}
+			if stats.PhysicalAvailableBytes != tc.physicalFree {
+				t.Fatalf("PhysicalAvailableBytes = %d, want %d", stats.PhysicalAvailableBytes, tc.physicalFree)
+			}
+			if got := stats.HasMinimumFreeSpace(); got != tc.wantMinimum {
+				t.Fatalf("HasMinimumFreeSpace() = %t, want %t (physical=%d logical=%d min=%d)",
+					got, tc.wantMinimum, stats.PhysicalAvailableBytes, stats.LogicalAvailableBytes, MinEphemeralStoragePhysicalFreeBytes)
+			}
+			logicalCap, logicalAvl, err := m.EphemeralStorageCapacity()
+			if err != nil {
+				t.Fatalf("EphemeralStorageCapacity() error = %v", err)
+			}
+			if logicalCap != tc.wantLogicalCap || logicalAvl != tc.wantLogicalAvl {
+				t.Fatalf("EphemeralStorageCapacity() = (%d, %d), want (%d, %d)",
+					logicalCap, logicalAvl, tc.wantLogicalCap, tc.wantLogicalAvl)
+			}
+		})
 	}
 }
 

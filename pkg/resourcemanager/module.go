@@ -27,6 +27,7 @@ import (
 
 	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/sandbox"
+	"github.com/inclusionAI/sandboxd/pkg/volumemanager"
 	"github.com/inclusionAI/sandboxd/pkg/xpumanager"
 	"github.com/sirupsen/logrus"
 )
@@ -53,8 +54,7 @@ type Module struct {
 	sandboxMemUsageReady      bool
 	xpu                       xpuProvider
 	ephemeralStorage          ephemeralStorageProvider
-	ephemeralStorageCapacity  uint64
-	ephemeralStorageAvailable uint64
+	ephemeralStorageStats     volumemanager.EphemeralStorageStats
 	ephemeralStorageReady     bool
 	ephemeralStorageEverReady bool
 	transientMemory           map[string]int64
@@ -100,12 +100,16 @@ type Module struct {
 // bytes are exposed separately as StorageAvailable.
 //
 // Both fields are omitted until the first successful ephemeral storage
-// refresh. When a fresh sample observes zero available space on the filestore,
-// Storage is clamped to 0 while StorageAvailable remains an explicit 0 so
-// consumers reading only Storage stop scheduling new disk requests even when
-// disk pressure monitoring is disabled. When storage refreshes fail past the
-// staleness window, Storage fails closed to 0 and StorageAvailable is omitted
-// until a fresh sample succeeds.
+// refresh. When a fresh sample observes physical free space on the underlying
+// filestore below volumemanager.MinEphemeralStoragePhysicalFreeBytes (measured
+// before overcommit scaling), Storage is clamped to 0 while StorageAvailable
+// continues reporting the live logical free bytes (including an explicit 0 on
+// a full disk) so consumers reading only Storage stop scheduling new disk
+// requests even when disk pressure monitoring is disabled. Above that physical
+// threshold, Storage keeps full logical capacity so sparse layers can still be
+// overcommitted. When storage refreshes fail past the staleness window, Storage
+// fails closed to 0 and StorageAvailable is omitted until a fresh sample
+// succeeds.
 type resourceInfo struct {
 	Cpu              int64                 `json:"cpu"`
 	Mem              int64                 `json:"mem"`
@@ -121,7 +125,7 @@ type xpuProvider interface {
 }
 
 type ephemeralStorageProvider interface {
-	EphemeralStorageCapacity() (capacityBytes, allocatableBytes uint64, err error)
+	EphemeralStorageStats() (volumemanager.EphemeralStorageStats, error)
 }
 
 const (
@@ -219,8 +223,7 @@ func (m *Module) SetEphemeralStorageProvider(provider ephemeralStorageProvider) 
 	m.mu.Lock()
 	m.ephemeralStorage = provider
 	if provider == nil {
-		m.ephemeralStorageCapacity = 0
-		m.ephemeralStorageAvailable = 0
+		m.ephemeralStorageStats = volumemanager.EphemeralStorageStats{}
 		m.ephemeralStorageReady = false
 		m.ephemeralStorageEverReady = false
 		m.lastStorageSampleAt.Store(0)
@@ -325,9 +328,10 @@ func (m *Module) start(refreshInterval time.Duration) error {
 		storageFresh := m.ephemeralStorageReady &&
 			freshSample(now, m.lastStorageSampleAt.Load(), m.stalenessLimitLocked())
 		if storageFresh {
-			availableBytes := m.ephemeralStorageAvailable
-			capacityBytes := m.ephemeralStorageCapacity
-			if availableBytes == 0 {
+			stats := m.ephemeralStorageStats
+			availableBytes := stats.LogicalAvailableBytes
+			capacityBytes := stats.LogicalCapacityBytes
+			if !stats.HasMinimumFreeSpace() {
 				capacityBytes = 0
 			}
 			info.Storage = &capacityBytes
@@ -624,23 +628,23 @@ func (m *Module) refreshEphemeralStorage() {
 	if provider == nil {
 		return
 	}
-	capacity, allocatable, err := provider.EphemeralStorageCapacity()
-	m.recordEphemeralStorageSample(capacity, allocatable, err, time.Now())
+	stats, err := provider.EphemeralStorageStats()
+	m.recordEphemeralStorageSample(stats, err, time.Now())
 }
 
-func (m *Module) recordEphemeralStorageSample(capacity, allocatable uint64, err error, at time.Time) {
+func (m *Module) recordEphemeralStorageSample(stats volumemanager.EphemeralStorageStats, err error, at time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err == nil {
-		m.ephemeralStorageCapacity = capacity
-		m.ephemeralStorageAvailable = allocatable
+		m.ephemeralStorageStats = stats
 		m.ephemeralStorageReady = true
 		m.ephemeralStorageEverReady = true
 		m.lastStorageSampleAt.Store(at.UnixNano())
 		logrus.Debugf(
-			"resourcemanager: ephemeral storage capacity=%d bytes allocatable=%d bytes",
-			capacity,
-			allocatable,
+			"resourcemanager: ephemeral storage capacity=%d bytes allocatable=%d bytes physical_available=%d bytes",
+			stats.LogicalCapacityBytes,
+			stats.LogicalAvailableBytes,
+			stats.PhysicalAvailableBytes,
 		)
 		return
 	}

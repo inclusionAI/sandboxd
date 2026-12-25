@@ -82,7 +82,7 @@ const xpuStartPendingLabel = "sandbox.akernel.dev/xpu-start-pending"
 type volumeManager interface {
 	Stop() error
 	Healthy() bool
-	EphemeralStorageCapacity() (capacityBytes, allocatableBytes uint64, err error)
+	EphemeralStorageStats() (volumemanager.EphemeralStorageStats, error)
 }
 
 var _ SandboxService = &sandboxService{}
@@ -1269,6 +1269,12 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 	return s, nil
 }
 
+func runtimeUsesFilestoreWritableLayer(runtimeName string) bool {
+	return runtimeName == config.RuntimeNameRunsc ||
+		runtimeName == config.RuntimeNameRunc ||
+		config.IsFirecrackerFamily(runtimeName)
+}
+
 func validateRuntimeFilestore(runtimeConfig config.RuntimeConfig) error {
 	_, runscEnabled := runtimeConfig.RuntimeBinary[config.RuntimeNameRunsc]
 	_, runcEnabled := runtimeConfig.RuntimeBinary[config.RuntimeNameRunc]
@@ -1631,24 +1637,32 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(errord.ErrInvalidArgument)
 		}
-		if h.config.RuntimeConfig.FilestoreDir == "" {
+		if strings.TrimSpace(h.config.RuntimeConfig.FilestoreDir) == "" {
 			err := errors.New("writable layer limits require plugin.runtime.filestore_dir")
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(errord.ErrFailedPrecondition)
 		}
+	}
+	if startReq.WritableLayerLimitBytes > 0 ||
+		(runtimeUsesFilestoreWritableLayer(startReq.Runtime) &&
+			strings.TrimSpace(h.config.RuntimeConfig.FilestoreDir) != "") {
 		if h.volumeMgr == nil {
 			err := errors.New("writable layer storage manager is unavailable")
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(errord.ErrFailedPrecondition)
 		}
-		_, availableBytes, capErr := h.volumeMgr.EphemeralStorageCapacity()
+		stats, capErr := h.volumeMgr.EphemeralStorageStats()
 		if capErr != nil {
 			err := fmt.Errorf("check filestore available storage: %v", capErr)
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrUnavailable))
 		}
-		if availableBytes == 0 {
-			err := errors.New("filestore has no available storage space")
+		if !stats.HasMinimumFreeSpace() {
+			err := fmt.Errorf(
+				"filestore physical free space %d bytes is below minimum %d bytes",
+				stats.PhysicalAvailableBytes,
+				volumemanager.MinEphemeralStoragePhysicalFreeBytes,
+			)
 			return &runtime.StartResponse{Code: -1, Message: err.Error()},
 				errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrResourceExhausted))
 		}
