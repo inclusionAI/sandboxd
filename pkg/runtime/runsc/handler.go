@@ -444,7 +444,13 @@ func (r *Handler) Wait(ctx context.Context, sandboxID string) (runtimecore.Exit,
 		}
 		if exit, readErr := restoredSentryExit(bundle); readErr == nil {
 			return exit, nil
-		} else if !errors.Is(readErr, os.ErrNotExist) && !errors.Is(readErr, io.EOF) {
+		} else if errors.Is(readErr, os.ErrNotExist) {
+			// A restore observer owns the exact host status, even while its
+			// record is empty. Only fall back if the record is absent.
+			if errors.Is(err, errSentryStopped) {
+				return runtimecore.Exit{Source: runtimecore.ExitFromRuntimeStop, ExitCode: 255, ExitedAt: time.Now()}, nil
+			}
+		} else if !errors.Is(readErr, io.EOF) {
 			return runtimecore.Exit{}, errors.Join(err, fmt.Errorf("read restored sentry exit: %w", readErr))
 		}
 	}
