@@ -63,7 +63,7 @@ func validateManagedHostsSpec(state *runtimecore.ManagedHostsState, spec *runtim
 	if state.RootReadonly != spec.Root.Readonly {
 		return errors.New("managed hosts root mode differs from the final OCI root")
 	}
-	if privateManagedHosts(state) {
+	if privateManagedHosts(state) || state.Layout == runtimecore.HostsLayoutMaterializedRootfs {
 		if spec.Root.Readonly || hostsMountOwned(spec) {
 			return errors.New("managed rootfs hosts require a writable root without a mount owning /etc/hosts")
 		}

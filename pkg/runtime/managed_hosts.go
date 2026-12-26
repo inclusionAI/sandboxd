@@ -40,9 +40,10 @@ const (
 type HostsLayout string
 
 const (
-	HostsLayoutPrivateRootfs HostsLayout = "managed_rootfs_v1"
-	HostsLayoutLegacy        HostsLayout = "legacy_readonly_mount"
-	HostsLayoutExternal      HostsLayout = "external_mount"
+	HostsLayoutPrivateRootfs      HostsLayout = "managed_rootfs_v1"
+	HostsLayoutMaterializedRootfs HostsLayout = "materialized_rootfs_v1"
+	HostsLayoutLegacy             HostsLayout = "legacy_readonly_mount"
+	HostsLayoutExternal           HostsLayout = "external_mount"
 )
 
 // InitialFile is an internal initialization instruction, not a host mount.
@@ -104,7 +105,7 @@ func ValidateManagedHostsState(state *ManagedHostsState) error {
 		return fmt.Errorf("unsupported managed hosts runtime %q", state.Runtime)
 	}
 	switch state.Layout {
-	case HostsLayoutPrivateRootfs:
+	case HostsLayoutPrivateRootfs, HostsLayoutMaterializedRootfs:
 		if state.RootReadonly {
 			return errors.New("managed rootfs hosts require a writable root")
 		}

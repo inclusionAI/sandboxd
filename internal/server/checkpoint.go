@@ -72,6 +72,15 @@ func (h *sandboxService) Checkpoint(
 	)
 	defer cancel()
 
+	filesystem := request.FilesystemDir != ""
+	output, err := checkpointDirectorySelection(request.CheckpointDir, request.FilesystemDir)
+	if err != nil {
+		return nil, errord.ToGRPC(err)
+	}
+	if filesystem && (request.Compress || request.SnapshotType != "") {
+		return nil, errord.ToGRPCf(errord.ErrInvalidArgument, "filesystem checkpoint requires default compression and snapshot type")
+	}
+
 	sandbox, err := h.sandboxManager.Get(request.ID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
@@ -95,14 +104,14 @@ func (h *sandboxService) Checkpoint(
 			sandbox.Metadata.RuntimeHandler,
 		)
 	}
-	reservedDirectory := ""
-	if sandbox.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
-		reservedDirectory = request.CheckpointDir
-	}
-	if err := h.beginCheckpoint(request.ID, reservedDirectory); err != nil {
-		return nil, errord.ToGRPC(err)
+	reserved, outputErr := h.beginCheckpoint(request.ID, output)
+	if !reserved {
+		return nil, errord.ToGRPC(outputErr)
 	}
 	defer h.finishCheckpoint(request.ID)
+	if outputErr != nil && !filesystem && sandbox.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
+		return nil, errord.ToGRPC(outputErr)
+	}
 
 	unlock, err := h.captureDeleteLocks.Acquire(checkpointCtx, request.ID)
 	if err != nil {
@@ -115,8 +124,10 @@ func (h *sandboxService) Checkpoint(
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "checkpoint source %s changed or stopped", request.ID)
 	}
 	sandbox = current
-	if _, err := h.dindOwnerPin(checkpointCtx, request.ID, sandbox.Metadata); err != nil {
-		return nil, errord.ToGRPC(err)
+	if !filesystem {
+		if _, err := h.dindOwnerPin(checkpointCtx, request.ID, sandbox.Metadata); err != nil {
+			return nil, errord.ToGRPC(err)
+		}
 	}
 	publisher, _ := handler.(svc.CheckpointRecovery)
 	var retry bool
@@ -126,11 +137,30 @@ func (h *sandboxService) Checkpoint(
 			return nil, errord.ToGRPC(err)
 		}
 	}
+	if retry && filesystem {
+		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: retry the original full checkpoint")
+	}
 	if retry && request.LeaveRunning {
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: retry a stopping checkpoint")
 	}
 	if !retry && current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "sandbox %s is not running", request.ID)
+	}
+	if filesystem {
+		if outputErr != nil {
+			markCheckpointSourceRunning(ctx)
+			return nil, errord.ToGRPC(outputErr)
+		}
+		if !supportsFilesystemCheckpoint(handler) || sandbox.Metadata.GetDindCollectionID() != "" {
+			markCheckpointSourceRunning(ctx)
+			return nil, errord.ToGRPCf(errord.ErrNotImplemented, "filesystem checkpoint is unavailable for sandbox %s", request.ID)
+		}
+		directory, err := prepareCheckpointOutputDirectory(output)
+		if err != nil {
+			markCheckpointSourceRunning(ctx)
+			return nil, errord.ToGRPC(err)
+		}
+		return captureFilesystem(ctx, checkpointCtx, checkpointHandler, request, directory)
 	}
 	// Only a definitive preflight rejection of this live request allows the
 	// caller to roll back guest preparation. A pending stop, conflicting
@@ -140,6 +170,9 @@ func (h *sandboxService) Checkpoint(
 			_ = grpc.SetTrailer(ctx, metadata.Pairs("x-checkpoint-outcome", "not-started-v1"))
 		}
 		return err
+	}
+	if outputErr != nil {
+		return nil, reject(errord.ToGRPC(outputErr))
 	}
 
 	// An external execution owner reserves a unique directory before capture.
@@ -313,6 +346,56 @@ func retainedCheckpointError(ctx context.Context, path, id, syncState string, ca
 	return withInfo.Err()
 }
 
+func checkpointDirectorySelection(checkpoint, filesystem string) (string, error) {
+	if (checkpoint == "") == (filesystem == "") {
+		return "", fmt.Errorf("exactly one of checkpoint_dir or filesystem_dir is required: %w", errord.ErrInvalidArgument)
+	}
+	if filesystem != "" {
+		return filesystem, nil
+	}
+	return checkpoint, nil
+}
+
+func supportsFilesystemCheckpoint(handler svc.Handler) bool {
+	provider, ok := handler.(svc.CheckpointRestoreCapabilitiesProvider)
+	return ok && provider.CheckpointRestoreCapabilities().FilesystemCheckpoint
+}
+
+func markCheckpointSourceRunning(ctx context.Context) {
+	_ = grpc.SetTrailer(ctx, metadata.Pairs("sandboxd-source-running", "true"))
+}
+
+func captureFilesystem(
+	rpcCtx, captureCtx context.Context,
+	handler svc.CheckpointHandler,
+	request *runtime.CheckpointRequest,
+	directory *checkpointDirectory,
+) (*runtime.CheckpointResponse, error) {
+	err := handler.Checkpoint(captureCtx, svc.CheckpointConfig{
+		ID: request.ID, Directory: directory.path, LeaveRunning: request.LeaveRunning, Filesystem: true,
+		PersistFilesystem: func(ctx context.Context) error {
+			return syncCheckpointOutput(ctx, directory.path)
+		},
+	})
+	if err == nil {
+		return &runtime.CheckpointResponse{}, nil
+	}
+	if errors.Is(err, svc.ErrCheckpointSourceStopPending) {
+		return nil, retainedCheckpointError(captureCtx, directory.path, request.ID, "complete", err)
+	}
+	if errors.Is(err, svc.ErrCheckpointSourceRunning) {
+		markCheckpointSourceRunning(rpcCtx)
+		err = errors.Join(err, directory.cleanup())
+	}
+	// An uncertain capture may still own its output, or may have committed
+	// the only copy before an ambiguous stop. Preserve it for reconciliation.
+	rpcErr := errord.ToGRPC(fmt.Errorf("filesystem checkpoint of sandbox %s: %w", request.ID, err))
+	if status.Code(rpcErr) == codes.Unknown {
+		rpcErr = errord.ToGRPCf(errord.ErrUnavailable, "%v", rpcErr)
+	}
+	return nil, rpcErr
+}
+
 // syncCheckpointOutput applies the backing filesystem's synchronization
 // guarantee after the runtime finishes capture. Only regular files and
 // directories are accepted.
@@ -437,22 +520,20 @@ func checkpointGuestMemoryResources(
 	return resources
 }
 
-// Reserve the sandbox and, for runsc, its output path before directory preparation.
+// Reserve the sandbox and its output path before preparing the directory.
 // Keep the reservation through failure cleanup, which owns everything written
 // into that directory. Disjoint checkpoints do not hold this mutex while running.
-func (h *sandboxService) beginCheckpoint(id, directory string) error {
+// On an invalid path, still reserve the sandbox to check the source state.
+func (h *sandboxService) beginCheckpoint(id, directory string) (reserved bool, err error) {
 	clean := ""
+	var pathErr error
 	if directory != "" {
-		var err error
-		clean, err = validateCheckpointPath(directory, false)
-		if err != nil {
-			return err
-		}
+		clean, pathErr = validateCheckpointPath(directory, false)
 	}
 	h.checkpointMu.Lock()
 	defer h.checkpointMu.Unlock()
 	if _, ok := h.checkpointing[id]; ok {
-		return fmt.Errorf("checkpoint is already in progress for sandbox %s: %w", id, errord.ErrFailedPrecondition)
+		return false, fmt.Errorf("checkpoint is already in progress for sandbox %s: %w", id, errord.ErrFailedPrecondition)
 	}
 	separator := string(filepath.Separator)
 	for _, active := range h.checkpointing {
@@ -460,14 +541,14 @@ func (h *sandboxService) beginCheckpoint(id, directory string) error {
 			continue
 		}
 		if clean == active || strings.HasPrefix(clean, active+separator) || strings.HasPrefix(active, clean+separator) {
-			return fmt.Errorf("checkpoint directory %s overlaps directory %s already in use: %w", clean, active, errord.ErrFailedPrecondition)
+			return false, fmt.Errorf("checkpoint directory %s overlaps directory %s already in use: %w", clean, active, errord.ErrFailedPrecondition)
 		}
 	}
 	if h.checkpointing == nil {
 		h.checkpointing = make(map[string]string)
 	}
 	h.checkpointing[id] = clean
-	return nil
+	return true, pathErr
 }
 
 func (h *sandboxService) finishCheckpoint(id string) {

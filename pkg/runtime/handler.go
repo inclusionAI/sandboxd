@@ -72,6 +72,7 @@ type CheckpointRestoreCapabilities struct {
 	InputPolicy           runtime.CheckpointInputPolicy
 	CheckpointHandoffPath string
 	RestoreEnvPath        string
+	FilesystemCheckpoint  bool
 }
 
 // CheckpointRestoreCapabilitiesProvider optionally describes the guest-facing
@@ -95,6 +96,10 @@ type CheckpointDependencies struct {
 
 const CheckpointDependenciesFile = "checkpoint-dependencies.json"
 
+// ErrCheckpointSourceRunning marks a completed filesystem capture failure
+// whose writer has exited and whose source has returned to service.
+var ErrCheckpointSourceRunning = errors.New("checkpoint source is running")
+
 type CheckpointConfig struct {
 	ID        string
 	Directory string
@@ -108,6 +113,11 @@ type CheckpointConfig struct {
 	// runtime's automatic tier selection in charge. Runtimes without
 	// incremental checkpoints ignore it.
 	SnapshotType string
+	// Filesystem selects filesystem-only capture.
+	Filesystem bool
+	// PersistFilesystem seals the output of a filesystem capture.
+	// Call it exactly once after capture and before any destructive stop.
+	PersistFilesystem func(context.Context) error
 }
 
 // HostResourcesProvider maps guest-visible resources to the host cgroup that
@@ -144,6 +154,7 @@ type StartConfig struct {
 	ExtraConfig             string
 	EnableKVM               bool
 	CheckpointDir           string
+	FilesystemDir           string
 	// ProcessUser selects the numeric target OCI user. An override retains the
 	// base umask and clears previous groups/name. Restore credentials belong to the runtime.
 	ProcessUser *User

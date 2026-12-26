@@ -68,6 +68,14 @@ func DialAgentContext(ctx context.Context, path string, timeout time.Duration) (
 	return connection, nil
 }
 
+// RejectedRequest reports a reply from the guest agent. A transport error
+// leaves the result of the request unknown.
+type RejectedRequest struct {
+	Message string
+}
+
+func (err *RejectedRequest) Error() string { return err.Message }
+
 func ReadResponse(connection net.Conn) error {
 	messageType, payload, err := ReadMessage(connection)
 	if err != nil {
@@ -84,7 +92,7 @@ func ReadResponse(connection net.Conn) error {
 		if response.Error == "" {
 			response.Error = "guest agent rejected the request"
 		}
-		return fmt.Errorf("%s", response.Error)
+		return &RejectedRequest{Message: response.Error}
 	}
 	return nil
 }
