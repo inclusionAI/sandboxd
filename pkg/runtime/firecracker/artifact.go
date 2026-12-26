@@ -195,7 +195,7 @@ func finalizeFirecrackerCheckpointV2(
 	ctx context.Context,
 	files firecrackerCheckpointFiles,
 	manifest *firecrackerCheckpointManifest,
-) (retErr error) {
+) error {
 	started := time.Now()
 	manifest.Version = firecrackerCheckpointVersion2
 	manifest.CreatedAt = time.Now().UTC()
@@ -240,6 +240,10 @@ func finalizeFirecrackerCheckpointV2(
 		filepath.Dir(files.State),
 		firecrackerCheckpointManifestName,
 	)
+	return writeCheckpointManifest(manifestPath, manifest)
+}
+
+func writeCheckpointManifest(manifestPath string, manifest any) error {
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode Firecracker checkpoint manifest: %w", err)
@@ -259,8 +263,7 @@ func finalizeFirecrackerCheckpointV2(
 	if _, err := onDisk.Write(append(encoded, '\n')); err != nil {
 		writeErr = fmt.Errorf("write Firecracker checkpoint manifest: %w", err)
 	}
-	retErr = errors.Join(writeErr, onDisk.Close())
-	return retErr
+	return errors.Join(writeErr, onDisk.Close())
 }
 
 // openFirecrackerCheckpoint inspects a caller-owned checkpoint directory and

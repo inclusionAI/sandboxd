@@ -41,7 +41,7 @@ func (h *sandboxService) storeStartMetadata(ctx context.Context, metadata *runti
 	}
 	// Keep deletion from releasing/reusing this ID during the ownership handoff.
 	// The pending owner protects the metadata write without a global I/O lock.
-	release, err := h.aclSandboxLocks.Acquire(ctx, metadata.ID)
+	release, err := h.sandboxLifecycleLocks.Acquire(ctx, metadata.ID)
 	if err != nil {
 		return err
 	}

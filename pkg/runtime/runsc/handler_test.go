@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -298,4 +299,174 @@ func TestManagedHostsCheckpointDependencies(t *testing.T) {
 	assert.ErrorContains(t, rejected.Restore(ctx, badRestore), "SHA-256 mismatch")
 	_, err = os.Lstat(filepath.Join(rejectedBundle, runtimecore.RootfsSeedName))
 	assert.ErrorIs(t, err, os.ErrNotExist, "failed restore must not leave seed artifacts")
+}
+
+// Persistence must finish before deletion. Only a completed native save
+// permits resuming when persistence fails.
+func TestFilesystemPausePersistsBeforeStop(t *testing.T) {
+	saveErr := errors.New("native save result is unknown")
+	syncErr := errors.New("injected sync failure")
+	stopErr := errors.New("sandbox deletion was not confirmed")
+	for _, test := range []struct {
+		name      string
+		saveError error
+		syncError error
+		stopError error
+		running   bool
+		events    []string
+	}{
+		{name: "success", events: []string{"pause", "fscheckpoint", "sync", "delete"}},
+		{name: "sync failure", syncError: syncErr, running: true, events: []string{"pause", "fscheckpoint", "sync", "resume"}},
+		{name: "uncertain save", saveError: saveErr, events: []string{"pause", "fscheckpoint"}},
+		{name: "uncertain stop", stopError: stopErr, events: []string{"pause", "fscheckpoint", "sync", "delete"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			bundle := filepath.Join(root, "source")
+			if err := os.Mkdir(bundle, 0700); err != nil {
+				t.Fatal(err)
+			}
+			spec := &runtimecore.Spec{
+				Root: &runtimecore.Root{Path: "rootfs"},
+				Annotations: map[string]string{
+					runtimecore.GVisorRootfsAnnotationPrefix + "type":    "erofs",
+					runtimecore.GVisorRootfsAnnotationPrefix + "source":  "/base.erofs",
+					runtimecore.GVisorRootfsAnnotationPrefix + "overlay": "dir=/filestore",
+				},
+			}
+			if err := writeRunscNVProxySpec(filepath.Join(bundle, "config.json"), spec); err != nil {
+				t.Fatal(err)
+			}
+			hosts := &runtimecore.ManagedHostsState{
+				Version: runtimecore.ManagedHostsVersion, Runtime: config.RuntimeNameRunsc,
+				Layout: runtimecore.HostsLayoutMaterializedRootfs,
+			}
+			if err := runtimecore.WriteManagedHostsState(bundle, hosts); err != nil {
+				t.Fatal(err)
+			}
+			capture := t.TempDir()
+			client := &recordingFilesystemRunsc{dir: capture, saveError: test.saveError, stopError: test.stopError}
+			handler := &Handler{runsc: client, sandboxRoot: root, filesystemCheckpoint: true}
+			err := handler.Checkpoint(t.Context(), runtimecore.CheckpointConfig{
+				ID: "source", Directory: capture,
+				Filesystem: true,
+				PersistFilesystem: func(context.Context) error {
+					saved, err := runtimecore.ReadManagedHostsState(capture)
+					assert.NoError(t, err)
+					assert.Equal(t, hosts, saved)
+					client.events = append(client.events, "sync")
+					return test.syncError
+				},
+			})
+			switch {
+			case test.saveError != nil:
+				assert.ErrorIs(t, err, test.saveError)
+			case test.syncError != nil:
+				assert.ErrorIs(t, err, test.syncError)
+			case test.stopError != nil:
+				assert.ErrorIs(t, err, test.stopError)
+				assert.ErrorIs(t, err, runtimecore.ErrCheckpointSourceStopPending)
+			default:
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, test.running, errors.Is(err, runtimecore.ErrCheckpointSourceRunning))
+			assert.Equal(t, test.events, client.events)
+		})
+	}
+}
+
+func TestFilesystemStartCleansUpAfterCanceledRestoreWait(t *testing.T) {
+	bundles := t.TempDir()
+	bundle := filepath.Join(bundles, "target")
+	if err := os.Mkdir(bundle, 0700); err != nil {
+		t.Fatal(err)
+	}
+	artifact := t.TempDir()
+	for _, name := range []string{"fscheckpoint.pb", "multitar.img", "pages_meta.img", "pages.img"} {
+		if err := os.WriteFile(filepath.Join(artifact, name), []byte("saved"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hosts := &runtimecore.ManagedHostsState{
+		Version: runtimecore.ManagedHostsVersion, Runtime: config.RuntimeNameRunsc,
+		Layout: runtimecore.HostsLayoutMaterializedRootfs,
+	}
+	if err := runtimecore.WriteManagedHostsState(artifact, hosts); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := &cancelingFilesystemStart{cancel: cancel}
+	rootfs := t.TempDir()
+	prefix := runtimecore.GVisorRootfsAnnotationPrefix
+	h := &Handler{
+		runsc: client, sandboxRoot: bundles, filestoreDir: t.TempDir(), filesystemCheckpoint: true,
+		ociLoader: staticOciLoader{bundlePath: bundle, spec: &runtimecore.Spec{
+			Root: &runtimecore.Root{Path: rootfs},
+			Annotations: map[string]string{
+				prefix + "type": "erofs", prefix + "source": "/base.erofs", prefix + "overlay": "dir=/filestore",
+			},
+		}},
+	}
+	err := h.Start(ctx, runtimecore.StartConfig{
+		ID: "target", Network: &networkmanager.NetResource{}, FilesystemDir: artifact, ManagedHosts: hosts,
+	})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "injected delete failure")
+	assert.True(t, client.cleanupStarted)
+	assert.True(t, client.cleanupBounded)
+}
+
+type cancelingFilesystemStart struct {
+	successfulRunscClient
+	cancel         context.CancelFunc
+	cleanupStarted bool
+	cleanupBounded bool
+}
+
+func (client *cancelingFilesystemStart) Start(ctx context.Context, _ StartArgs) error {
+	client.cancel()
+	return ctx.Err()
+}
+
+func (client *cancelingFilesystemStart) Delete(ctx context.Context, _ string, _ bool) error {
+	client.cleanupStarted = ctx.Err() == nil
+	_, client.cleanupBounded = ctx.Deadline()
+	return errors.New("injected delete failure")
+}
+
+type recordingFilesystemRunsc struct {
+	successfulRunscClient
+	dir       string
+	events    []string
+	saveError error
+	stopError error
+}
+
+func (client *recordingFilesystemRunsc) filesystemCommand(_ context.Context, command string, args ...string) error {
+	client.events = append(client.events, command)
+	if command != "fscheckpoint" {
+		if !slices.Equal(args, []string{"source"}) {
+			return fmt.Errorf("%s arguments = %q, want [source]", command, args)
+		}
+		return nil
+	}
+	want := []string{"--image-path", client.dir, "--path=/", "--leave-running", "source"}
+	if !slices.Equal(args, want) {
+		return fmt.Errorf("fscheckpoint arguments = %q, want %q", args, want)
+	}
+	for _, name := range []string{"fscheckpoint.pb", "multitar.img", "pages_meta.img", "pages.img"} {
+		if err := os.WriteFile(filepath.Join(client.dir, name), []byte("saved"), 0600); err != nil {
+			return err
+		}
+	}
+	return client.saveError
+}
+
+func (client *recordingFilesystemRunsc) Delete(_ context.Context, id string, force bool) error {
+	client.events = append(client.events, "delete")
+	if id != "source" || !force {
+		return fmt.Errorf("delete id = %q, force = %t; want force delete of source", id, force)
+	}
+	return client.stopError
 }

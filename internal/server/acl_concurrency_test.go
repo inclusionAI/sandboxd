@@ -148,7 +148,7 @@ func TestACLStartOwnerHandoffDoesNotQueueGlobalWriter(t *testing.T) {
 func TestACLStartPublicationSharesDeletionLock(t *testing.T) {
 	s, _ := recoveringACLService(t, map[string]svc.Handler{config.RuntimeNameKata: svc.NewFakeRuntimeHandler()})
 	const id = "sbox-start-publish"
-	release, err := s.aclSandboxLocks.Acquire(context.Background(), id)
+	release, err := s.sandboxLifecycleLocks.Acquire(context.Background(), id)
 	require.NoError(t, err)
 	var once sync.Once
 	unblock := func() { once.Do(release) }

@@ -224,6 +224,8 @@ message XpuAllocation {
 message CheckpointInfo {
   // CheckpointDir is the caller-owned directory containing runtime artifacts.
   string checkpoint_dir = 1;
+  // FilesystemDir selects a cold start with a saved writable filesystem.
+  string filesystem_dir = 2;
 }
 
 // StartRequest describes a sandbox start request.
@@ -320,6 +322,9 @@ message CheckpointRequest {
   // the runtime. Firecracker maps the values onto its snapshot types;
   // runtimes without incremental checkpoints ignore the field.
   string snapshot_type = 6;
+  // FilesystemDir selects a filesystem-only capture. The other directory,
+  // compression and snapshot type must be unset.
+  string filesystem_dir = 7;
 }
 
 // CheckpointResponse is empty after the checkpoint artifact is complete.
@@ -536,6 +541,8 @@ message RuntimeInfo {
   bool selective_egress_v1 = 6;
   // The server handles HostPath directory creation on Start, including restore.
   bool supports_host_path_creation = 7;
+  // SupportsFilesystemCheckpoint covers capture and cold start.
+  bool supports_filesystem_checkpoint = 8;
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.

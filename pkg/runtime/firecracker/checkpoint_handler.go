@@ -80,6 +80,9 @@ func (handler *Handler) Checkpoint(
 			return fmt.Errorf("Firecracker sandbox %s virtiofsd is not running", sandboxID)
 		}
 	}
+	if config.Filesystem {
+		return handler.checkpointFilesystem(ctx, config, instance, state)
+	}
 	hasVirtioFS := state.VirtioFS != nil
 
 	api := newFirecrackerAPI(state.APIPath)
@@ -1098,16 +1101,17 @@ func (handler *Handler) Restore(
 	}
 	instance := &firecrackerInstance{
 		state: firecrackerPersistedState{
-			ID:          startConfig.ID,
-			PID:         command.Process.Pid,
-			BundlePath:  bundlePath,
-			APIPath:     apiPath,
-			VsockPath:   vsockPath,
-			OverlayPath: checkpointFiles.Overlay,
-			VirtioFS:    virtioFSState,
-			MemoryMiB:   uint32(memorySize >> 20),
-			Vcpus:       restoredVcpus,
-			CreatedAt:   time.Now().Format(time.RFC3339Nano),
+			ID:                           startConfig.ID,
+			PID:                          command.Process.Pid,
+			BundlePath:                   bundlePath,
+			APIPath:                      apiPath,
+			VsockPath:                    vsockPath,
+			OverlayPath:                  checkpointFiles.Overlay,
+			FilesystemCheckpointEligible: handler.filesystemEligibleAfterFullRestore(plan, spec, bundlePath, checkpointFiles.Overlay, startConfig),
+			VirtioFS:                     virtioFSState,
+			MemoryMiB:                    uint32(memorySize >> 20),
+			Vcpus:                        restoredVcpus,
+			CreatedAt:                    time.Now().Format(time.RFC3339Nano),
 		},
 		done:    make(chan struct{}),
 		vmmExit: make(chan error, 1),

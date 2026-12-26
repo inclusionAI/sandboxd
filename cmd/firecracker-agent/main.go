@@ -218,6 +218,12 @@ func handleConnection(connection *os.File) {
 			return
 		}
 		writeResponse(connection, reconfigureNetwork(request))
+	case firecrackerproto.MessageFilesystemProbe:
+		writeResponse(connection, checkWritableFilesystem())
+	case firecrackerproto.MessageFilesystemFreeze:
+		writeResponse(connection, setWritableFilesystemFrozen(true))
+	case firecrackerproto.MessageFilesystemThaw:
+		writeResponse(connection, setWritableFilesystemFrozen(false))
 	case firecrackerproto.MessageFlush:
 		// Checkpoint quiesce hook: sync() drains the writable layer (the
 		// guest's only persistent filesystem) before the host snapshots it.

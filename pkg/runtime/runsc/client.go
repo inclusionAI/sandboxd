@@ -39,6 +39,7 @@ const (
 	contMgrRootContainerStart = "containerManager.StartRoot"
 	contMgrRestore            = "containerManager.Restore"
 	contMgrWait               = "containerManager.Wait"
+	contMgrWaitFSRestore      = "containerManager.WaitFSRestore"
 )
 
 type controlRPC interface {
@@ -76,11 +77,12 @@ type Options struct {
 }
 
 type StartArgs struct {
-	ID          string
-	BundleDir   string
-	UserStdout  string
-	UserStderr  string
-	RootOverlay string
+	ID            string
+	BundleDir     string
+	UserStdout    string
+	UserStderr    string
+	RootOverlay   string
+	FilesystemDir string
 	// SeededRootfs makes the bundle-relative managed seed annotation resolvable.
 	SeededRootfs       bool
 	ObserveRestoreExit bool
@@ -120,6 +122,9 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 	}
 	if err := validateExtraArgs(c.Options.ExtraArgs); err != nil {
 		return err
+	}
+	if args.FilesystemDir != "" && (args.SeededRootfs || args.FilestoreAdoptDir != "") {
+		return errors.New("filesystem restore requires a fresh filestore without initial rootfs tar")
 	}
 	if args.SeededRootfs {
 		var err error
@@ -180,6 +185,9 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 		)
 	}
 	cmdArgs = append(cmdArgs, "create")
+	if args.FilesystemDir != "" {
+		cmdArgs = append(cmdArgs, "--fs-restore-image-path="+args.FilesystemDir)
+	}
 	cmdArgs = append(cmdArgs,
 		"--bundle", args.BundleDir,
 		args.ID,
@@ -439,11 +447,37 @@ func (c *Client) Start(ctx context.Context, args StartArgs) error {
 		conn.Close()
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
+	var filesystemConn *rpcClient
+	if args.FilesystemDir != "" {
+		filesystemConn, err = connectRPC(state.Sandbox.ControlSocketPath)
+		if err != nil {
+			conn.Close()
+			return fmt.Errorf("connect runsc filesystem restore wait for %s: %w", args.ID, err)
+		}
+		defer filesystemConn.Close()
+	}
 	if err := callContextWithTimeout(ctx, conn, contMgrRootContainerStart, &args.ID, nil, 30*time.Second); err != nil {
 		conn.Close()
 		return fmt.Errorf("start root container %s: %w", args.ID, err)
 	}
+	if filesystemConn != nil {
+		return c.waitForFilesystemRestore(ctx, args.ID, conn, filesystemConn)
+	}
 	return c.finishStart(args.ID, conn)
+}
+
+func (c *Client) waitForFilesystemRestore(ctx context.Context, id string, exitConn, filesystemConn *rpcClient) error {
+	// Queue the exit wait before awaiting page loading. A short-lived init can
+	// exit and close the listener before the filesystem restore reply arrives.
+	exitConn = submitWait(id, exitConn)
+	waitArgs := struct{ CID string }{CID: id}
+	if err := callContextWithTimeout(ctx, filesystemConn, contMgrWaitFSRestore, &waitArgs, nil, 30*time.Second); err != nil {
+		if exitConn != nil {
+			exitConn.Close()
+		}
+		return fmt.Errorf("wait for filesystem restore of %s: %w", id, err)
+	}
+	return c.storeStartupWait(id, exitConn)
 }
 
 // Checkpoint saves a sandbox to imageDir using the stable upstream runsc CLI.

@@ -117,7 +117,7 @@ type sandboxService struct {
 	runtimeDeleteTimeout              time.Duration
 	aclRecoveryMu                     contextlock.RWMutex
 	aclStartingOwners                 sync.Map // string -> struct{}; mutations share aclRecoveryMu
-	aclSandboxLocks                   keyedlock.Locks
+	sandboxLifecycleLocks             keyedlock.Locks
 	runscACLRecoveryPending           atomic.Bool
 	checkpointMu                      sync.Mutex
 	checkpointing                     map[string]string
@@ -210,7 +210,11 @@ func (h *sandboxService) startSandboxRuntime(
 	runtimeName string,
 	startConfig svc.StartConfig,
 ) (err error) {
-	if err := h.validateRestoreTarget(runtimeName, startConfig.ID, startConfig.CheckpointDir); err != nil {
+	restoreDir := startConfig.CheckpointDir
+	if startConfig.FilesystemDir != "" {
+		restoreDir = startConfig.FilesystemDir
+	}
+	if err := h.validateRestoreTarget(runtimeName, startConfig.ID, restoreDir, startConfig.FilesystemDir != ""); err != nil {
 		return errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
 	traceID, spanID := trace.GetContextID(ctx)
@@ -221,7 +225,7 @@ func (h *sandboxService) startSandboxRuntime(
 		}
 	}()
 
-	if err = h.checkStartRuntimeAdmission(ctx, runtimeName, startConfig.CheckpointDir); err != nil {
+	if err = h.checkStartRuntimeAdmission(ctx, runtimeName, restoreDir); err != nil {
 		logrus.WithField(trace.ContextKeyTraceId, traceID).Errorf("check runtime failed: %v", err)
 		return fmt.Errorf("runtime %q is not available: %w", runtimeName, err)
 	}
@@ -309,12 +313,13 @@ func (h *sandboxService) rollbackXPUStart(id string, meta *runtime.SandboxMetada
 }
 
 func (h *sandboxService) deleteSandboxRuntime(ctx context.Context, sandboxID string) (err error) {
-	if h.aclMgr != nil {
-		release, lockErr := h.aclSandboxLocks.Acquire(ctx, sandboxID)
-		if lockErr != nil {
-			return errord.ToGRPC(lockErr)
-		}
-		defer release()
+	release, lockErr := h.sandboxLifecycleLocks.Acquire(ctx, sandboxID)
+	if lockErr != nil {
+		return errord.ToGRPC(lockErr)
+	}
+	defer release()
+	if h.networkMgr != nil {
+		h.networkMgr.cleanupDnatRules(sandboxID)
 	}
 	traceID, spanID := trace.GetContextID(ctx)
 	start := time.Now()
@@ -519,9 +524,6 @@ func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID str
 					return true, nil
 				}
 			}
-			if h.networkMgr != nil {
-				h.networkMgr.cleanupDnatRules(sandboxID)
-			}
 			return false, h.deleteSandboxRuntime(cleanupCtx, sandboxID)
 		})
 
@@ -664,6 +666,7 @@ func (h *sandboxService) ListAvailableRuntimes(
 			capabilities := provider.CheckpointRestoreCapabilities()
 			info.CheckpointHandoffPath = capabilities.CheckpointHandoffPath
 			info.RestoreEnvPath = capabilities.RestoreEnvPath
+			info.SupportsFilesystemCheckpoint = capabilities.FilesystemCheckpoint
 		}
 		runtimes = append(runtimes, info)
 	}
@@ -1382,7 +1385,7 @@ func (h *sandboxService) SetNetworkPolicy(
 
 	// Deletion keeps this ID reserved until metadata removal. Share its lock
 	// across the status check and policy write so the checked instance survives.
-	release, err := h.aclSandboxLocks.Acquire(ctx, request.SandboxID)
+	release, err := h.sandboxLifecycleLocks.Acquire(ctx, request.SandboxID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
 	}
@@ -1545,14 +1548,19 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 	}
 	startReq := proto.Clone(request).(*runtime.StartRequest)
-	checkpointDir := ""
-	var err error
-	if startReq.CheckpointInfo != nil {
-		checkpointDir, err = validateCheckpointInputDirectory(
-			startReq.CheckpointInfo.CheckpointDir,
-		)
+	var checkpointDir, filesystemDir, restoreDir string
+	if info := startReq.CheckpointInfo; info != nil {
+		directory, err := checkpointDirectorySelection(info.CheckpointDir, info.FilesystemDir)
+		if err == nil {
+			restoreDir, err = validateCheckpointInputDirectory(directory)
+		}
 		if err != nil {
 			return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+		}
+		if info.FilesystemDir != "" {
+			filesystemDir = restoreDir
+		} else {
+			checkpointDir = restoreDir
 		}
 	}
 	processUser, err := resolveProcessUser(startReq.ProcessUser)
@@ -1561,6 +1569,13 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	}
 	if startReq.Runtime == "" {
 		startReq.Runtime = config.RuntimeNameRunsc
+	}
+	if filesystemDir != "" {
+		handler, ok := h.serviceHandler.Get(startReq.Runtime)
+		if !ok || !supportsFilesystemCheckpoint(handler) {
+			err := errord.ToGRPCf(errord.ErrNotImplemented, "runtime %q does not support filesystem restore", startReq.Runtime)
+			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
+		}
 	}
 	mountDestinations := make([]string, len(startReq.Mounts))
 	for i, mount := range startReq.Mounts {
@@ -1578,6 +1593,10 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	collection, err := h.configureDinDRequest(startReq, checkpointDir)
 	if err != nil {
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
+	}
+	if filesystemDir != "" && collection != nil {
+		err := errord.ToGRPCf(errord.ErrInvalidArgument, "filesystem restore does not support DinD")
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 	}
 	networkPolicy, err := networkacl.NormalizePolicy(startReq.NetworkPolicy)
 	if err != nil {
@@ -1604,6 +1623,10 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	}
 	if startReq.Rootfs == nil {
 		err := fmt.Errorf("rootfs is required")
+		return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
+	}
+	if filesystemDir != "" && startReq.Rootfs.GetType() != runtime.RootfsSrcType_LOCAL {
+		err := errord.ToGRPCf(errord.ErrFailedPrecondition, "filesystem restore requires a local EROFS rootfs")
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 	}
 	if startReq.InjectEntrypoint != "" && startReq.Rootfs.GetType() != runtime.RootfsSrcType_IMAGE {
@@ -1727,12 +1750,12 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 	}
 
-	releaseRestore, err := h.acquireRestoreAdmission(ctx, startReq.Runtime, checkpointDir)
+	releaseRestore, err := h.acquireRestoreAdmission(ctx, startReq.Runtime, restoreDir)
 	if err != nil {
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
 	defer releaseRestore()
-	if err := h.checkStartRuntimeAdmission(ctx, startReq.Runtime, checkpointDir); err != nil {
+	if err := h.checkStartRuntimeAdmission(ctx, startReq.Runtime, restoreDir); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
 			Message: fmt.Sprintf("runtime %q is not available: %v", startReq.Runtime, err),
@@ -1766,7 +1789,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}, errord.ToGRPC(err)
 	}
 	startReq.SandboxID = sandboxID
-	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, checkpointDir); err != nil {
+	if err := h.validateRestoreTarget(startReq.Runtime, sandboxID, restoreDir, filesystemDir != ""); err != nil {
 		h.sandboxManager.ReleaseID(sandboxID)
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
 	}
@@ -2005,7 +2028,8 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			runtime:       startReq.Runtime,
 			dind:          collection != nil,
 			rootReadonly:  svc.EffectiveRootReadonly(startReq.Rootfs.GetReadonly(), startReq.WritableLayerLimitBytes, specUpdates),
-			checkpointDir: checkpointDir,
+			checkpointDir: restoreDir,
+			filesystem:    filesystemDir != "",
 		},
 	)
 	if err != nil {
@@ -2035,6 +2059,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		ExtraConfig:             startReq.ExtraConfig,
 		EnableKVM:               extraConfig.EnableKVM,
 		CheckpointDir:           checkpointDir,
+		FilesystemDir:           filesystemDir,
 		ProcessUser:             processUser,
 		InitialFiles:            sandboxFiles.InitialFiles(),
 		ManagedHosts:            sandboxFiles.ManagedHosts(),
