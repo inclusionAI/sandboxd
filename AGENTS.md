@@ -1,6 +1,6 @@
 # CI Checks
 
-Before completing a change, run the checks relevant to it:
+For gVisor pin updates, follow the GitHub CI process under Runtime Artifact Pins. For other changes, run the relevant checks before completing the change.
 
 ```sh
 make check-fmt
@@ -49,11 +49,9 @@ The local `RUNSC_BINARY=... make e2e` path also requires the complete adjacent i
 
 The AKernel gVisor release is a temporary compatibility build based on an upstream release tag. It carries direct-TAP compatibility fixes, the KVM address-width fix for hosts without LA57, and Docker bridge checkpoint/restore support. When updating gVisor, check which fixes upstream already includes and remove downstream patches that are no longer required. Docker bridge support does not imply support for every Docker networking mode; retain the upstream Docker-in-gVisor constraints.
 
-Build a gVisor candidate through the gated workflow in
-`akernel-dev/gvisor`, then test that exact candidate with the complete
-sandboxd runtime suite and the AKernel standalone E2E. Promote the candidate
-without rebuilding it. Only after promotion should this repository pin the
-published release URL and its verified SHA-512 digest.
+Build a gVisor candidate through the gated workflow in `akernel-dev/gvisor`. Once the candidate checks pass, promote that exact candidate without rebuilding it. Verify the published AMD64 and ARM64 archives against the candidate SHA-512 digests, then update the release, URLs, checksums, and candidate provenance in `third_party/runtime-versions.env`.
+
+Open the sandboxd PR directly and use GitHub CI for formatting, vet, unit tests, and the full Runtime E2E matrix. Check the results before merging. AKernel CI runs standalone E2E on the PR that updates the sandboxd submodule. Do not repeat either full suite locally or on a test host for routine gVisor pin updates. Use targeted tests when investigating a failure or verifying behavior outside CI coverage.
 
 The default AKernel Firecracker release is a checksum-pinned runtime bundle from `akernel-dev/firecracker` that packages its fork-built VMM. The independent PVM bundle also packages its fork-built VMM. Both bundles include the tested guest kernel, resolved configuration, licenses, checksums, and provenance. Build and test an expiring candidate with sandboxd and AKernel, then promote those exact bytes without rebuilding them. Only after promotion should this repository update the bundle release, URL, and SHA-256 pin. The sandboxd-built `firecracker-agent` initrd deliberately remains outside that bundle so its guest protocol always matches the consuming sandboxd revision.
 
@@ -61,7 +59,7 @@ The opt-in `firecracker-pvm` profile uses paired OOT `kvm.ko`/`kvm-pvm.ko` modul
 
 PVM runtime changes target `inclusionAI/sandboxd:main`; the AKernel consumer targets `inclusionAI/AKernel:develop`. Fork feature branches provide isolated qualification before upstream review. The AKernel host profile owns the OSPKE-fixed OOT source pin; a guest update does not replace that fix. The companion Firecracker fork pins a strict-TSC guest candidate; the default release manifest still selects ordinary KVM, while existing PVM bundles built from older guest source remain limited to the same-host/L1-boot restore boundary. Keep backend/frequency/software-digest and kernel-argument gates when qualifying that candidate. The independent PVM descriptor `third_party/firecracker-pvm.json` supports either a locked Actions candidate or its promoted public release, without changing ordinary KVM pins. Release downloads retain the same archive/provenance checks and need no token or live Actions artifact. Only switch to the published release URL after exact-byte qualification and promotion. The independent `pvm-e2e.yml` workflow uses a maintainer dispatch and an unprivileged allowed-ref resolver before assigning an ephemeral L1 runner. Its caller selects AKernel's single versioned `deploy/pvm/host-profile.json`; the L1 marker is an ownership proof, not the authority for source/target pins. Require the checksum-bound module build receipt and complete pair before loading modules; cleanup may use the explicit boundary-only mode. The workflow runs the locked PVM bundle; the ordinary hardware-KVM matrix remains unchanged. The L1 owner marker, bounded resources, private Docker socket and actual PVM MSR/TSC probes are mandatory; never install the OOT pair on a physical runner. See `test/e2e/README.md` for the runner contract. DEBUGCTL remains an optional module-source patch.
 
-Run the complete runtime compatibility suite on a nested-KVM host with:
+For optional manual reproduction of the complete runtime compatibility suite on a nested-KVM host, use the following command.
 
 ```sh
 make e2e-runtime-suite
