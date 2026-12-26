@@ -136,6 +136,7 @@ func createSentryChild(statePath string, args []string) (int, error) {
 		return 0, err
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Env = runscCommandEnv(os.Environ())
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
 	if err := cmd.Run(); err != nil {

@@ -16,12 +16,16 @@ package runsc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	runtimeapi "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
@@ -108,6 +112,15 @@ func TestNewRunscHandlerRejectsMissingFilestore(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "sandboxd", "root")
 	_, err := NewHandler(config.Config{RootDir: rootDir}, "/usr/local/bin/runsc", nil)
 	assert.ErrorContains(t, err, "plugin.runtime.filestore_dir")
+}
+
+func TestNewRunscHandlerRejectsInvalidProtocolEnv(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "v99")
+	rootDir := filepath.Join(t.TempDir(), "sandboxd", "root")
+	cfg := config.Config{RootDir: rootDir}
+	cfg.RuntimeConfig.FilestoreDir = filepath.Join(t.TempDir(), "filestore")
+	_, err := NewHandler(cfg, "/usr/local/bin/runsc", nil)
+	assert.ErrorContains(t, err, "invalid runsc protocol profile")
 }
 
 func TestRunscHandlerDoesNotPrepareNVProxyRootfsForGenericSpecUpdates(t *testing.T) {
@@ -298,4 +311,200 @@ func TestManagedHostsCheckpointDependencies(t *testing.T) {
 	assert.ErrorContains(t, rejected.Restore(ctx, badRestore), "SHA-256 mismatch")
 	_, err = os.Lstat(filepath.Join(rejectedBundle, runtimecore.RootfsSeedName))
 	assert.ErrorIs(t, err, os.ErrNotExist, "failed restore must not leave seed artifacts")
+}
+
+func TestHandlerCheckpointWritesRuntimeManifest(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "")
+	baseDir := t.TempDir()
+	bundleRoot := filepath.Join(baseDir, "containers")
+	bundleDir := filepath.Join(bundleRoot, "sbox-manifest")
+	assert.NoError(t, os.MkdirAll(bundleDir, 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte(`{}`), 0644))
+
+	binary := filepath.Join(baseDir, "runsc")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'runsc version release-20261222.0-akernel.1\nspec: 1.1.0-rc.1\n'
+  exit 0
+fi
+dir=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--image-path" ]; then
+    dir="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+mkdir -p "$dir"
+printf 'checkpoint-bytes' > "$dir/checkpoint.img"
+`
+	assert.NoError(t, os.WriteFile(binary, []byte(script), 0755))
+
+	checkpointDir := filepath.Join(baseDir, "checkpoint")
+	handler := &Handler{
+		runsc:       NewClient(binary, filepath.Join(baseDir, "runsc-root")),
+		sandboxRoot: bundleRoot,
+	}
+	assert.NoError(t, handler.Checkpoint(context.Background(), runtimecore.CheckpointConfig{
+		ID:        "sbox-manifest",
+		Directory: checkpointDir,
+	}))
+
+	manifestPath := filepath.Join(checkpointDir, runtimeManifestFileName)
+	info, err := os.Stat(manifestPath)
+	assert.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	data, err := os.ReadFile(manifestPath)
+	assert.NoError(t, err)
+
+	var raw map[string]any
+	assert.NoError(t, json.Unmarshal(data, &raw))
+	_, hasVersionID := raw["version_id"]
+	_, hasArchiveSHA512 := raw["archive_sha512"]
+	assert.False(t, hasVersionID, "version_id must be omitted when .gvisor-version is absent")
+	assert.False(t, hasArchiveSHA512, "archive_sha512 must be omitted when .gvisor-archive-sha512 is absent")
+
+	var manifest runtimeManifest
+	assert.NoError(t, json.Unmarshal(data, &manifest))
+	assert.Equal(t, 1, manifest.SchemaVersion)
+	assert.Equal(t, "runsc", manifest.Runtime)
+	assert.Empty(t, manifest.VersionID)
+	assert.Equal(t, "release-20261222.0-akernel.1", manifest.RunscVersion)
+	assert.Equal(t, testFileSHA256(t, binary), manifest.RunscSHA256)
+	assert.Empty(t, manifest.ArchiveSHA512)
+	assert.Equal(t, ProtocolV3, manifest.ProtocolProfile)
+	assert.Equal(t, runtime.GOARCH, manifest.Arch)
+	_, parseErr := time.Parse(time.RFC3339, manifest.CreatedAt)
+	assert.NoError(t, parseErr)
+}
+
+func TestHandlerCheckpointWritesRelease11IdentityContract(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "")
+	baseDir := t.TempDir()
+	bundleRoot := filepath.Join(baseDir, "containers")
+	bundleDir := filepath.Join(bundleRoot, "sbox-manifest-11")
+	assert.NoError(t, os.MkdirAll(bundleDir, 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte(`{}`), 0644))
+
+	binDir := filepath.Join(baseDir, "gvisor-11")
+	assert.NoError(t, os.MkdirAll(binDir, 0755))
+	binary := filepath.Join(binDir, "runsc")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'runsc version release-20261012.0-akernel.10-1-ga850a1b65ee4\nspec: 1.1.0-rc.1\n'
+  exit 0
+fi
+dir=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--image-path" ]; then
+    dir="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+mkdir -p "$dir"
+printf 'checkpoint-bytes' > "$dir/checkpoint.img"
+`
+	assert.NoError(t, os.WriteFile(binary, []byte(script), 0755))
+	archiveDigestUpper := strings.Repeat("E1", 64)
+	assert.NoError(t, os.WriteFile(filepath.Join(binDir, gvisorVersionFileName), []byte("release-20261012.0-akernel.11\n"), 0644))
+	assert.NoError(t, os.WriteFile(filepath.Join(binDir, gvisorArchiveSHA512FileName), []byte(archiveDigestUpper+"\n"), 0644))
+
+	checkpointDir := filepath.Join(baseDir, "checkpoint")
+	handler := &Handler{
+		runsc:       NewClient(binary, filepath.Join(baseDir, "runsc-root")),
+		sandboxRoot: bundleRoot,
+	}
+	assert.NoError(t, handler.Checkpoint(context.Background(), runtimecore.CheckpointConfig{
+		ID:        "sbox-manifest-11",
+		Directory: checkpointDir,
+	}))
+
+	data, err := os.ReadFile(filepath.Join(checkpointDir, runtimeManifestFileName))
+	assert.NoError(t, err)
+	var manifest runtimeManifest
+	assert.NoError(t, json.Unmarshal(data, &manifest))
+	assert.Equal(t, 1, manifest.SchemaVersion)
+	assert.Equal(t, "runsc", manifest.Runtime)
+	assert.Equal(t, "release-20261012.0-akernel.11", manifest.VersionID)
+	assert.Equal(t, "release-20261012.0-akernel.10-1-ga850a1b65ee4", manifest.RunscVersion)
+	assert.Equal(t, testFileSHA256(t, binary), manifest.RunscSHA256)
+	assert.Equal(t, strings.ToLower(archiveDigestUpper), manifest.ArchiveSHA512)
+	assert.Equal(t, ProtocolV1, manifest.ProtocolProfile)
+	assert.Equal(t, runtime.GOARCH, manifest.Arch)
+	_, parseErr := time.Parse(time.RFC3339, manifest.CreatedAt)
+	assert.NoError(t, parseErr)
+}
+
+func TestWriteRuntimeManifestUsesExplicitClient(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "")
+	baseDir := t.TempDir()
+
+	dirA := filepath.Join(baseDir, "bin-a")
+	dirB := filepath.Join(baseDir, "bin-b")
+	assert.NoError(t, os.MkdirAll(dirA, 0755))
+	assert.NoError(t, os.MkdirAll(dirB, 0755))
+
+	binA := filepath.Join(dirA, "runsc")
+	binB := filepath.Join(dirB, "runsc")
+	assert.NoError(t, os.WriteFile(binA, []byte("#!/bin/sh\nprintf 'runsc version release-20261012.0-akernel.10-1-ga850a1b65ee4\\n'\n"), 0755))
+	assert.NoError(t, os.WriteFile(binB, []byte("#!/bin/sh\nprintf 'runsc version release-20261222.0-akernel.1\\n'\n"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(dirA, gvisorVersionFileName), []byte("release-20261012.0-akernel.11\n"), 0644))
+	assert.NoError(t, os.WriteFile(filepath.Join(dirB, gvisorVersionFileName), []byte("release-20261222.0-akernel.1\n"), 0644))
+	digestB := strings.Repeat("7f", 64)
+	assert.NoError(t, os.WriteFile(filepath.Join(dirB, gvisorArchiveSHA512FileName), []byte(digestB+"\n"), 0644))
+
+	clientA := NewClient(binA, filepath.Join(baseDir, "root-a"))
+	clientB := NewClient(binB, filepath.Join(baseDir, "root-b"))
+	handler := &Handler{
+		runsc:       clientA,
+		sandboxRoot: filepath.Join(baseDir, "containers"),
+	}
+
+	checkpointDir := filepath.Join(baseDir, "checkpoint")
+	assert.NoError(t, os.MkdirAll(checkpointDir, 0700))
+	assert.NoError(t, handler.writeRuntimeManifest(context.Background(), clientB, checkpointDir))
+
+	data, err := os.ReadFile(filepath.Join(checkpointDir, runtimeManifestFileName))
+	assert.NoError(t, err)
+	var manifest runtimeManifest
+	assert.NoError(t, json.Unmarshal(data, &manifest))
+	assert.Equal(t, "release-20261222.0-akernel.1", manifest.VersionID)
+	assert.Equal(t, "release-20261222.0-akernel.1", manifest.RunscVersion)
+	assert.Equal(t, testFileSHA256(t, binB), manifest.RunscSHA256)
+	assert.Equal(t, digestB, manifest.ArchiveSHA512)
+	assert.Equal(t, ProtocolV3, manifest.ProtocolProfile)
+}
+
+func TestHandlerCheckpointManifestWriteFailurePreservesCheckpoint(t *testing.T) {
+	baseDir := t.TempDir()
+	bundleRoot := filepath.Join(baseDir, "containers")
+	bundleDir := filepath.Join(bundleRoot, "sbox-manifest-err")
+	assert.NoError(t, os.MkdirAll(bundleDir, 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte(`{}`), 0644))
+
+	checkpointDir := filepath.Join(baseDir, "checkpoint")
+	assert.NoError(t, os.MkdirAll(filepath.Join(checkpointDir, runtimeManifestFileName, "blocker"), 0755))
+	imagePath := filepath.Join(checkpointDir, checkpointImageName)
+	assert.NoError(t, os.WriteFile(imagePath, []byte("saved-checkpoint"), 0600))
+
+	handler := &Handler{
+		runsc:       successfulRunscClient{},
+		sandboxRoot: bundleRoot,
+	}
+	err := handler.Checkpoint(context.Background(), runtimecore.CheckpointConfig{
+		ID:        "sbox-manifest-err",
+		Directory: checkpointDir,
+	})
+	assert.NoError(t, err)
+
+	// Existing checkpoint artifact must remain intact and no temp file left behind.
+	img, readErr := os.ReadFile(imagePath)
+	assert.NoError(t, readErr)
+	assert.Equal(t, "saved-checkpoint", string(img))
+	matches, globErr := filepath.Glob(filepath.Join(checkpointDir, "."+runtimeManifestFileName+".tmp-*"))
+	assert.NoError(t, globErr)
+	assert.Empty(t, matches)
 }

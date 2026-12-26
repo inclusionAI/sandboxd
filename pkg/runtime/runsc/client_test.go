@@ -541,3 +541,116 @@ func TestListDeadlineWithInheritedOutputPipe(t *testing.T) {
 		t.Fatalf("ListJSON blocked on inherited pipe for %s", elapsed)
 	}
 }
+
+func TestMarkStateRunningPreservesUint64Precision(t *testing.T) {
+	root := t.TempDir()
+	id := "sandbox-u64"
+	client := NewClient("/usr/local/bin/runsc", root)
+	statePath := client.stateFilePath(id)
+	const (
+		pidIdentity      = "18446744073709551615"
+		goferPidIdentity = "9007199254740993"
+	)
+	initial := `{"id":"sandbox-u64","status":"created","goferPidIdentity":` + goferPidIdentity + `,"sandbox":{"controlSocketPath":"/tmp/runsc.sock","pid":1234,"pidIdentity":` + pidIdentity + `}}`
+	if err := os.WriteFile(statePath, []byte(initial), 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.markStateRunning(id); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Status           string `json:"status"`
+		GoferPidIdentity uint64 `json:"goferPidIdentity"`
+		Sandbox          struct {
+			PidIdentity uint64 `json:"pidIdentity"`
+		} `json:"sandbox"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Status != "running" {
+		t.Fatalf("status = %q, want running", parsed.Status)
+	}
+	if parsed.GoferPidIdentity != 9007199254740993 {
+		t.Fatalf("goferPidIdentity = %d, want 9007199254740993 (raw: %s)", parsed.GoferPidIdentity, data)
+	}
+	if parsed.Sandbox.PidIdentity != 18446744073709551615 {
+		t.Fatalf("sandbox.pidIdentity = %d, want 18446744073709551615 (raw: %s)", parsed.Sandbox.PidIdentity, data)
+	}
+}
+
+func TestClientCommandsStripSidecarBinariesDirEnv(t *testing.T) {
+	dir := t.TempDir()
+	envLog := filepath.Join(dir, "env.log")
+	binary := filepath.Join(dir, "runsc")
+	script := `#!/bin/sh
+env >> "$RUNSC_TEST_ENV_LOG"
+printf '%s\n' '---' >> "$RUNSC_TEST_ENV_LOG"
+for arg do
+  if [ "$arg" = "list" ]; then
+    printf '[]\n'
+  fi
+done
+`
+	if err := os.WriteFile(binary, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RUNSC_TEST_ENV_LOG", envLog)
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "/stale/sidecars")
+
+	root := filepath.Join(dir, "root")
+	client := NewClientWithOptions(binary, root, Options{
+		FilestoreDir: filepath.Join(dir, "filestore"),
+	})
+	if err := client.Create(context.Background(), StartArgs{
+		ID:         "sbox-env",
+		BundleDir:  filepath.Join(dir, "bundle"),
+		UserStdout: filepath.Join(dir, "stdout"),
+		UserStderr: filepath.Join(dir, "stderr"),
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := client.Checkpoint(context.Background(), "sbox-env", filepath.Join(dir, "ckpt"), false, false); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if _, err := client.ListJSON(context.Background()); err != nil {
+		t.Fatalf("ListJSON: %v", err)
+	}
+	if err := client.Delete(context.Background(), "sbox-env", true); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	logged, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(logged), "---\n"); got != 4 {
+		t.Fatalf("expected 4 runsc invocations, got %d", got)
+	}
+	if strings.Contains(string(logged), gvisorSidecarBinariesDirEnvPrefix) {
+		t.Fatalf("runsc command inherited GVISOR_SIDECAR_BINARIES_DIR: %s", logged)
+	}
+}
+
+func TestAbsoluteRunscPathFlagIncludesForwardCompatFlags(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"--boot-times-log", "--passt-binary", "--network-proxy-path"} {
+		got, err := absoluteRunscPathFlag(flag, "relative/target")
+		if err != nil {
+			t.Fatalf("absoluteRunscPathFlag(%s): %v", flag, err)
+		}
+		want := filepath.Join(cwd, "relative/target")
+		if got != want {
+			t.Fatalf("absoluteRunscPathFlag(%s) = %q, want %q", flag, got, want)
+		}
+	}
+}
