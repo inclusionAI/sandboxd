@@ -18,8 +18,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -501,8 +504,8 @@ func newMockDaemon(tmpDir string) *mockDaemon {
 	mock := &mockDaemon{Daemon: d}
 
 	// Set up the isAliveFunc to use the mock's function
-	d.isAliveFunc = func() bool {
-		return mock.IsAlive()
+	d.isAliveFunc = func() (bool, error) {
+		return mock.IsAlive(), nil
 	}
 
 	return mock
@@ -821,6 +824,58 @@ func TestDaemon_Mount_RemountDeadProcess(t *testing.T) {
 	}
 }
 
+func TestNydusReplacementWaitsForSandboxRegistration(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	var alive atomic.Bool
+	alive.Store(true)
+	d.isAliveFunc = func() (bool, error) { return alive.Load(), nil }
+	mgr := &manager{daemons: map[string]*Daemon{d.meta.ID: d}}
+	d.beforeRemount = mgr.notifyNydusMountLoss
+	calls := 0
+	mgr.SetNydusMountLossHandler(func(_ context.Context, path string) error {
+		if path != d.MountPoint() {
+			t.Errorf("got mount path %q, want %q", path, d.MountPoint())
+		}
+		calls++
+		return nil
+	})
+
+	release, err := mgr.AcquireNydusRoot(t.Context(), d.MountPoint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { release() }()
+	healthyCtx, cancelHealthy := context.WithTimeout(t.Context(), time.Second)
+	err = d.MountContext(healthyCtx)
+	cancelHealthy()
+	if err != nil {
+		t.Fatalf("healthy mount reuse must share the Start read lease: %v", err)
+	}
+	alive.Store(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	err = d.MountContext(ctx)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) || calls != 0 {
+		t.Fatalf("mount replaced while a Start held the root: error=%v callbacks=%d", err, calls)
+	}
+	release()
+	release = func() {}
+
+	_, err = mgr.AcquireNydusRoot(t.Context(), d.MountPoint())
+	if err == nil || calls != 1 || d.getState() != DaemonStateStopped {
+		t.Fatalf("cached Start did not stop its old users before replacement: error=%v callbacks=%d state=%v",
+			err, calls, d.getState())
+	}
+	if err := d.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("explicit unmount invoked the failure callback: %d", calls)
+	}
+}
+
 func TestDaemon_Mount_ConcurrentCalls(t *testing.T) {
 	tmpDir := t.TempDir()
 	mock := newMockDaemon(tmpDir)
@@ -1051,5 +1106,429 @@ func TestDaemon_CompareAndSwapState(t *testing.T) {
 	}
 	if mock.getState() != DaemonStateMounting {
 		t.Errorf("State = %v, want %v (should be unchanged)", mock.getState(), DaemonStateMounting)
+	}
+}
+
+func TestNydusProbeFailureKeepsWatcherAndMount(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	var alive, failProbe atomic.Bool
+	alive.Store(true)
+	fault := make(chan struct{}, 1)
+	d.isAliveFunc = func() (bool, error) {
+		if failProbe.Swap(false) {
+			fault <- struct{}{}
+			return false, syscall.EMFILE
+		}
+		return alive.Load(), nil
+	}
+	var losses atomic.Int32
+	lost := make(chan struct{}, 1)
+	d.beforeRemount = func(context.Context, string) error {
+		losses.Add(1)
+		lost <- struct{}{}
+		return nil
+	}
+	mgr := &manager{daemons: map[string]*Daemon{d.meta.ID: d}}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// Exercise the same fast path as a Start on a cached image.
+	failProbe.Store(true)
+	release, err := mgr.AcquireNydusRoot(ctx, d.MountPoint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	<-fault
+	if n := losses.Load(); n != 0 {
+		t.Fatalf("acquisition notified %d losses while the daemon was alive", n)
+	}
+
+	d.ensureWatch()
+	stopped := d.stopChan
+	t.Cleanup(func() {
+		d.userStopped.Store(true)
+		alive.Store(false)
+		d.kickStop.Close()
+		<-stopped
+	})
+	failProbe.Store(true)
+	select {
+	case <-fault:
+	case <-ctx.Done():
+		t.Fatal("watcher did not reach the injected probe failure")
+	}
+	// While the watcher continues after the inconclusive tick, a later
+	// confirmed exit must still initiate exactly one replacement.
+	alive.Store(false)
+	select {
+	case <-lost:
+	case <-ctx.Done():
+		t.Fatal("watcher did not notify after the daemon exited")
+	}
+	if err := d.MountContext(ctx); err == nil {
+		t.Fatal("mock replacement unexpectedly mounted")
+	}
+	if n := losses.Load(); n != 1 {
+		t.Fatalf("got %d mount-loss callbacks, want 1", n)
+	}
+}
+
+func TestNydusRootWithSymlinkedDaemon(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	d.isAliveFunc = nil
+	d.binPath = filepath.Join(t.TempDir(), "distill-fs")
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(shell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionOne := filepath.Join(filepath.Dir(d.binPath), "distill-fs-v1")
+	if err := os.WriteFile(versionOne, binary, 0755); err != nil {
+		t.Fatal(err)
+	}
+	pointAt := func(target string) {
+		t.Helper()
+		next := d.binPath + ".next"
+		if err := os.Symlink(target, next); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(next, d.binPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pointAt(versionOne)
+	child := exec.Command(d.binPath, "-c", "read -r unused", "mount",
+		"--pid-file", d.meta.PidFilePath, "--mountpoint", d.meta.MountPoint)
+	input, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var stopped <-chan struct{}
+	var kick *Stopper
+	t.Cleanup(func() {
+		d.userStopped.Store(true)
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		if stopped != nil {
+			kick.Close()
+			<-stopped
+			_ = d.Unmount()
+		}
+	})
+	if err := os.WriteFile(d.meta.PidFilePath, []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var losses atomic.Int32
+	lost := make(chan struct{}, 2)
+	d.beforeRemount = func(context.Context, string) error {
+		losses.Add(1)
+		lost <- struct{}{}
+		return nil
+	}
+	mgr := &manager{daemons: map[string]*Daemon{d.meta.ID: d}}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	acquireLive := func() {
+		t.Helper()
+		release, err := mgr.AcquireNydusRoot(ctx, d.MountPoint())
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if n := losses.Load(); n != 0 {
+			t.Fatalf("live symlinked daemon produced %d notifications", n)
+		}
+	}
+	acquireLive()
+	renamed := versionOne + "-renamed"
+	if err := os.Rename(versionOne, renamed); err != nil {
+		t.Fatal(err)
+	}
+	pointAt(renamed)
+	acquireLive()
+	versionTwo := filepath.Join(filepath.Dir(d.binPath), "distill-fs-v2")
+	if err := os.WriteFile(versionTwo, binary, 0755); err != nil {
+		t.Fatal(err)
+	}
+	pointAt(versionTwo)
+	acquireLive()
+
+	// After a service restart, the launch arguments corroborate the PID
+	// despite the upgraded binary. A PID belonging to a different mount
+	// must not prevent remount.
+	d.process.Store(nil)
+	mount := d.meta.MountPoint
+	d.meta.MountPoint = mount + "-elsewhere"
+	if alive, err := d.probeAlive(); alive || err != nil {
+		t.Fatalf("PID for a different mount returned alive=%t, err=%v", alive, err)
+	}
+	d.meta.MountPoint = mount
+	acquireLive()
+	d.ensureWatch()
+	stopped, kick = d.stopChan, d.kickStop
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	select {
+	case <-lost:
+	case <-ctx.Done():
+		t.Fatal("watcher missed the real daemon exit")
+	}
+	if n := losses.Load(); n != 1 {
+		t.Fatalf("got %d notifications, want 1", n)
+	}
+}
+
+func TestNydusReplacementWaitsForStopCheckpoint(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	d.isAliveFunc = func() (bool, error) { return false, nil }
+	var calls atomic.Int32
+	retried := make(chan struct{}, 1)
+	d.beforeRemount = func(context.Context, string) error {
+		if calls.Add(1) == 1 {
+			return syscall.EIO
+		}
+		retried <- struct{}{}
+		return nil
+	}
+	t.Cleanup(func() { _ = d.Unmount() })
+
+	if err := d.MountContext(t.Context()); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("mount returned %v after checkpoint failure", err)
+	}
+	if d.getState() != DaemonStateRunning || !d.watcherActive.Load() {
+		t.Fatal("checkpoint failure must leave the original mount tracked with a watcher")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	select {
+	case <-retried:
+	case <-ctx.Done():
+		t.Fatal("watcher did not retry the failed checkpoint")
+	}
+}
+
+func TestNydusPIDOfAnotherMountIsNeverSignaled(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	d.isAliveFunc = nil
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.binPath, err = filepath.EvalSymlinks(shell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(pidFile, mount string) *exec.Cmd {
+		t.Helper()
+		child := exec.Command(d.binPath, "-c", "read -r unused", "mount",
+			"--pid-file", pidFile, "--mountpoint", mount)
+		input, err := child.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = input.Close()
+			_ = child.Process.Kill()
+			_ = child.Wait()
+		})
+		return child
+	}
+	writePID := func(child *exec.Cmd) {
+		t.Helper()
+		if err := os.WriteFile(d.meta.PidFilePath, []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	owner := start(d.meta.PidFilePath, d.meta.MountPoint)
+	writePID(owner)
+	if alive, err := d.probeAlive(); !alive || err != nil {
+		t.Fatalf("probe failed to verify the owner: alive=%t, err=%v", alive, err)
+	}
+	if err := owner.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = owner.Wait()
+
+	other := start(d.meta.PidFilePath+"-other", d.meta.MountPoint+"-other")
+	writePID(other)
+	// Replay the original identity at the now-reused numeric PID without
+	// changing the host PID allocator or targeting any process outside the test.
+	reused := *d.process.Load()
+	reused.pid = other.Process.Pid
+	d.process.Store(&reused)
+	check := func(phase string) {
+		t.Helper()
+		if alive, err := d.probeAlive(); alive || err != nil {
+			t.Fatalf("%s probe accepted another mount: alive=%t, err=%v", phase, alive, err)
+		}
+		if err := d.Unmount(); err != nil {
+			t.Fatal(err)
+		}
+		if start, err := readDaemonStartTime(filepath.Join("/proc", strconv.Itoa(other.Process.Pid))); start == "" || err != nil {
+			t.Fatalf("another mount's child did not survive %s cleanup: start=%q err=%v", phase, start, err)
+		}
+	}
+	check("warm")
+
+	// Sandboxd restart drops the old in-memory identity.
+	writePID(other)
+	d.setState(DaemonStateRunning)
+	check("cold")
+}
+
+func TestNydusMountRetryWaitsForVerifiedDaemonShutdown(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.isAliveFunc = nil
+	if err := os.WriteFile(d.meta.PidFilePath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Unmount(); err == nil || d.getState() != DaemonStateUnmounting {
+		t.Fatalf("unverified daemon cleanup returned %v with state %v", err, d.getState())
+	}
+	if err := d.MountContext(t.Context()); err == nil || d.getState() != DaemonStateUnmounting {
+		t.Fatalf("mount retry bypassed pending cleanup: err=%v state=%v", err, d.getState())
+	}
+	if err := os.Remove(d.meta.PidFilePath); err != nil {
+		t.Fatalf("cleanup should retain the unverifiable PID file: %v", err)
+	}
+	if err := d.Unmount(); err != nil || d.getState() != DaemonStateStopped {
+		t.Fatalf("cleanup did not resume once no daemon remained: err=%v state=%v", err, d.getState())
+	}
+}
+
+func TestNydusShutdownWaitsForOwnedProcessDespiteProbeFailure(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	// A watcher unable to read /proc must not acknowledge exit.
+	d.isAliveFunc = func() (bool, error) { return false, syscall.EMFILE }
+	child := exec.Command("sh", "-c", "trap '' TERM; printf ready; read -r unused", "mount",
+		"--pid-file", d.meta.PidFilePath, "--mountpoint", d.meta.MountPoint)
+	input, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = input.Close()
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	ready := make([]byte, 5)
+	if _, err := io.ReadFull(output, ready); err != nil || string(ready) != "ready" {
+		t.Fatalf("daemon did not start: %q, %v", ready, err)
+	}
+	if err := os.WriteFile(d.meta.PidFilePath, []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := d.openNydusDaemon()
+	if err != nil || fd < 0 {
+		t.Fatalf("failed to bind the owned daemon: fd=%d, err=%v", fd, err)
+	}
+	defer unix.Close(fd)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if exited, err := waitNydusProcess(ctx, fd, time.Second); exited || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled wait returned exited=%t, err=%v", exited, err)
+	}
+	d.ensureWatch()
+	oldTimeout := daemonUnmountTimeout
+	daemonUnmountTimeout = 100 * time.Millisecond
+	defer func() { daemonUnmountTimeout = oldTimeout }()
+	if err := d.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if start, err := readDaemonStartTime(filepath.Join("/proc", strconv.Itoa(child.Process.Pid))); start != "" || err != nil {
+		t.Fatalf("unmount returned before the owned daemon exited: start=%q err=%v", start, err)
+	}
+}
+
+func TestNydusFailedShutdownPreflightLeavesRemountEnabled(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	if err := os.WriteFile(d.meta.PidFilePath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Unmount(); err == nil {
+		t.Fatal("unmount accepted an unverifiable PID")
+	}
+	if !d.shouldRemount() {
+		t.Fatal("the preflight failure disabled recovery for the live mount")
+	}
+}
+
+func TestGCContinuesOnlyUnreferencedNydusShutdown(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	d.referenced.Store(true)
+	if err := os.WriteFile(d.meta.PidFilePath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Unmount(); err == nil {
+		t.Fatal("unmount accepted an unverifiable PID")
+	}
+	if err := os.WriteFile(d.meta.PidFilePath, []byte("1073741824"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &manager{daemons: map[string]*Daemon{d.meta.ID: d}, maintenanceCtx: t.Context()}
+	mgr.gcDaemons()
+	if d.getState() != DaemonStateRunning {
+		t.Fatal("GC changed a referenced mount")
+	}
+	d.referenced.Store(false)
+	mgr.gcDaemons()
+	if d.getState() != DaemonStateStopped {
+		t.Fatal("GC did not finish the failed shutdown")
+	}
+}
+
+func TestNydusReacquireCancelsUnreferencedShutdown(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	d.shutdownPending.Store(true)
+	d.isAliveFunc = func() (bool, error) { return true, nil }
+
+	release, err := d.acquireReadyRoot(t.Context())
+	if err != nil || release == nil {
+		t.Fatalf("reacquire failed: %v", err)
+	}
+	release()
+	mgr := &manager{daemons: map[string]*Daemon{d.meta.ID: d}, maintenanceCtx: t.Context()}
+	mgr.gcDaemons()
+	if d.shutdownPending.Load() || d.getState() != DaemonStateRunning {
+		t.Fatal("reacquired mount retained its failed shutdown")
 	}
 }

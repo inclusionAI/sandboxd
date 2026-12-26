@@ -57,4 +57,6 @@ type Exit struct {
 	Source   ExitSource
 	ExitedAt time.Time
 	ExitCode int
+	// Set by runtimes that can distinguish exit(137) from SIGKILL.
+	ProcessExitedNormally bool
 }

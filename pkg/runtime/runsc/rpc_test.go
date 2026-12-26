@@ -156,19 +156,29 @@ func TestWaitSubmittedBeforeMonitorHandoff(t *testing.T) {
 	c := NewClient("/bin/true", t.TempDir())
 	// A fresh connection to this pathname cannot recover the exit status.
 	writeWaitTestState(t, c, id, filepath.Join(c.RootDir, "closed.sock"))
-	for _, code := range []int{0, 42, 137} {
+	handler := &Handler{runsc: c}
+	for _, tc := range []struct {
+		raw    uint32
+		code   int
+		normal bool
+	}{
+		{raw: 0, normal: true},
+		{raw: 42 << 8, code: 42, normal: true},
+		{raw: 137 << 8, code: 137, normal: true},
+		{raw: uint32(unix.SIGKILL), code: 137},
+	} {
 		conn, peer := waitSocketPair(t)
 		if err := c.finishStart(id, conn); err != nil {
 			t.Fatal(err)
 		}
 		readWaitRequest(t, peer, id)
-		if err := json.NewEncoder(peer).Encode(callResult{Success: true, Result: code << 8}); err != nil {
+		if err := json.NewEncoder(peer).Encode(callResult{Success: true, Result: tc.raw}); err != nil {
 			t.Fatal(err)
 		}
 		peer.Close() // the sentry has exited by the time the monitor starts
-		got, err := c.Wait(t.Context(), id)
-		if err != nil || got != code {
-			t.Fatalf("Wait = %d, %v; want %d", got, err, code)
+		got, err := handler.Wait(t.Context(), id)
+		if err != nil || got.ExitCode != tc.code || got.ProcessExitedNormally != tc.normal {
+			t.Fatalf("Wait(%#x) = %+v, %v; want code %d and normal exit %t", tc.raw, got, err, tc.code, tc.normal)
 		}
 	}
 }
@@ -315,5 +325,87 @@ func TestRunscRequiresTerminalWaitStatus(t *testing.T) {
 	status := uint32(unix.SIGTERM)
 	if code, err := decodeWaitStatus(&status); err != nil || code != 143 {
 		t.Fatalf("signal exit = %d, %v", code, err)
+	}
+}
+
+func TestMountLossSignalUsesExactRunscState(t *testing.T) {
+	const id = "sbox-job"
+	c := NewClient("/bin/false", t.TempDir())
+	dir, err := os.MkdirTemp("/tmp", "sbox-rpc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "control.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	writeState := func(containerID, path string) {
+		t.Helper()
+		var state containerState
+		state.ID = containerID
+		state.Sandbox.ID = containerID
+		state.Sandbox.ControlSocketPath = path
+		data, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(c.stateFilePath(containerID), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeState(id, socket)
+	// This state must never be selected, whether the exact state exists or
+	// has already been removed by Delete.
+	writeState(id+"-2", filepath.Join(dir, "other.sock"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		issued, err := c.killForMountLoss(ctx, id)
+		if err == nil && !issued {
+			err = errors.New("signal was not acknowledged")
+		}
+		done <- err
+	}()
+	if err := listener.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := peer.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Method string
+		Arg    struct {
+			CID   string
+			Signo int32
+			Mode  int
+		}
+	}
+	if err := json.NewDecoder(peer).Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Method != contMgrSignal || req.Arg.CID != id || req.Arg.Signo != int32(unix.SIGKILL) || req.Arg.Mode != 1 {
+		t.Fatalf("unexpected signal request: %+v", req)
+	}
+	if err := json.NewEncoder(peer).Encode(callResult{Success: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(c.stateFilePath(id)); err != nil {
+		t.Fatal(err)
+	}
+	if issued, err := c.killForMountLoss(ctx, id); err != nil || issued {
+		t.Fatalf("signal with only the longer ID present: issued=%t, err=%v", issued, err)
 	}
 }

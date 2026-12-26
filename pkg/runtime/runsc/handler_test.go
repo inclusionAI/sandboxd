@@ -28,6 +28,7 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
 )
 
 func TestNewRunscHandlerUsesSharedLogFile(t *testing.T) {
@@ -209,7 +210,12 @@ func (successfulRunscClient) Checkpoint(context.Context, string, string, bool, b
 func (successfulRunscClient) Restore(context.Context, StartArgs, string) error {
 	return nil
 }
-func (successfulRunscClient) Wait(context.Context, string) (int, error)  { return 0, nil }
+func (successfulRunscClient) waitStatus(context.Context, string) (unix.WaitStatus, error) {
+	return 0, nil
+}
+func (successfulRunscClient) killForMountLoss(context.Context, string) (bool, error) {
+	return true, nil
+}
 func (successfulRunscClient) Delete(context.Context, string, bool) error { return nil }
 func (successfulRunscClient) ListJSON(context.Context) ([]byte, error)   { return []byte("[]"), nil }
 

@@ -70,13 +70,27 @@ type rpcClient struct {
 }
 
 func connectRPC(path string) (*rpcClient, error) {
-	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	return dialRPC(path, false)
+}
+
+func dialRPC(path string, nonblockingConnect bool) (*rpcClient, error) {
+	flags := unix.SOCK_STREAM | unix.SOCK_CLOEXEC
+	if nonblockingConnect {
+		flags |= unix.SOCK_NONBLOCK
+	}
+	fd, err := unix.Socket(unix.AF_UNIX, flags, 0)
 	if err != nil {
 		return nil, err
 	}
 	if err := unix.Connect(fd, &unix.SockaddrUnix{Name: path}); err != nil {
 		_ = unix.Close(fd)
 		return nil, err
+	}
+	if nonblockingConnect {
+		if err := unix.SetNonblock(fd, false); err != nil {
+			_ = unix.Close(fd)
+			return nil, err
+		}
 	}
 	return &rpcClient{fd: fd}, nil
 }

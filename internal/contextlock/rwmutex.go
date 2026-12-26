@@ -27,7 +27,11 @@ func (m *RWMutex) semaphore() *semaphore.Weighted {
 }
 
 func (m *RWMutex) RLock() {
-	_ = m.semaphore().Acquire(context.Background(), 1)
+	_ = m.RLockContext(context.Background())
+}
+
+func (m *RWMutex) RLockContext(ctx context.Context) error {
+	return m.semaphore().Acquire(ctx, 1)
 }
 
 func (m *RWMutex) TryRLock() bool {

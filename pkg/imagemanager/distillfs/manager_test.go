@@ -94,7 +94,7 @@ func TestReconcileRecoveredDaemonsRetriesUntilOrphanIsClean(t *testing.T) {
 			MountPoint:  filepath.Join(root, "mnt", "orphan"),
 			PidFilePath: filepath.Join(root, "orphan.pid"),
 		},
-		isAliveFunc: func() bool { return alive },
+		isAliveFunc: func() (bool, error) { return alive, nil },
 	}
 	orphan.setState(DaemonStateStopped)
 	live := &Daemon{

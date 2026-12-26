@@ -209,6 +209,7 @@ func (h *sandboxService) startSandboxRuntime(
 	ctx context.Context,
 	runtimeName string,
 	startConfig svc.StartConfig,
+	beforeLaunch func() error,
 ) (err error) {
 	if err := h.validateRestoreTarget(runtimeName, startConfig.ID, startConfig.CheckpointDir); err != nil {
 		return errord.ToGRPC(fmt.Errorf("%v: %w", err, errord.ErrInvalidArgument))
@@ -244,6 +245,7 @@ func (h *sandboxService) startSandboxRuntime(
 		}
 	}
 
+	launch := handler.Start
 	if startConfig.CheckpointDir != "" {
 		checkpointHandler, ok := handler.(svc.CheckpointHandler)
 		if !ok {
@@ -253,18 +255,23 @@ func (h *sandboxService) startSandboxRuntime(
 				runtimeName,
 			)
 		}
+		launch = checkpointHandler.Restore
+	}
+	invoke := func() error {
+		if beforeLaunch != nil {
+			if err := beforeLaunch(); err != nil {
+				return err
+			}
+		}
+		return launch(ctx, startConfig)
+	}
+	if startConfig.CheckpointDir != "" {
 		err = h.withTransientFirecrackerCheckpointMemory(
-			ctx,
-			runtimeName,
-			startConfig.ID,
-			startConfig.CgroupPath,
-			startConfig.Resources,
-			handler,
-			false,
-			func() error { return checkpointHandler.Restore(ctx, startConfig) },
+			ctx, runtimeName, startConfig.ID, startConfig.CgroupPath, startConfig.Resources,
+			handler, false, invoke,
 		)
 	} else {
-		err = handler.Start(ctx, startConfig)
+		err = invoke()
 	}
 	if err != nil {
 		logrus.WithField(trace.ContextKeyTraceId, traceID).Errorf("runtime handler create sandbox failed: %v", err)
@@ -690,6 +697,7 @@ func (h *sandboxService) Run() error {
 	if err := h.startGuestPull(); err != nil {
 		return err
 	}
+	h.imageMod.SetNydusMountLossHandler(h.handleNydusRootLoss)
 	h.recoveryReady.Store(true)
 	// Manager.Start is the blocking event loop. Launch deferred cleanup first.
 	h.startDeferredCleanup()
@@ -700,6 +708,9 @@ func (h *sandboxService) Run() error {
 func (h *sandboxService) Shutdown() {
 	h.ready.Store(false)
 	h.recoveryReady.Store(false)
+	if h.imageMod != nil {
+		h.imageMod.SetNydusMountLossHandler(nil)
+	}
 	if h.stopGuestPull != nil {
 		h.stopGuestPull()
 	}
@@ -1788,6 +1799,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	var preparedFilesystem *preparedFS
 	var preparedResources *preparedStartResources
 	var sandboxFiles *preparedSandboxFiles
+	var releaseNydusRoot func()
 	var filesystemCommitted bool
 	var runtimeStarted bool
 	var xpuRuntimeAttempted bool
@@ -1799,6 +1811,9 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 
 	defer func() {
 		if startSucceeded {
+			if releaseNydusRoot != nil {
+				releaseNydusRoot()
+			}
 			return
 		}
 		var rollbackErr error
@@ -1824,6 +1839,11 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 					logrus.Warnf("rollback runtime for sandbox %s: %v", sandboxID, err)
 				}
 			}
+		}
+		// Retained attempts must be visible before remount snapshots the old
+		// root. Network and filesystem cleanup can run after releasing it.
+		if releaseNydusRoot != nil {
+			releaseNydusRoot()
 		}
 		if rollbackErr != nil {
 			if _, err := h.sandboxManager.Get(sandboxID); err != nil {
@@ -2047,20 +2067,44 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		Stdout:         startReq.Stdout,
 		Stderr:         startReq.Stderr,
 	}
-	if xpuAcquired {
-		// The provider-owned device lease must survive even a failed launch.
-		if err := h.fsMgr.Commit(sandboxID, preparedFilesystem); err != nil {
-			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
+	if h.imageMod != nil && sandbox.HandlesNydusRootLoss(startReq.Runtime) && startReq.GetRootfs().GetType() == runtime.RootfsSrcType_IMAGE {
+		// Pin the Nydus mount from runtime start through EventTypeCreate. A
+		// remount must see every sandbox that could have opened the old
+		// root, including a concurrent Start that has not registered yet.
+		// Filesystem and resource preparation above do not need the lock.
+		release, err := h.imageMod.AcquireNydusRoot(ctx, runtimeRootfs)
+		if err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else {
+				err = errors.Join(errord.ErrUnavailable, err)
+			}
+			return nil, startFailure(ctx, "image mount", err)
 		}
-		filesystemCommitted = true
-		sandboxMetadata.Labels = maps.Clone(annotations)
-		sandboxMetadata.Labels[xpuStartPendingLabel] = "true"
-		if err := h.sandboxManager.PersistMetadata(sandboxID, sandboxMetadata); err != nil {
-			return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
-		}
-		xpuRuntimeAttempted = true
+		releaseNydusRoot = release
 	}
-	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig); err != nil {
+	var beforeLaunch func() error
+	if xpuAcquired {
+		// Persist recovery intent immediately before invoking the runtime.
+		// Admission and cgroup preparation can still fail before that point.
+		beforeLaunch = func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := h.fsMgr.Commit(sandboxID, preparedFilesystem); err != nil {
+				return err
+			}
+			filesystemCommitted = true
+			sandboxMetadata.Labels = maps.Clone(annotations)
+			sandboxMetadata.Labels[xpuStartPendingLabel] = "true"
+			if err := h.sandboxManager.PersistMetadata(sandboxID, sandboxMetadata); err != nil {
+				return err
+			}
+			xpuRuntimeAttempted = true
+			return nil
+		}
+	}
+	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig, beforeLaunch); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
 			Message: fmt.Sprintf("Failed to start: %v", err),
@@ -2149,6 +2193,10 @@ func (h *sandboxService) Wait(ctx context.Context, request *runtime.WaitRequest)
 	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED:
 		reason = "runtime_stopped"
 		resp.Message = "sandbox runtime stopped before reporting the workload exit status"
+		if s.ImageMountLost {
+			reason = "image_mount_lost"
+			resp.Message = "sandbox root image mount was disconnected"
+		}
 	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED:
 		reason = "oom_killed"
 		resp.Message = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"

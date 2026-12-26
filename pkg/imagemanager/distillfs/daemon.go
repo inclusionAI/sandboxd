@@ -32,6 +32,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 
+	"github.com/inclusionAI/sandboxd/internal/contextlock"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imgcgroup"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/registryauth"
@@ -210,7 +211,7 @@ type DaemonInfo struct {
 
 type Daemon struct {
 	chunkDBSize string // Node configuration, also injected when recovering saved daemons.
-	mu          sync.Mutex
+	mu          contextlock.RWMutex
 	ctx         context.Context
 	meta        DaemonMeta
 	binPath     string
@@ -225,7 +226,11 @@ type Daemon struct {
 	cgroupCtrl  *imgcgroup.Controller // Memory cgroup controller (nil = disabled)
 
 	// watcherActive indicates if watcher goroutine is active
-	watcherActive atomic.Bool
+	watcherActive   atomic.Bool
+	referenced      atomic.Bool
+	shutdownPending atomic.Bool
+	// Called under mu before replacing a failed, previously ready Nydus mount.
+	beforeRemount func(context.Context, string) error
 
 	// userStopped indicates the daemon was explicitly unmounted by user/API call.
 	// When set, automatic remount is suppressed.
@@ -235,8 +240,15 @@ type Daemon struct {
 	// GC uses this to detect and clean up orphaned daemon processes.
 	mountFailed atomic.Bool
 
-	// isAliveFunc allows mocking IsAlive() for testing
-	isAliveFunc func() bool
+	// isAliveFunc allows injecting liveness observations in tests
+	isAliveFunc func() (bool, error)
+	lastPID     atomic.Int64
+	process     atomic.Pointer[daemonProcess]
+}
+
+type daemonProcess struct {
+	pid       int
+	startTime string
 }
 
 func (d *Daemon) daemonLogFields() logrus.Fields {
@@ -354,33 +366,171 @@ func (d *Daemon) compareAndSwapState(old, new DaemonState) bool {
 }
 
 func (d *Daemon) getPid() int {
-	info, err := os.ReadFile(d.meta.PidFilePath)
+	pid, err := d.readPID()
 	if err != nil {
-		return -1
-	}
-	pid, err := strconv.Atoi(strings.TrimRight(string(info), "\n"))
-	if err != nil {
-		logrus.WithFields(d.daemonLogFields()).Warn("can't parse daemon pid file")
 		return -1
 	}
 	return pid
 }
 
-func (d *Daemon) IsAlive() bool {
-	// Allow mocking for tests
+func (d *Daemon) readPID() (int, error) {
+	info, err := os.ReadFile(d.meta.PidFilePath)
+	if err != nil {
+		return 0, fmt.Errorf("read daemon PID file: %w", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(info)))
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("invalid PID in %s", d.meta.PidFilePath)
+	}
+	d.lastPID.Store(int64(pid))
+	return pid, nil
+}
+
+func (d *Daemon) probePID() (int, error) {
+	pid, err := d.readPID()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	if known := d.process.Load(); known != nil {
+		return known.pid, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		pid = int(d.lastPID.Load())
+		if pid == 0 && d.getState() == DaemonStateRunning {
+			return 0, err
+		}
+	}
+	return pid, nil
+}
+
+func (d *Daemon) probeAlive() (bool, error) {
 	if d.isAliveFunc != nil {
 		return d.isAliveFunc()
 	}
+	pid, err := d.liveDaemonPID()
+	return pid > 0, err
+}
 
-	pid := d.getPid()
-	if pid <= 0 {
-		return false
+func (d *Daemon) liveDaemonPID() (int, error) {
+	pid, err := d.probePID()
+	if err != nil || pid == 0 {
+		return 0, err
 	}
-	binPath, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if d.meta.SourceType == "nydus" {
+		return d.verifyNydusPID(pid)
+	}
+	path, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
 	if err != nil {
-		return false
+		return 0, fmt.Errorf("inspect daemon PID %d executable: %w", pid, err)
 	}
-	return binPath == d.binPath
+	if strings.TrimSuffix(path, " (deleted)") != d.binPath {
+		return 0, nil
+	}
+	return pid, nil
+}
+
+// verifyNydusPID validates the launch arguments even when two daemons use
+// the same binary. Start time distinguishes successive processes at one PID.
+func (d *Daemon) verifyNydusPID(pid int) (int, error) {
+	proc := filepath.Join("/proc", strconv.Itoa(pid))
+	startTime, err := readDaemonStartTime(proc)
+	if err != nil || startTime == "" {
+		return 0, err
+	}
+	observed := daemonProcess{pid: pid, startTime: startTime}
+	if known := d.process.Load(); known != nil && *known != observed {
+		return 0, nil
+	}
+
+	cmdline, err := os.ReadFile(filepath.Join(proc, "cmdline"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("inspect daemon PID %d command line: %w", pid, err)
+	}
+	if len(cmdline) == 0 {
+		return 0, fmt.Errorf("daemon PID %d command line is empty", pid)
+	}
+	args := strings.Split(string(cmdline), "\x00")
+	if !daemonArgEquals(args, "--pid-file", d.meta.PidFilePath) ||
+		!daemonArgEquals(args, "--mountpoint", d.meta.MountPoint) {
+		return 0, nil
+	}
+	// A cold probe receives identity and arguments from separate reads.
+	if d.process.Load() == nil {
+		confirmed, err := readDaemonStartTime(proc)
+		if err != nil || confirmed != startTime {
+			return 0, err
+		}
+		d.process.CompareAndSwap(nil, &observed)
+	}
+	if known := d.process.Load(); known == nil || *known != observed {
+		return 0, nil
+	}
+	return pid, nil
+}
+
+func readDaemonStartTime(proc string) (string, error) {
+	stat, err := os.ReadFile(filepath.Join(proc, "stat"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("inspect daemon process %s: %w", proc, err)
+	}
+	end := strings.LastIndexByte(string(stat), ')')
+	if end < 0 {
+		return "", fmt.Errorf("invalid process stat for %s", proc)
+	}
+	fields := strings.Fields(string(stat[end+1:]))
+	// Fields after comm start at state (3). Process starttime is field 22.
+	if len(fields) <= 19 {
+		return "", fmt.Errorf("incomplete process stat for %s", proc)
+	}
+	if fields[0] == "Z" || fields[0] == "X" {
+		return "", nil
+	}
+	return fields[19], nil
+}
+
+// Open the pidfd before validating ownership. If the process exits between
+// validation and signaling, the descriptor still refers to the old instance.
+func (d *Daemon) openNydusDaemon() (int, error) {
+	pid, err := d.probePID()
+	if err != nil || pid == 0 {
+		return -1, err
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EINVAL) {
+		return -1, nil
+	}
+	if err != nil {
+		return -1, fmt.Errorf("open daemon PID %d: %w", pid, err)
+	}
+	owned, err := d.verifyNydusPID(pid)
+	if owned == 0 || err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func daemonArgEquals(args []string, flag, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == value {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) IsAlive() bool {
+	alive, _ := d.probeAlive()
+	return alive
 }
 
 func (d *Daemon) LoadExisted(metaFilePath string) error {
@@ -404,11 +554,10 @@ func (d *Daemon) LoadExisted(metaFilePath string) error {
 		return err
 	}
 
-	if d.IsAlive() {
-		d.kickStop = NewStopper()
-		d.stopChan = make(chan struct{})
+	alive, probeErr := d.probeAlive()
+	if alive || (d.meta.SourceType == "nydus" && probeErr != nil) {
 		d.setState(DaemonStateRunning)
-		d.startWatch()
+		d.ensureWatch()
 		logrus.WithFields(d.daemonLogFields()).Info("load active daemon")
 	} else {
 		d.setState(DaemonStateStopped)
@@ -422,11 +571,15 @@ func (d *Daemon) updateExpired() {
 }
 
 func (d *Daemon) tick() bool {
-	if !d.IsAlive() {
-		return false
+	alive, err := d.probeAlive()
+	if err != nil {
+		logrus.WithFields(d.daemonLogFields()).WithError(err).Warn("daemon liveness probe inconclusive")
+		return true
 	}
-	d.updateExpired()
-	return true
+	if alive {
+		d.updateExpired()
+	}
+	return alive
 }
 
 func (d *Daemon) shouldRemount() bool {
@@ -436,6 +589,16 @@ func (d *Daemon) shouldRemount() bool {
 	}
 	// Only remount if daemon was running (not mounting/unmounting/stopped)
 	return d.getState() == DaemonStateRunning
+}
+
+// ensureWatch installs a watcher for a running daemon under the mount lock
+// (or before a loaded daemon is published).
+func (d *Daemon) ensureWatch() {
+	if !d.watcherActive.Load() {
+		d.stopChan = make(chan struct{})
+		d.kickStop = NewStopper()
+		d.startWatch()
+	}
 }
 
 func (d *Daemon) startWatch() {
@@ -450,11 +613,12 @@ func (d *Daemon) watch(stopChan chan struct{}, kickStop *Stopper) {
 	defer func() {
 		ticker.Stop()
 		logrus.WithFields(d.daemonLogFields()).Info("daemon exited")
-		close(stopChan)
+		remount := d.shouldRemount()
 		// Set watcherActive to false before remount
 		// remount will call startWatch() which sets it back to true
 		d.watcherActive.Store(false)
-		if d.shouldRemount() {
+		close(stopChan)
+		if remount {
 			go d.remount()
 		}
 	}()
@@ -466,6 +630,10 @@ func (d *Daemon) watch(stopChan chan struct{}, kickStop *Stopper) {
 				return
 			}
 		case <-kickStop.Done():
+			if d.meta.SourceType == "nydus" {
+				// Nydus shutdown observes the pidfd directly.
+				return
+			}
 			for d.IsAlive() {
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -483,7 +651,6 @@ func (d *Daemon) remount() {
 		return
 	}
 	logrus.WithFields(d.daemonLogFields()).Info("try remount daemon")
-	os.Remove(d.meta.PidFilePath)
 	if err := d.mount(false); err != nil {
 		logrus.WithFields(d.daemonLogFields()).WithError(err).Error("failed to remount daemon")
 	}
@@ -560,6 +727,34 @@ func (d *Daemon) MountContext(ctx context.Context) error {
 	return d.mountContext(ctx, true)
 }
 
+func (d *Daemon) acquireReadyRoot(ctx context.Context) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, daemonMountTimeout)
+	defer cancel()
+	for {
+		if err := d.mu.RLockContext(ctx); err != nil {
+			return nil, err
+		}
+		if d.getState() != DaemonStateRunning {
+			d.mu.RUnlock()
+			return nil, nil
+		}
+		alive, err := d.probeAlive()
+		if alive {
+			d.shutdownPending.Store(false)
+			return d.mu.RUnlock, nil
+		}
+		d.mu.RUnlock()
+		if err == nil {
+			return nil, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(ctx.Err(), err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // mount is the internal mount implementation.
 // When userInitiated is true (explicit Mount call), userStopped is cleared to re-enable auto-remount.
 // When userInitiated is false (auto-remount), userStopped is checked under lock and mount is
@@ -573,12 +768,27 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 	if err := parent.Err(); err != nil {
 		return err
 	}
+	// Reusing a live root must not queue behind Starts that already hold
+	// a read lease. Take the write lock only if the mount may change.
+	if userInitiated && d.meta.SourceType == "nydus" {
+		release, err := d.acquireReadyRoot(parent)
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			d.mountFailed.Store(false)
+			release()
+			return nil
+		}
+	}
 	// Start timing operation
 	timing, _ := StartTimedOperation(parent, "daemon.Mount", d.meta.ID)
 	defer timing.End()
 	logrus.WithFields(d.daemonLogFields()).Info("daemon mount path started")
 
-	d.mu.Lock()
+	if err := d.mu.LockContext(parent); err != nil {
+		return err
+	}
 	defer d.mu.Unlock()
 	if err := parent.Err(); err != nil {
 		return err
@@ -588,25 +798,16 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 	// GC's unmountForGC checks this flag under d.mu, so they serialize correctly.
 	d.mountFailed.Store(false)
 
+	wasStopped := d.userStopped.Load()
 	if userInitiated {
 		// Clear userStopped flag: explicit Mount() re-enables auto-remount
 		d.userStopped.Store(false)
 	} else {
 		// Auto-remount: recheck under lock to close the race with Unmount()
-		if d.userStopped.Load() {
+		if wasStopped {
 			logrus.WithFields(d.daemonLogFields()).Info("skip mount: daemon was explicitly unmounted")
 			return fmt.Errorf("daemon %s was explicitly unmounted, skip auto-remount", d.meta.ID)
 		}
-	}
-
-	// Check if daemon is already alive
-	isAlive := d.IsAlive()
-	state := d.getState()
-
-	// Fast path: if already running and alive, return immediately
-	if state == DaemonStateRunning && isAlive {
-		logrus.WithFields(d.daemonLogFields()).Info("daemon already mounted")
-		return nil
 	}
 
 	// One bounded owner covers bootstrap, launcher and readiness. No background
@@ -615,20 +816,64 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 	defer cancel()
 	stop := context.AfterFunc(d.ctx, cancel)
 	defer stop()
+	if d.meta.SourceType == "nydus" && d.getState() == DaemonStateUnmounting {
+		if err := d.unmountNydusLocked(ctx); err != nil {
+			return fmt.Errorf("finish previous Nydus shutdown: %w", err)
+		}
+		d.userStopped.Store(false)
+	}
+	// Recheck under the write lock before notifying users or replacing a mount.
+	isAlive, err := d.probeAlive()
+	state := d.getState()
+	if d.meta.SourceType == "nydus" && state == DaemonStateRunning && (isAlive || err != nil) {
+		d.ensureWatch()
+	}
+	if err != nil {
+		return err
+	}
+
+	if state == DaemonStateRunning && isAlive {
+		if userInitiated {
+			d.shutdownPending.Store(false)
+		}
+		logrus.WithFields(d.daemonLogFields()).Info("daemon already mounted")
+		return nil
+	}
+
+	if !isAlive && state == DaemonStateRunning && !wasStopped &&
+		d.meta.SourceType == "nydus" && d.beforeRemount != nil {
+		// Checkpoint the captured attempts before the replacement can be
+		// opened at this path. Their runtime stops remain asynchronous.
+		if err := d.beforeRemount(ctx, d.MountPoint()); err != nil {
+			if d.ctx.Err() == nil {
+				d.ensureWatch()
+			}
+			return fmt.Errorf("checkpoint users of disconnected Nydus root: %w", err)
+		}
+	}
+	if !isAlive && d.watcherActive.Load() {
+		d.kickStop.Close()
+		select {
+		case <-d.stopChan:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	d.setState(DaemonStateMounting)
 	done := make(chan struct{})
 	go func() { defer close(done); d.startDaemonProcessContext(ctx) }()
 	checkStart := time.Now()
 	select {
 	case <-ctx.Done():
-		// Set this before the watcher can decide to auto-remount.
-		d.userStopped.Store(true)
+		if d.meta.SourceType != "nydus" {
+			// Nydus decides whether shutdown can start after its PID probe.
+			d.userStopped.Store(true)
+		}
 		cancel()
 		<-done
 	case <-done:
 	}
 	if err := ctx.Err(); err != nil {
-		d.userStopped.Store(true)
 		d.mountFailed.Store(true)
 		cleanupErr := d.unmountLocked()
 		err = errors.Join(fmt.Errorf("daemon %s preparation canceled: %w", d.meta.ID, err), cleanupErr)
@@ -639,6 +884,9 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 		err := fmt.Errorf("daemon %s failed to start", d.meta.ID)
 		timing.Fail(err)
 		return errors.Join(err, d.unmountLocked())
+	}
+	if userInitiated {
+		d.shutdownPending.Store(false)
 	}
 	timing.Stage("wait_daemon_running", time.Since(checkStart))
 	logrus.WithFields(d.daemonLogFields()).Info("daemon mount path completed")
@@ -797,6 +1045,11 @@ func (d *Daemon) initializeDaemon(ctx context.Context, timing *TimedOperation) e
 		}
 	}
 
+	if err := os.Remove(d.meta.PidFilePath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clear stale daemon PID file: %w", err)
+	}
+	d.lastPID.Store(0)
+	d.process.Store(nil)
 	// Stage 1: Clean mount point
 	if err := ctx.Err(); err != nil {
 		return err
@@ -840,8 +1093,16 @@ func (d *Daemon) initializeDaemon(ctx context.Context, timing *TimedOperation) e
 	}
 	timing.Stage("start_daemon_process", time.Since(stageStart))
 
-	// Add daemon PID to cgroup (v1: primary mechanism; v2: no-op)
-	if pid := d.getPid(); pid > 0 {
+	// The launcher supplied a fresh PID. Nydus also binds it to the
+	// process instance before a watcher or rollback can act on it.
+	pid := d.getPid()
+	if d.meta.SourceType == "nydus" && pid > 0 {
+		pid, err = d.verifyNydusPID(pid)
+		if err != nil {
+			logrus.WithFields(d.daemonLogFields()).WithError(err).Warn("verify launched daemon")
+		}
+	}
+	if pid > 0 {
 		if err := d.cgroupCtrl.AddPID(pid); err != nil {
 			logrus.WithFields(d.daemonLogFields()).Warnf("cgroup: failed to add pid %d: %v", pid, err)
 		}
@@ -869,6 +1130,9 @@ func isMountPoint(path string) (bool, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
+		}
+		if errors.Is(err, unix.ENOTCONN) {
+			return true, nil
 		}
 		return false, fmt.Errorf("failed to stat path %s: %w", path, err)
 	}
@@ -930,7 +1194,7 @@ func (d *Daemon) Unmount() error {
 func (d *Daemon) unmountForGC() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.mountFailed.Load() {
+	if !d.mountFailed.Load() || d.keepNydusMount() {
 		logrus.WithFields(d.daemonLogFields()).Info("gc: abort unmount, new mount cleared mountFailed")
 		return false
 	}
@@ -938,8 +1202,16 @@ func (d *Daemon) unmountForGC() bool {
 	return true
 }
 
+func (d *Daemon) keepNydusMount() bool {
+	return d.meta.SourceType == "nydus" && (d.referenced.Load() || d.getState() != DaemonStateStopped)
+}
+
 // unmountLocked performs the actual unmount. Caller must hold d.mu.
 func (d *Daemon) unmountLocked() error {
+	if d.meta.SourceType == "nydus" {
+		return d.unmountNydusLocked(d.ctx)
+	}
+
 	// Start timing operation
 	timing, _ := StartTimedOperation(d.ctx, "daemon.Unmount", d.meta.ID)
 	defer timing.End()
@@ -1055,4 +1327,131 @@ func (d *Daemon) unmountLocked() error {
 		timing.Fail(err)
 		return err
 	}
+}
+
+// unmountNydusLocked retains ownership on an inconclusive or failed shutdown.
+// Only the pidfd can acknowledge exit after signaling an owned process.
+func (d *Daemon) unmountNydusLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A failed preflight can leave the mount Running. Remember the release
+	// independently of watcher state so unreferenced cleanup can retry it.
+	d.shutdownPending.Store(true)
+	fd, err := d.openNydusDaemon()
+	if err != nil {
+		if d.getState() != DaemonStateRunning {
+			d.userStopped.Store(true)
+			d.setState(DaemonStateUnmounting)
+		}
+		// No shutdown started on a published mount. Keep failure detection
+		// active so a later real exit still checkpoints its users.
+		return err
+	}
+	d.userStopped.Store(true)
+	d.setState(DaemonStateUnmounting)
+	if fd >= 0 {
+		defer unix.Close(fd)
+		if err := stopNydusProcess(ctx, fd); err != nil {
+			return fmt.Errorf("stop daemon %s: %w", d.meta.ID, err)
+		}
+	}
+	if d.kickStop != nil {
+		d.kickStop.Close()
+	}
+	if d.watcherActive.Load() {
+		select {
+		case <-d.stopChan:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(daemonUnmountTimeout):
+			return fmt.Errorf("wait for daemon %s watcher to stop: %w", d.meta.ID, context.DeadlineExceeded)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.cleanMountPoint(); err != nil {
+		return err
+	}
+	if err := os.Remove(d.meta.PidFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove daemon %s PID file: %w", d.meta.ID, err)
+	}
+	d.lastPID.Store(0)
+	d.process.Store(nil)
+	d.setState(DaemonStateStopped)
+	d.shutdownPending.Store(false)
+	d.updateExpired()
+	return nil
+}
+
+func stopNydusProcess(ctx context.Context, fd int) error {
+	for _, phase := range []struct {
+		signal  unix.Signal
+		timeout time.Duration
+	}{
+		{unix.SIGTERM, daemonUnmountTimeout},
+		{unix.SIGKILL, 5 * time.Second},
+	} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := unix.PidfdSendSignal(fd, phase.signal, nil, 0); errors.Is(err, unix.ESRCH) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		exited, err := waitNydusProcess(ctx, fd, phase.timeout)
+		if err != nil || exited {
+			return err
+		}
+	}
+	return context.DeadlineExceeded
+}
+
+func waitNydusProcess(ctx context.Context, fd int, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for remaining := time.Until(deadline); remaining > 0; remaining = time.Until(deadline) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if ctx.Done() != nil {
+			remaining = min(remaining, 100*time.Millisecond)
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining = min(remaining, time.Until(deadline))
+			if remaining <= 0 {
+				return false, context.DeadlineExceeded
+			}
+		}
+		n, err := unix.Poll(fds, int(remaining.Milliseconds())+1)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if n == 0 {
+			continue
+		}
+		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
+			return true, nil
+		}
+		return false, fmt.Errorf("unexpected daemon pidfd readiness: %#x", fds[0].Revents)
+	}
+	return false, ctx.Err()
+}
+
+// retryNydusShutdown lets ordinary GC finish an unreferenced shutdown.
+// Recheck under the mount lock so this never acts on a replacement mount.
+func (d *Daemon) retryNydusShutdown(ctx context.Context) error {
+	if err := d.mu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer d.mu.Unlock()
+	if d.referenced.Load() || !d.shutdownPending.Load() {
+		return nil
+	}
+	return d.unmountNydusLocked(ctx)
 }

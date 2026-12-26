@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/avast/retry-go/v4"
+	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
@@ -127,6 +129,97 @@ func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier,
 	}
 }
 
+// HandlesNydusRootLoss reports whether a runtime participates in Nydus root recovery.
+func HandlesNydusRootLoss(runtimeName string) bool {
+	return runtimeName == config.RuntimeNameRunc || runtimeName == config.RuntimeNameRunsc
+}
+
+// NotifyImageMountLoss records the captured attempt before allowing remount.
+// The notification can also wait for the monitor of a retained Start.
+func (m *Manager) NotifyImageMountLoss(ctx context.Context, sb *Sandbox) error {
+	if sb.imageMountLoss == nil {
+		return nil
+	}
+	unlock, err := m.statusLocks.Acquire(ctx, sb.Metadata.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current := m.liveImageMountAttempt(sb)
+	if current == nil {
+		return nil
+	}
+	if err := current.Status.UpdateSync(func(s Status) (Status, error) {
+		s.ImageMountStopPending = true
+		return s, nil
+	}); err != nil {
+		return err
+	}
+	select {
+	case current.imageMountLoss <- struct{}{}:
+		m.startMonitorGoroutine(current.Metadata, make(chan struct{}))
+	default:
+	}
+	return nil
+}
+
+// The caller holds the sandbox's status lock.
+func (m *Manager) liveImageMountAttempt(sb *Sandbox) *Sandbox {
+	current, ok := m.sandboxes.Get(sb.Metadata.ID)
+	if !ok || current.imageMountLoss != sb.imageMountLoss || current.Status == nil || current.Status.Get().hasExitResult() {
+		return nil
+	}
+	return current
+}
+
+func (m *Manager) stopAfterImageMountLoss(ctx context.Context, sb *Sandbox, stopper svc.ImageMountLossStopper) {
+	_ = retry.Do(func() error { return m.stopImageMountAttempt(ctx, sb, stopper) },
+		retry.Context(ctx), retry.Attempts(0), retry.Delay(time.Second), retry.MaxDelay(30*time.Second),
+		retry.DelayType(retry.BackOffDelay), retry.LastErrorOnly(true),
+		retry.OnRetry(func(_ uint, err error) {
+			logrus.WithError(err).Warnf("stop sandbox %s after Nydus root mount loss", sb.Metadata.ID)
+		}))
+}
+
+func (m *Manager) stopImageMountAttempt(ctx context.Context, sb *Sandbox, stopper svc.ImageMountLossStopper) error {
+	select {
+	case m.imageStopSlots <- struct{}{}:
+		defer func() { <-m.imageStopSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	id := sb.Metadata.ID
+	unlock, err := m.statusLocks.Acquire(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current := m.liveImageMountAttempt(sb)
+	if current == nil {
+		return nil
+	}
+	issuedAt := time.Now()
+	issued, err := stopper.StopForImageMountLoss(ctx, id)
+	if err != nil || !issued {
+		return err
+	}
+	recordSignal := func(s Status) (Status, error) {
+		if s.ImageMountStopIssuedAt.IsZero() {
+			s.ImageMountStopIssuedAt = issuedAt
+		}
+		return s, nil
+	}
+	if err := current.Status.UpdateSync(recordSignal); err != nil {
+		// Wait can persist the cause in its terminal checkpoint once
+		// storage is available again.
+		logrus.WithError(err).Warnf("checkpoint Nydus mount-loss stop for sandbox %s", id)
+		return current.Status.Update(recordSignal)
+	}
+	return nil
+}
+
 func (m *Manager) SetExit(id string, exitCode int32, finishAt string, oomKilled bool) error {
 	return m.setExit(context.Background(), id, nil, svc.Exit{ExitCode: int(exitCode)}, finishAt, oomKilled)
 }
@@ -152,6 +245,14 @@ func (m *Manager) setExit(ctx context.Context, id string, owner *exitNotifier, e
 		s.Pid = -1
 		s.ExitCode = int32(exit.ExitCode)
 		s.OOMKilled = oomKilled
+		// runc records the exit time before Wait reads its shim file. Keep an
+		// earlier workload result even if the mount-loss worker ran first.
+		// Only an exit consistent with the KILL can be attributed to the stop.
+		issuedAt := s.ImageMountStopIssuedAt
+		s.ImageMountLost = !oomKilled && !exit.ProcessExitedNormally && exit.ExitCode == 137 &&
+			!issuedAt.IsZero() && !exit.ExitedAt.Before(issuedAt)
+		s.ImageMountStopPending = false
+		s.ImageMountStopIssuedAt = time.Time{}
 		s.FinishedAt = finishAt
 		s.ExitSource = exit.Source
 		if s.ExitSource == "" {

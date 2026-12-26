@@ -179,10 +179,10 @@ func TestGCDaemons_SkipsFailedDaemonWhenMountFailedCleared(t *testing.T) {
 	//
 	// More precisely: set isAliveFunc to clear mountFailed during the
 	// "unmount alive failed daemons" loop, simulating a concurrent mount.
-	d.isAliveFunc = func() bool {
+	d.isAliveFunc = func() (bool, error) {
 		// Simulate a concurrent mount clearing the flag
 		d.mountFailed.Store(false)
-		return true
+		return true, nil
 	}
 
 	mgr.gcDaemons()
@@ -227,7 +227,7 @@ func TestGCDaemons_DoesNotAffectHealthyDaemons(t *testing.T) {
 func TestGCDaemons_UnmountsAliveFailed(t *testing.T) {
 	d := newTestDaemon("alive-failed")
 	d.mountFailed.Store(true)
-	d.isAliveFunc = func() bool { return true }
+	d.isAliveFunc = func() (bool, error) { return true, nil }
 	// Set up stopChan so unmountLocked doesn't panic
 	d.stopChan = make(chan struct{})
 	d.kickStop = NewStopper()
@@ -363,7 +363,7 @@ func TestGCDaemons_ConcurrentMountAndGC(t *testing.T) {
 		d.mountFailed.Store(true)
 		// Make daemon appear running so mount() returns via fast path
 		d.setState(DaemonStateRunning)
-		d.isAliveFunc = func() bool { return true }
+		d.isAliveFunc = func() (bool, error) { return true, nil }
 
 		mgr := newTestManager(map[string]*Daemon{
 			d.meta.ID: d,
@@ -416,14 +416,14 @@ func TestDaemon_RemountAfterFailure_ClearsFlag(t *testing.T) {
 func TestGCDaemons_ExpiryStillWorksWithFailedPass(t *testing.T) {
 	expired := newTestDaemon("expired-1")
 	expired.expiredAt = time.Now().Add(-1 * time.Hour).UnixNano() // Already expired
-	expired.isAliveFunc = func() bool { return false }
+	expired.isAliveFunc = func() (bool, error) { return false, nil }
 
 	failed := newTestDaemon("failed-1")
 	failed.mountFailed.Store(true)
 
 	healthy := newTestDaemon("healthy-1")
 	healthy.updateExpired()
-	healthy.isAliveFunc = func() bool { return true }
+	healthy.isAliveFunc = func() (bool, error) { return true, nil }
 
 	mgr := newTestManager(map[string]*Daemon{
 		expired.meta.ID: expired,
@@ -462,11 +462,11 @@ func TestGCDaemons_NoDaemonsNoPanic(t *testing.T) {
 func TestGCDaemons_AllHealthyNoDeletion(t *testing.T) {
 	d1 := newTestDaemon("healthy-1")
 	d1.updateExpired()
-	d1.isAliveFunc = func() bool { return true }
+	d1.isAliveFunc = func() (bool, error) { return true, nil }
 
 	d2 := newTestDaemon("healthy-2")
 	d2.updateExpired()
-	d2.isAliveFunc = func() bool { return true }
+	d2.isAliveFunc = func() (bool, error) { return true, nil }
 
 	mgr := newTestManager(map[string]*Daemon{
 		d1.meta.ID: d1,

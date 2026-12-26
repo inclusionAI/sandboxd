@@ -144,8 +144,12 @@ func (m *mockManager) ListDaemons() []distillfs.DaemonInfo {
 	return []distillfs.DaemonInfo{}
 }
 
-func (m *mockManager) StopMaintenance()                 {}
-func (m *mockManager) SetDaemonReferenced(string, bool) {}
+func (m *mockManager) StopMaintenance()                                           {}
+func (m *mockManager) SetDaemonReferenced(string, bool)                           {}
+func (*mockManager) SetNydusMountLossHandler(func(context.Context, string) error) {}
+func (*mockManager) AcquireNydusRoot(context.Context, string) (func(), error) {
+	return func() {}, nil
+}
 func (m *mockManager) ReconcileRecoveredDaemons() error {
 	return nil
 }

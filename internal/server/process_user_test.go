@@ -61,7 +61,7 @@ func TestRestoreReceivesCallerConfiguredUser(t *testing.T) {
 	user, err := resolveProcessUser(&runtime.ProcessUser{Uid: 1000, Gid: 1001})
 	require.NoError(t, err)
 	directory := t.TempDir()
-	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", svc.StartConfig{ID: "sbox-restore-user", CheckpointDir: directory, ProcessUser: user}))
+	require.NoError(t, service.startSandboxRuntime(context.Background(), "runsc", svc.StartConfig{ID: "sbox-restore-user", CheckpointDir: directory, ProcessUser: user}, nil))
 	require.Len(t, handler.restores, 1)
 	require.Equal(t, &svc.User{UID: 1000, GID: 1001}, handler.restores[0].ProcessUser)
 }

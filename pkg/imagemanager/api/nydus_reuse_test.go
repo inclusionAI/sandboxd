@@ -28,17 +28,24 @@ import (
 func localNydus(t *testing.T, image string) (distillfs.Manager, *distillfs.Daemon) {
 	t.Helper()
 	dir := t.TempDir()
-	cmd := exec.CommandContext(t.Context(), "sleep", "60")
-	require.NoError(t, cmd.Start())
-	t.Cleanup(func() { _ = cmd.Wait() })
-	bin, err := filepath.EvalSymlinks(cmd.Path)
-	require.NoError(t, err)
 	cfg := filepath.Join(dir, "empty.json")
 	require.NoError(t, os.WriteFile(cfg, []byte("{}"), 0600))
 	meta := distillfs.DaemonMeta{
 		ID: generateNydusID(image), ImageURL: image, SourceType: "nydus",
 		PidFilePath: filepath.Join(dir, "pid"), CfgPath: cfg, MountPoint: t.TempDir(),
 	}
+	// Keep a real process with the same ownership arguments as distill-fs.
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", "read -r unused", "mount",
+		"--pid-file", meta.PidFilePath, "--mountpoint", meta.MountPoint)
+	input, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = input.Close()
+		_ = cmd.Wait()
+	})
+	bin, err := filepath.EvalSymlinks(cmd.Path)
+	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(meta.PidFilePath, []byte(strconv.Itoa(cmd.Process.Pid)), 0600))
 	data, err := json.Marshal(meta)
 	require.NoError(t, err)
