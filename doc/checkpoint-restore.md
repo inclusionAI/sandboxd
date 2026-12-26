@@ -55,7 +55,8 @@ runtime again when they execute.
 | Field | Meaning |
 | --- | --- |
 | `id` | ID of the running source sandbox |
-| `checkpoint_dir` | Absolute local directory for the checkpoint artifact |
+| `checkpoint_dir` | Absolute local directory for a full runtime checkpoint |
+| `filesystem_dir` | Absolute local directory for a filesystem-only checkpoint |
 | `timeout_seconds` | Maximum time sandboxd waits for checkpoint completion |
 | `compress` | Ask the runtime to compress the checkpoint image |
 | `leave_running` | Keep the source running after a successful checkpoint |
@@ -80,6 +81,20 @@ Runsc uses buffered checkpoint writes by default. On nodes whose checkpoint file
 A restored init can exit before the restore RPC returns. Sandboxd submits a guest wait while restore is in progress. It also starts a dedicated observer when creating the target sentry, before restore can resume the guest. If the guest wait connection is lost, the observer saves the sentry’s kernel exit status in the target bundle. This record survives a sandboxd process restart on the same host and belongs to one restore attempt. A confirmed guest status gives `EXITED`. A sentry status alone gives `RUNTIME_STOPPED`, even for a normal numeric exit such as 73. An empty, incomplete or unreadable observer record leaves the wait retryable. If the record is absent, sandboxd can only report a runtime stop with fallback code 255 when it independently confirms the root sentry has exited. See [runtime exit reasons](runtime.md#oom-and-failed-deletion).
 
 When sandboxd runs as a systemd system service, the observer joins a transient scope in the service’s slice before Restore can resume the target. The observer attaches itself through the local system manager after runsc has placed the workload in its cgroup. A service restart with `KillMode=control-group` can therefore clean up daemon children while the observer retains the sentry status. The scope is released when the observer exits. Sandboxd asks the local system manager which unit owns the observer. The service needs permission to start a transient scope in its slice. A scope setup failure fails the restore and triggers target cleanup.
+
+## Filesystem-only checkpoint candidate
+
+Use `RuntimeInfo.supports_filesystem_checkpoint` to discover a candidate runtime. In both Checkpoint and Start's `checkpoint_info`, supply exactly one of `checkpoint_dir` and `filesystem_dir`. A filesystem capture requires default compression and snapshot type. Checkpoint writes the existing sandbox's private writable root to an exclusive output directory. With `leave_running=true` the source resumes before success. With `leave_running=false` the runtime stops the source after the files and directory entries have been synchronized. Apply the normal sandboxd removal barrier after a stop. The barrier applies regardless of `checkpoint_sync.sync_output`.
+
+A Start with `checkpoint_info.filesystem_dir` cold-starts the declared command and mounts using private writable storage on a compatible Linux AMD64 node. Give the target the same immutable EROFS lower and a matching runtime build. External mount contents stay with their backing storage, tmpfs starts empty, and process state and connections are discarded. Runsc saves the native root filesystem files and the managed hosts sidecar, starts with a new filestore, and waits for the filesystem load. Root-backed hosts modifications and deletions are retained without regenerating the seed. Firecracker uses a paired guest agent to freeze the private ext4 mount and separates the writable device before thaw. Its filesystem manifest records the overlay size, digest and guest stack. The target receives a verified private copy. Use hardware KVM and platform-managed file injection for this path.
+
+After a Firecracker full restore, filesystem capture requires the requested or default disk size to match the restored writable layer.
+
+Native DinD collections continue to use full checkpoints.
+
+After a capture failure, `sandboxd-source-running=true` establishes that the operation has ended and the source was left running or was resumed. Callers still verify source readiness. An uncertain failure retains the output directory for reconciliation. A directory alone provides no proof of completion or runtime state.
+
+The filesystem-only code is undergoing Linux component and runtime qualification. Product exposure requires paired backend and Firecracker guest artifacts and real capture, cold start and failure-recovery evidence for both runtimes.
 
 ## Runsc filestore checkpoints
 
@@ -112,7 +127,7 @@ The server synchronizes every regular file and directory, including the capture 
 
 ## runsc background restore
 
-`plugin.runtime.runsc.restore_concurrency` optionally limits concurrent runsc restore `Start` RPCs per sandboxd process. Omitted or zero disables this concurrency limit; only an explicitly configured positive value enables it, and valid positive values are between 1 and 1024. When enabled, the permit covers filesystem/image preparation and the runtime restore call, and is acquired before sandbox ID or resource reservation. Requests queue within their existing deadline; cancellation while queued does not create a sandbox. Cold starts, cleanup, and other runtimes do not use this limit. Background page loading can continue after `Start` returns, so this bounds active restore RPCs rather than promising that all background I/O has finished.
+`plugin.runtime.runsc.restore_concurrency` optionally limits concurrent runsc restore `Start` RPCs per sandboxd process. Omitted or zero disables this concurrency limit; only an explicitly configured positive value enables it, and valid positive values are between 1 and 1024. When enabled, the permit covers filesystem/image preparation and the runtime restore call, and is acquired before sandbox ID or resource reservation. Requests queue within their existing deadline; cancellation while queued does not create a sandbox. Filesystem cold restores use the same permit. Fresh starts, cleanup, and other runtimes are exempt. Background page loading can continue after `Start` returns, so this bounds active restore RPCs rather than promising that all background I/O has finished.
 
 If a runsc inventory poll temporarily closes backend admission, a restore waits for a successful poll within the same caller deadline instead of immediately failing the accepted request. This health wait applies even when the concurrency limit is disabled. Runtime advertisement stays withdrawn while the poll is unavailable; the wait never substitutes an empty inventory or reopens health itself. Each admission wait from a caller without a deadline is bounded to one minute. Runtime inventory timeouts, actual backend validation, ownership checks, and cleanup remain enforced.
 

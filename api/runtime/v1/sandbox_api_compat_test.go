@@ -37,10 +37,10 @@ func TestV010WireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(wire)
-	// SandboxMetadata field 9 stores the private DinD collection ID.
-	// RuntimeInfo field 5 remains reserved after reverting OCI mount reporting.
+	// Rolled for CheckpointRequest.filesystem_dir (7), CheckpointInfo.filesystem_dir
+	// (2), and RuntimeInfo.supports_filesystem_checkpoint (8).
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "ba65951a580b203a1e189f28a88168fa2696bac160a9f2886a0f4f504dc79b5b"
+	const want = "5e051003ad0fd4fc5ee8fed63e073554f9537ff0e32a73841c5c2b96f7c4eed6"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}

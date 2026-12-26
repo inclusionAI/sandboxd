@@ -15,6 +15,7 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +50,7 @@ var cloneFileIoctl = func(destination, source *os.File) error {
 // the function falls back to a full copy and reports reflinked=false. The
 // destination is fsynced before the call returns.
 func cloneFile(sourcePath, destinationPath string) (reflinked bool, retErr error) {
-	return cloneFileOpts(sourcePath, destinationPath, true)
+	return cloneFileOpts(context.Background(), sourcePath, destinationPath, true)
 }
 
 // cloneFileNoSync is cloneFile without the destination fsync, for callers
@@ -58,10 +59,11 @@ func cloneFile(sourcePath, destinationPath string) (reflinked bool, retErr error
 // dirty writeback on the same filesystem, which is exactly the checkpoint
 // latency this variant exists to avoid.
 func cloneFileNoSync(sourcePath, destinationPath string) (reflinked bool, retErr error) {
-	return cloneFileOpts(sourcePath, destinationPath, false)
+	return cloneFileOpts(context.Background(), sourcePath, destinationPath, false)
 }
 
 func cloneFileOpts(
+	ctx context.Context,
 	sourcePath, destinationPath string, sync bool,
 ) (reflinked bool, retErr error) {
 	source, err := os.Open(sourcePath)
@@ -96,9 +98,15 @@ func cloneFileOpts(
 	if _, err := destination.Seek(0, io.SeekStart); err != nil {
 		return false, fmt.Errorf("rewind reflink fallback destination: %w", err)
 	}
-	if _, err := io.Copy(destination, source); err != nil {
+	var copyErr error
+	if ctx.Done() == nil {
+		_, copyErr = io.Copy(destination, source)
+	} else {
+		_, copyErr = copyFirecrackerCheckpoint(ctx, destination, source)
+	}
+	if copyErr != nil {
 		return false, fmt.Errorf("copy %s to %s after missing reflink support: %w",
-			sourcePath, destinationPath, err)
+			sourcePath, destinationPath, copyErr)
 	}
 	return false, nil
 }

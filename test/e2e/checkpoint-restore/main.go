@@ -47,6 +47,7 @@ type options struct {
 	extraConfig              string
 	compress                 bool
 	leaveRunning             bool
+	filesystem               bool
 	snapshotType             string
 	workloadCmd              string
 	mounts                   stringList
@@ -87,6 +88,7 @@ func main() {
 		"runtime-specific configuration as a JSON object")
 	flag.BoolVar(&value.compress, "compress", true, "compress checkpoint artifacts")
 	flag.BoolVar(&value.leaveRunning, "leave-running", true, "leave source running")
+	flag.BoolVar(&value.filesystem, "filesystem", false, "capture or cold-boot the root filesystem only")
 	flag.StringVar(&value.snapshotType, "snapshot-type", "",
 		"checkpoint flavor: empty (auto), Full, Incremental, or SoftDirty")
 	flag.StringVar(&value.workloadCmd, "workload-cmd", "",
@@ -263,14 +265,19 @@ func checkpoint(
 	if value.checkpointTimeoutSeconds == 0 || value.checkpointTimeoutSeconds > uint(^uint32(0)) {
 		return errors.New("--checkpoint-timeout-seconds must fit in a non-zero uint32")
 	}
-	_, err := client.Checkpoint(ctx, &runtime.CheckpointRequest{
+	request := &runtime.CheckpointRequest{
 		ID:             value.sandboxID,
 		CheckpointDir:  value.checkpointDir,
 		TimeoutSeconds: uint32(value.checkpointTimeoutSeconds),
 		Compress:       value.compress,
 		LeaveRunning:   value.leaveRunning,
 		SnapshotType:   value.snapshotType,
-	})
+	}
+	if value.filesystem {
+		request.FilesystemDir, request.CheckpointDir = request.CheckpointDir, ""
+		request.SnapshotType, request.Compress = "", false
+	}
+	_, err := client.Checkpoint(ctx, request)
 	if err != nil {
 		return fmt.Errorf("checkpoint: %w", err)
 	}
@@ -299,6 +306,9 @@ func restore(
 	request.SandboxID = value.targetID
 	request.CheckpointInfo = &runtime.CheckpointInfo{
 		CheckpointDir: value.checkpointDir,
+	}
+	if value.filesystem {
+		request.CheckpointInfo = &runtime.CheckpointInfo{FilesystemDir: value.checkpointDir}
 	}
 	response, err := client.Start(ctx, request)
 	if err != nil {
