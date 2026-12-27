@@ -516,16 +516,8 @@ func (c *Client) Checkpoint(
 		return c.publishRetained(ctx, id, imageDir, leaveRunning, args)
 	}
 	args = append(args, "--image-path", imageDir, id)
-	cmd := exec.CommandContext(ctx, c.Binary, args...)
-	// A surviving grandchild may inherit stdout/stderr after the CLI is killed.
-	// Bound pipe draining so cancellation does not pin captureDeleteLocks.
-	cmd.WaitDelay = time.Second
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return fmt.Errorf("runsc checkpoint %s failed: %w: %s", id, err, strings.TrimSpace(string(output)))
+	if err := c.runCheckpoint(ctx, id, args, nil); err != nil {
+		return err
 	}
 	if sidecar {
 		directory, err := filestoreRestoreDirectory(imageDir)
@@ -537,6 +529,23 @@ func (c *Client) Checkpoint(
 		}
 	}
 	return nil
+}
+
+// runCheckpoint distinguishes the exit of runsc from draining its output.
+// A descendant can hold a pipe open after a successful publication. In that
+// case the caller must still validate and commit the published generation.
+func (c *Client) runCheckpoint(ctx context.Context, id string, args []string, files []*os.File) error {
+	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd.ExtraFiles = files
+	cmd.WaitDelay = time.Second
+	output, err := cmd.CombinedOutput()
+	if err == nil || (errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return fmt.Errorf("runsc checkpoint %s failed: %w: %s", id, err, strings.TrimSpace(string(output)))
 }
 
 type restoreOpts struct {

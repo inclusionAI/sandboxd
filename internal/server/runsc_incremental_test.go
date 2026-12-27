@@ -397,3 +397,31 @@ func TestRunscPreflight(t *testing.T) {
 	cfg.RuntimeConfig.Runsc.CheckpointMode = "reflink"
 	check(bin, "full or incremental")
 }
+
+func TestStoppedCheckpointInheritedOutputPipe(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "runsc")
+	script := `#!/bin/sh
+set -eu
+while [ "$1" != "--image-path" ]; do shift; done
+printf sealed > "$2/checkpoint.img"
+sleep 2 &
+exit 0
+`
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0700))
+	client := runsc.NewClient(bin, root)
+	handler := newCheckpointTestHandler()
+	handler.checkpointFn = func(ctx context.Context, cfg svc.CheckpointConfig) error {
+		return client.Checkpoint(ctx, cfg.ID, cfg.Directory, cfg.Compress, cfg.LeaveRunning)
+	}
+	s := newTestService(t, map[string]svc.Handler{"runsc": handler})
+	s.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput = true
+	const id = "sbox-drain"
+	storeRunningSandbox(t, s, id, "runsc")
+	dir := filepath.Join(root, "saved")
+	_, err := s.Checkpoint(t.Context(), &api.CheckpointRequest{ID: id, CheckpointDir: dir, TimeoutSeconds: 5})
+	require.NoError(t, err)
+	b, err := os.ReadFile(filepath.Join(dir, "checkpoint.img"))
+	require.NoError(t, err)
+	require.Equal(t, "sealed", string(b))
+}

@@ -153,6 +153,8 @@ generation and assembles a complete image. Firecracker is unchanged.
 
 ## Checkpoint output synchronization
 
+Sandboxd waits up to one second for inherited runsc output pipes to drain after the CLI exits. A confirmed zero exit with only an output-drain timeout continues through the same manifest checks, dependency publication and synchronization as a normal exit. A canceled command, nonzero exit or unknown result does not qualify. The RPC deadline still applies to synchronization.
+
 Runsc's per-execution host staging overlay first tries the Linux 5.10+ `volatile` mount option. After `EINVAL`, sandboxd checks compatibility on a separate lower-only overlay. It retries the sandbox mount without `volatile` only when that option fails on the probe and the same probe succeeds without it. The retry recreates the private staging directories and mount targets. If preparation fails, the error includes the initial mount failure. The upper directory holds disposable mount targets and host-hook output. On hosts without `volatile`, tearing down one overlay synchronizes the shared backing filesystem and can block behind other sandboxes' checkpoint writes. The guest writable filestore and checkpoint output have their own synchronization below. Normal preparation also replaces staging directories left by a host crash.
 
 `plugin.runtime.checkpoint_sync.sync_output` defaults to `false`, preserving the existing page-cache completion contract. Set it to `true` when successful checkpoint publication must include the backing filesystem's synchronization guarantee:

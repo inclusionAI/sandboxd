@@ -7,12 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -168,10 +164,7 @@ func (c *Client) publishRetained(ctx context.Context, id, dest string, online bo
 		}
 	}
 	args = append(args, "--copy-sources="+string(spec), "--image-path", dest, id)
-	cmd := exec.CommandContext(ctx, c.Binary, args...)
-	cmd.WaitDelay = time.Second
-	cmd.ExtraFiles = p.files
-	if output, err := cmd.CombinedOutput(); err != nil {
+	if err := c.runCheckpoint(ctx, id, args, p.files); err != nil {
 		if !online && ctx.Err() == nil {
 			if pending, e := c.hasStopIntent(id); e == nil && !pending {
 				if _, e := os.Lstat(filepath.Join(dest, "runsc")); errors.Is(e, os.ErrNotExist) {
@@ -180,7 +173,7 @@ func (c *Client) publishRetained(ctx context.Context, id, dest string, online bo
 				}
 			}
 		}
-		return fmt.Errorf("checkpoint %s: %w: %s", id, errors.Join(err, ctx.Err()), strings.TrimSpace(string(output)))
+		return err
 	}
 	return store.finish(in, dest)
 }

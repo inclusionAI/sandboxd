@@ -190,3 +190,46 @@ func TestArtifactDeclaration(t *testing.T) {
 		require.NoFileExists(t, filepath.Join(path, "runsc", "reference.json"))
 	}
 }
+
+func TestRetainedCheckpointInheritedOutputPipe(t *testing.T) {
+	c := testViews(t)
+	root := t.TempDir()
+	bin := filepath.Join(root, "runsc")
+	client := NewClientWithOptions(bin, root, Options{AutomaticCheckpoints: true, views: c})
+	g0 := publishFixture(t, c, "running", artifactPath(c.roots.rw, uuid.NewString()), "G0")
+	for _, tc := range []struct {
+		gen  string
+		old  string
+		exit string
+	}{
+		{"fail", "G0", "27"},
+		{"G1", "G0", "0"},
+		{"G2", "G1", "0"},
+	} {
+		dir := artifactPath(c.roots.rw, uuid.NewString())
+		writeCompletedFixture(t, c, filepath.Base(dir), tc.gen)
+		// The next invocation must use the last successful generation.
+		script := `#!/bin/sh
+case "$*" in
+  *'"Generation":"` + tc.old + `"'*) ;;
+  *) exit 42 ;;
+esac
+sleep 2 &
+exit ` + tc.exit + "\n"
+		require.NoError(t, os.WriteFile(bin, []byte(script), 0700))
+		err := client.Checkpoint(t.Context(), "running", dir, false, true)
+		if tc.exit != "0" {
+			require.ErrorContains(t, err, "exit status 27")
+			require.NoFileExists(t, filepath.Join(dir, refFile))
+			in, err := c.load("running")
+			require.NoError(t, err)
+			require.Equal(t, &g0, in.Head)
+			continue
+		}
+		require.NoError(t, err)
+		var receipt binding
+		require.NoError(t, readRecord(filepath.Join(dir, refFile), &receipt))
+		require.Equal(t, tc.gen, receipt.Image.Generation)
+		require.Equal(t, []string{filepath.Base(dir)}, receipt.Retained)
+	}
+}
