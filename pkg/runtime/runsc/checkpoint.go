@@ -109,6 +109,9 @@ func probeRunscFlags(ctx context.Context, bin string, demand, unit, automatic, r
 		if err != nil && !(args[0] == "checkpoint" && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 128) {
 			return fmt.Errorf("runsc %s lacks required options %v: %w", bin, args, err)
 		}
+		if args[0] == incrementalModeFlag && !strings.Contains(string(out), "filestores-v2") {
+			return fmt.Errorf("runsc %s lacks required incremental filestores-v2 support", bin)
+		}
 		for line := range strings.Lines(string(out)) {
 			fields := strings.Fields(line)
 			if len(fields) > 0 && strings.HasPrefix(fields[0], "-") {

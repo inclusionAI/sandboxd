@@ -50,7 +50,7 @@ func identityOf(f *os.File) (fileID, error) {
 type imageRef struct {
 	Slot, Generation, Digest string
 	Pages                    fileID
-	Root                     *fileID
+	Filestores               []fileID
 }
 
 type inputs struct {
@@ -151,7 +151,7 @@ func (c *checkpointViews) load(id string) (inputs, error) {
 		return inputs{}, errors.New("invalid checkpoint bindings")
 	}
 	for _, ref := range []*imageRef{in.Head, in.Origin} {
-		if ref != nil && (!validKey(ref.Slot) || ref.Generation == "" || ref.Digest == "") {
+		if ref != nil && (!validKey(ref.Slot) || ref.Generation == "" || ref.Digest == "" || ref.Filestores == nil || len(ref.Filestores) > maxFileBackedTmpfsMounts+1) {
 			return inputs{}, errors.New("invalid checkpoint source")
 		}
 	}

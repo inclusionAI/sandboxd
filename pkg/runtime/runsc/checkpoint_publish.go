@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -43,7 +44,8 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 		ref   imageRef
 	}
 	opened := make(map[string]sourceDir, 2)
-	add := func(slot string, reader *imageRef, root bool) error {
+	add := func(reader *imageRef, store int) error {
+		slot := reader.Slot
 		dir := artifactPath(r.rw, slot)
 		entry, ok := opened[slot]
 		if !ok {
@@ -66,16 +68,14 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 			p.files = append(p.files, os.NewFile(uintptr(dup), dir))
 		}
 		actual := entry.ref
-		if reader == nil || actual.Slot != slot || actual.Generation != reader.Generation || actual.Digest != reader.Digest {
+		if actual.Slot != slot || actual.Generation != reader.Generation || actual.Digest != reader.Digest || len(reader.Filestores) != len(actual.Filestores) {
 			return errors.New("retained image changed")
 		}
 		fd := int(p.files[entry.index].Fd())
 		b := copyCandidate{Role: checkpointPagesName, Generation: actual.Generation, Digest: actual.Digest, Reader: reader.Pages, Copier: actual.Pages, DirFD: 3 + entry.index}
-		if root {
-			if reader.Root == nil || actual.Root == nil {
-				return errors.New("missing retained root")
-			}
-			b.Role, b.Reader, b.Copier = "filestore-0", *reader.Root, *actual.Root
+		if store >= 0 {
+			b.Role = fmt.Sprintf("filestore-%d", store)
+			b.Reader, b.Copier = reader.Filestores[store], actual.Filestores[store]
 		}
 		st, err := checkpointFileStat(fd, b.Role)
 		if err != nil {
@@ -89,13 +89,15 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 		return nil
 	}
 	if o.Head != nil {
-		if err := add(o.Head.Slot, o.Head, false); err != nil {
+		if err := add(o.Head, -1); err != nil {
 			return err
 		}
 	}
-	if o.Origin != nil && o.Origin.Root != nil {
-		if err := add(o.Origin.Slot, o.Origin, true); err != nil {
-			return err
+	if o.Origin != nil {
+		for i := range o.Origin.Filestores {
+			if err := add(o.Origin, i); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

@@ -17,42 +17,57 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// describe binds a generation to the actual open files. Hash only the
-// manifest. Reading all pages here would defeat demand restore.
-func describe(slot string, a *automaticImage) (imageRef, error) {
-	if !validKey(slot) || len(a.files) < 4 || len(a.files) > 5 {
-		return imageRef{}, errors.New("invalid automatic checkpoint members")
+// Read just the member table needed to open and retain descriptors in
+// restore order. runsc validates resource identities, offsets and content.
+type automaticManifest struct {
+	Version    int
+	Generation string
+	Pages      int64 `json:"pages_bytes"`
+	Filestores []struct {
+		File string
+		Size int64 `json:"size_bytes"`
 	}
+}
+
+func (a *automaticImage) readManifest() error {
 	size := a.info[0].Size()
 	if size <= 0 || size > 1<<20 {
-		return imageRef{}, errors.New("invalid automatic manifest size")
+		return errors.New("invalid automatic manifest size")
 	}
 	b, err := io.ReadAll(io.NewSectionReader(a.files[0], 0, size))
 	if err != nil {
-		return imageRef{}, err
+		return err
 	}
-	var m struct {
-		Generation string
-		Pages      int64 `json:"pages_bytes"`
-		Root       *struct{ File string }
+	m := &a.manifest
+	if err := json.Unmarshal(b, m); err != nil {
+		return err
 	}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return imageRef{}, err
+	if int64(len(b)) != size || m.Version != 2 || m.Generation == "" || len(m.Filestores) > maxFileBackedTmpfsMounts+1 {
+		return errors.New("invalid incremental filestores-v2 manifest")
 	}
-	if m.Generation == "" || m.Pages != a.info[3].Size() || (m.Root != nil) != (len(a.files) == 5) || m.Root != nil && m.Root.File != "filestore-0" {
-		return imageRef{}, errors.New("automatic manifest and members disagree")
+	for i, store := range m.Filestores {
+		if store.File != fmt.Sprintf("filestore-%d", i) {
+			return errors.New("invalid checkpoint filestore name")
+		}
 	}
-	ref := imageRef{Slot: slot, Generation: m.Generation, Digest: fmt.Sprintf("%x", sha256.Sum256(b))}
-	ref.Pages, err = identityOf(a.files[3])
+	a.digest = fmt.Sprintf("%x", sha256.Sum256(b))
+	return nil
+}
+
+func describe(slot string, a *automaticImage) (imageRef, error) {
+	if !validKey(slot) || len(a.files) != 4+len(a.manifest.Filestores) {
+		return imageRef{}, errors.New("invalid automatic checkpoint members")
+	}
+	pages, err := identityOf(a.files[3])
 	if err != nil {
 		return imageRef{}, err
 	}
-	if m.Root != nil {
-		st, err := identityOf(a.files[4])
+	ref := imageRef{Slot: slot, Generation: a.manifest.Generation, Digest: a.digest, Pages: pages, Filestores: make([]fileID, len(a.manifest.Filestores))}
+	for i, f := range a.files[4:] {
+		ref.Filestores[i], err = identityOf(f)
 		if err != nil {
 			return imageRef{}, err
 		}
-		ref.Root = &st
 	}
 	return ref, nil
 }
@@ -111,7 +126,7 @@ func (c *checkpointViews) acquire(id, path string, a *automaticImage) error {
 	if err != nil {
 		return err
 	}
-	if marked.Image.Generation != ref.Generation || marked.Image.Digest != ref.Digest {
+	if marked.Image.Generation != ref.Generation || marked.Image.Digest != ref.Digest || len(marked.Image.Filestores) != len(ref.Filestores) {
 		return errors.New("checkpoint generation mismatch")
 	}
 	if _, err := os.Lstat(c.path(id)); !errors.Is(err, os.ErrNotExist) {

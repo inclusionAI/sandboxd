@@ -342,10 +342,10 @@ func (r *Handler) Restore(
 	if err != nil {
 		return err
 	}
-	if client, ok := r.runsc.(*Client); ok {
-		if client.Options.views != nil {
-			config.CheckpointDir, err = r.RestoreSource(config.CheckpointDir)
-		}
+	client, ok := r.runsc.(*Client)
+	automatic := ok && client.Options.AutomaticCheckpoints
+	if ok && client.Options.views != nil {
+		config.CheckpointDir, err = r.RestoreSource(config.CheckpointDir)
 		if err != nil {
 			return err
 		}
@@ -354,7 +354,7 @@ func (r *Handler) Restore(
 	if err != nil {
 		return fmt.Errorf("validate runsc checkpoint filestores: %w", err)
 	}
-	if managedFilestores && adoptDir == "" {
+	if !automatic && managedFilestores && adoptDir == "" {
 		return fmt.Errorf("managed file-backed tmpfs restore requires filestore artifacts")
 	}
 	rootOverlay, rootOverlaySize, err := r.resolveRootOverlay(
@@ -451,7 +451,7 @@ func (r *Handler) Restore(
 	var ready chan struct{}
 	var prepared *automaticImage
 	var prepErr error
-	if c, ok := r.runsc.(*Client); ok && c.Options.AutomaticCheckpoints {
+	if automatic {
 		ready = make(chan struct{})
 		go func() {
 			defer close(ready)

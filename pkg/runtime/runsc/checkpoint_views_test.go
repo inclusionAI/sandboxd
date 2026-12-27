@@ -29,7 +29,7 @@ func TestRetainedSharedSourceDirectory(t *testing.T) {
 	defer p.close()
 	require.NoError(t, c.candidates(o, &p))
 	require.Len(t, p.files, 1)
-	require.Len(t, p.Candidates, 2)
+	require.Len(t, p.Candidates, 3)
 	require.Equal(t, p.Candidates[0].DirFD, p.Candidates[1].DirFD)
 	require.NotEqual(t, p.Candidates[0].Role, p.Candidates[1].Role)
 	o.Origin.Digest = "invalid"
@@ -57,9 +57,12 @@ func TestRetainedCandidatesAfterHeadAdvance(t *testing.T) {
 	require.NoError(t, c.candidates(o, &p))
 	require.Len(t, p.files, 2)
 	require.Equal(t, copyCandidate{checkpointPagesName, "G1", head.Digest, head.Pages, head.Pages, 3}, p.Candidates[0])
-	require.Equal(t, copyCandidate{"filestore-0", "G0", base.Digest, *base.Root, *base.Root, 4}, p.Candidates[1])
+	require.Len(t, p.Candidates, 3)
+	for i, file := range []string{"filestore-0", "filestore-1"} {
+		require.Equal(t, copyCandidate{file, "G0", base.Digest, base.Filestores[i], base.Filestores[i], 4}, p.Candidates[i+1])
+	}
 	// Replacing an immutable member with a file of the same size must fail.
-	file := filepath.Join(artifactPath(c.roots.rw, base.Slot), "runsc", "filestore-0")
+	file := filepath.Join(artifactPath(c.roots.rw, base.Slot), "runsc", "filestore-1")
 	require.NoError(t, os.Remove(file))
 	require.NoError(t, os.WriteFile(file, []byte("xx"), 0600))
 	var bad copyProvider
@@ -151,10 +154,16 @@ func writeCompletedFixture(t *testing.T, c *checkpointViews, slot, gen string) {
 	t.Helper()
 	dir := filepath.Join(artifactPath(c.roots.rw, slot), "runsc")
 	require.NoError(t, os.MkdirAll(dir, 0700))
-	for _, file := range []string{checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
+	for _, file := range []string{checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0", "filestore-1"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(gen), 0600))
 	}
-	require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), map[string]any{"generation": gen, "pages_bytes": len(gen), "root": map[string]string{"file": "filestore-0"}}))
+	require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), map[string]any{
+		"version": 2, "generation": gen, "pages_bytes": len(gen),
+		"filestores": []map[string]any{
+			{"file": "filestore-0", "size_bytes": len(gen)},
+			{"file": "filestore-1", "size_bytes": len(gen)},
+		},
+	}))
 }
 
 func TestArtifactDeclaration(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 )
 
+const maxFileBackedTmpfsMounts = 16
 const filestoreCheckpointAnnotation = "sandbox.akernel.dev/filestore-checkpoint"
 const filestoreCheckpointFormat = "sidecar-v1"
 
@@ -43,6 +44,10 @@ type runscStorageConfig struct {
 // The per-sandbox marker survives a sandboxd restart and does not change the
 // checkpoint behavior of unrelated sandboxes when the node default is full.
 func (c *Client) useFilestoreSidecar(id string) (bool, error) {
+	if c.Options.AutomaticCheckpoints {
+		// runsc publishes all incremental members in its own manifest.
+		return false, nil
+	}
 	data, err := os.ReadFile(c.stateFilePath(id))
 	if os.IsNotExist(err) {
 		return false, nil
@@ -76,8 +81,8 @@ func (r *Handler) prepareFileBackedTmpfs(config runtimecore.StartConfig) (runtim
 	if len(storage.FileBackedTmpfsMounts) == 0 {
 		return config, false, nil
 	}
-	if len(storage.FileBackedTmpfsMounts) > 16 {
-		return config, false, fmt.Errorf("at most 16 file-backed tmpfs mounts are supported")
+	if len(storage.FileBackedTmpfsMounts) > maxFileBackedTmpfsMounts {
+		return config, false, fmt.Errorf("at most %d file-backed tmpfs mounts are supported", maxFileBackedTmpfsMounts)
 	}
 	remaining := config.WritableLayerLimitBytes
 	targets := []string{"/dev", "/proc", "/sys", "/run", "/tmp"}
@@ -123,6 +128,8 @@ func (r *Handler) prepareFileBackedTmpfs(config runtimecore.StartConfig) (runtim
 		}
 	}
 	config.WritableLayerLimitBytes = remaining
-	config.Annotations[filestoreCheckpointAnnotation] = filestoreCheckpointFormat
+	if c, ok := r.runsc.(*Client); !ok || !c.Options.AutomaticCheckpoints {
+		config.Annotations[filestoreCheckpointAnnotation] = filestoreCheckpointFormat
+	}
 	return config, true, nil
 }

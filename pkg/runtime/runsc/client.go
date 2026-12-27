@@ -184,8 +184,8 @@ func (c *Client) Create(ctx context.Context, args StartArgs) (retErr error) {
 	}
 	cmdArgs = append(cmdArgs, "--overlay2="+rootOverlay)
 	if c.Options.AutomaticCheckpoints {
-		if args.ManagedFilestores || args.FilestoreAdoptDir != "" {
-			return errors.New("automatic checkpoints cannot use separate managed filestores")
+		if args.FilestoreAdoptDir != "" {
+			return errors.New("incremental checkpoints cannot adopt full-mode filestores")
 		}
 		cmdArgs = append(cmdArgs, incrementalModeFlag)
 	}
@@ -722,9 +722,11 @@ func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
 // automaticImage holds one pinned directory and its restore descriptors.
 // runsc interprets the manifest and manages the generation.
 type automaticImage struct {
-	dir   int
-	files []*os.File
-	info  []os.FileInfo
+	dir      int
+	files    []*os.File
+	info     []os.FileInfo
+	manifest automaticManifest
+	digest   string
 }
 
 func (a *automaticImage) close() {
@@ -748,7 +750,9 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 		return nil, err
 	}
 	a := &automaticImage{dir: dfd}
-	for i, name := range []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
+	names := []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName}
+	for i := 0; i < len(names); i++ {
+		name := names[i]
 		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 		// A publisher only needs the manifest bytes. Keep the other
 		// identities pinned without opening additional data streams.
@@ -756,9 +760,6 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 			flags = unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW
 		}
 		fd, err := unix.Openat(dfd, name, flags, 0)
-		if i == 4 && errors.Is(err, unix.ENOENT) {
-			break
-		}
 		if err != nil {
 			a.close()
 			return nil, fmt.Errorf("open %s: %w", name, err)
@@ -771,6 +772,19 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 			return nil, fmt.Errorf("invalid checkpoint file %s", name)
 		}
 		a.info = append(a.info, st)
+		if i == 0 {
+			if err := a.readManifest(); err != nil {
+				a.close()
+				return nil, err
+			}
+			for _, store := range a.manifest.Filestores {
+				names = append(names, store.File)
+			}
+		}
+		if i == 3 && st.Size() != a.manifest.Pages || i >= 4 && st.Size() != a.manifest.Filestores[i-4].Size {
+			a.close()
+			return nil, fmt.Errorf("checkpoint file %s differs from manifest", name)
+		}
 		if !warm {
 			continue
 		}
@@ -778,7 +792,7 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 		// advisory errors and leave the pages stream entirely demand driven.
 		if i < 3 && st.Size() > 0 {
 			_ = unix.Fadvise(fd, 0, min(st.Size(), 1<<20), unix.FADV_WILLNEED)
-		} else if i == 4 && st.Size() >= 4096 {
+		} else if i >= 4 && st.Size() >= 4096 {
 			_ = unix.Fadvise(fd, 0, 4096, unix.FADV_WILLNEED)
 			_ = unix.Fadvise(fd, st.Size()-4096, 4096, unix.FADV_WILLNEED)
 		}
@@ -808,7 +822,7 @@ func (a *automaticImage) retain(pins string) error {
 	return nil
 }
 
-// Keep the two lazy readers alive when an unlink on another client would
+// Keep the lazy readers alive when an unlink on another client would
 // invalidate an open descriptor. runsc delete owns the instance directory.
 func retainOrigin(dfd int, f *os.File, st os.FileInfo, path string) (*os.File, error) {
 	if err := unix.Linkat(dfd, f.Name(), unix.AT_FDCWD, path, 0); err == nil {

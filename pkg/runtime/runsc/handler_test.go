@@ -56,7 +56,7 @@ func TestNewRunscHandlerPropagatesCheckpointOptions(t *testing.T) {
 				cfg.RuntimeConfig.FilestoreDir = filepath.Join(base, "filestore")
 				cfg.RuntimeConfig.Runsc.CheckpointMode = mode
 				bin := filepath.Join(base, "runsc")
-				assert.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho --checkpoint-mode\n"), 0755))
+				assert.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho --checkpoint-mode filestores-v2\n"), 0755))
 				cfg.RuntimeConfig.Runsc.CheckpointDirectIO = true
 				cfg.RuntimeConfig.Runsc.BackgroundRestore = background
 				handler, err := NewHandler(cfg, bin, nil)
@@ -112,10 +112,17 @@ func TestRunscProbeChecksModeValue(t *testing.T) {
 	require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
 case "$1" in
   --checkpoint-mode=incremental) exit 128 ;;
-  *) echo --checkpoint-mode ;;
+  *) echo --checkpoint-mode filestores-v2 ;;
 esac
 `), 0755))
 	require.ErrorContains(t, probeRunscFlags(context.Background(), bin, false, false, true, false), "--checkpoint-mode=incremental")
+}
+
+func TestRunscProbeRejectsSingleStoreIncremental(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "runsc")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho --checkpoint-mode\n"), 0755))
+	require.ErrorContains(t, probeRunscFlags(t.Context(), bin, false, false, true, false), "filestores-v2")
+	require.NoError(t, probeRunscFlags(t.Context(), bin, false, false, false, false))
 }
 
 func TestNewRunscHandlerRejectsMissingFilestore(t *testing.T) {
@@ -134,7 +141,7 @@ func TestNewRunscHandlerNormalizesRelativeFilestoreDir(t *testing.T) {
 	script := `#!/bin/sh
 case "$*" in
   *"--help"*|*"flags"*)
-    echo --checkpoint-mode
+    echo --checkpoint-mode filestores-v2
     ;;
 esac
 exit 0
