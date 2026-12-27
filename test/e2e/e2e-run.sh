@@ -1008,6 +1008,12 @@ run_checkpoint_restore_check() {
 	memory_mb="$(checkpoint_memory_mb "${runtime}" "${RUNSC_PLATFORM}")"
 	local extra_config_args=()
 	local checkpoint_mount_args=()
+	if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+		extra_config_args=(
+			--extra-config
+			'{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":16}]}'
+		)
+	fi
 	if [ "${runtime}" = "firecracker" ] || [ "${runtime}" = "firecracker-pvm" ]; then
 		extra_config_args=(
 			--extra-config
@@ -1091,6 +1097,10 @@ run_checkpoint_restore_check() {
         checkpoint_dir="${checkpoint_root}/${checkpoint_index}"
         sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c \
             "printf '%s\\n' '${checkpoint_index}' > /var/checkpoint-generation"
+        if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+            sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c \
+                "echo '${checkpoint_index}' > /var/lib/akernel-image-snapshots/generation"
+        fi
         restore_floor="${before}"
         log "checkpointing ${suffix} source ${checkpoint_index}/${checkpoint_count}"
         checkpoint-restore \
@@ -1105,7 +1115,9 @@ run_checkpoint_restore_check() {
         # Accept both the legacy v1 single-file archive and the v2 directory
         # layout (manifest.json + vmstate + memory + overlay.ext4).
         if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
-            jq -e '.version == 1 and (.generation | length > 0) and .root.file == "filestore-0"' \
+            jq -e '.version == 2 and (.generation | length > 0) and
+                   ([.filestores[].file] == ["filestore-0", "filestore-1"]) and
+                   ([.filestores[].resource_path] == ["/", "/var/lib/akernel-image-snapshots"])' \
                 "${checkpoint_dir}/runsc/manifest.json" >/dev/null ||
                 fail "${suffix} invalid automatic checkpoint"
         elif [ ! -s "${checkpoint_dir}/checkpoint.img" ] &&
@@ -1214,6 +1226,10 @@ run_checkpoint_restore_check() {
         /bin/cat /var/checkpoint-generation)"
     assert_eq "${restored_generation}" "${checkpoint_count}" \
         "${suffix} restored the final checkpoint"
+    if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+        assert_eq "$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /var/lib/akernel-image-snapshots/generation)" \
+            "${checkpoint_count}" "${suffix} restored managed mount generation"
+    fi
     if ! sbox_cmd exec "${SANDBOX_ID}" \
         /bin/sh -c 'test ! -e /var/checkpoint-restarted'; then
         fail "${suffix} restore re-executed the sandbox entrypoint"
@@ -1270,7 +1286,7 @@ run_checkpoint_restore_check() {
             hosts_dir="${checkpoint_root}/hosts-${hosts_state}"
             checkpoint-restore --action checkpoint --socket "${SOCKET}" \
                 --sandbox-id "${SANDBOX_ID}" --checkpoint-dir "${hosts_dir}" \
-                --checkpoint-timeout-seconds 180 --leave-running=true
+                --checkpoint-timeout-seconds 180 --compress="${compress}" --leave-running=true
             sbox_cmd delete "${SANDBOX_ID}"
             SANDBOX_ID="${target_id}-hosts-${hosts_state}"
             restored_hosts_id="$(checkpoint-restore --action restore --socket "${SOCKET}" \
@@ -1438,6 +1454,12 @@ run_runsc_clone_check() {
     sbox_cmd exec "${clone_id}" /bin/sh -c 'echo clone > /var/filestore-clone-isolation'
     assert_eq "$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /var/filestore-clone-isolation)" \
         "original" "runsc restored clones have private writable state"
+    if [ "${RUNSC_CHECKPOINT_MODE}" = incremental ]; then
+        local marker=/var/lib/akernel-image-snapshots/clone
+        sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c "echo source > ${marker}"
+        sbox_cmd exec "${clone_id}" /bin/sh -c "test ! -e ${marker} && echo clone > ${marker}"
+        assert_eq "$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat "${marker}")" "source" "private managed mount"
+    fi
     after_hash="$(sha256sum "${saved[@]}")"
     assert_eq "${after_hash}" "${before_hash}" "runsc restore must not mutate filestore artifacts"
     sbox_cmd delete "${clone_id}"
@@ -1449,6 +1471,9 @@ run_runsc_clone_check() {
         --checkpoint-dir "${restored_point}" >/dev/null
     assert_eq "$(sbox_cmd exec "${clone_id}" /bin/cat /var/filestore-clone-isolation)" \
         "original" "runsc checkpoint after restore preserves writable state"
+    if [ "${RUNSC_CHECKPOINT_MODE}" = incremental ]; then
+        assert_eq "$(sbox_cmd exec "${clone_id}" /bin/cat "${marker}")" "source" "restored managed mount"
+    fi
     sbox_cmd delete "${clone_id}"
 }
 

@@ -156,7 +156,10 @@ func TestRunscPublication(t *testing.T) {
 				require.NoError(t, err)
 				start := svc.StartConfig{ID: id, Rootfs: guest, DisableCgroup: true, Cwd: "/", Command: []string{"/probe"}, WritableLayerLimitBytes: 128 << 20, Stderr: filepath.Join(root, "err"), Network: &networkmanager.NetResource{Interface: iface, Ip: net.IPv4(10, 0, 0, 2), Gateway: net.IPv4(10, 0, 0, 1), Mask: net.CIDRMask(24, 32)}, CheckpointDir: origin}
 				if scenario == "layers" || strings.HasPrefix(scenario, "retained") {
-					start.ExtraConfig = `{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":64}]}`
+					req := &api.StartRequest{WritableLayerLimitBytes: start.WritableLayerLimitBytes}
+					extra := map[string]json.RawMessage{"dind": []byte("true"), "dockerStorageMB": []byte("64")}
+					require.NoError(t, applyDinDStorage(req, extra, &dindLayout{}))
+					start.ExtraConfig = req.ExtraConfig
 				}
 				if scenario == "readonly" {
 					start.RootfsReadonly = true
