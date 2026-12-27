@@ -167,7 +167,21 @@ func rejectIncomplete(dir string) error {
 		if err != nil {
 			return err
 		}
+		// The direct restore RPC bypasses runsc's CLI layout check. A
+		// dangling link occupies the reserved name just like a regular file.
+		var full, incremental bool
 		for _, entry := range entries {
+			if sub == "" {
+				switch entry.Name() {
+				case "runsc":
+					incremental = true
+				case checkpointImageName, filestoreDirectoryName:
+					full = true
+				}
+				if full && incremental {
+					return errors.New("mixed full and incremental checkpoint layouts")
+				}
+			}
 			if entry.Name() == "incremental.json" {
 				return errors.New("legacy incremental.json checkpoint requires the original sandboxd and runsc pair")
 			}

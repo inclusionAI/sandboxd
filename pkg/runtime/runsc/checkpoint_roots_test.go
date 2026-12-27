@@ -65,6 +65,21 @@ func TestLegacyCheckpointReceipt(t *testing.T) {
 	require.ErrorContains(t, err, "legacy incremental.json")
 }
 
+func TestMixedRunscCheckpointLayouts(t *testing.T) {
+	for _, marker := range []string{checkpointImageName, filestoreDirectoryName} {
+		t.Run(marker, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "runsc"), 0700))
+			require.NoError(t, os.Symlink("missing", filepath.Join(dir, marker)))
+			img := filepath.Join(dir, checkpointImageName)
+			_, _, err := openRestoreFiles(img)
+			require.ErrorContains(t, err, "mixed full and incremental")
+			_, err = prepareAutomaticImage(img)
+			require.ErrorContains(t, err, "mixed full and incremental")
+		})
+	}
+}
+
 func TestIncompleteRestoreMarker(t *testing.T) {
 	for _, name := range []string{"memory-delta.json", "checkpoint.resume-publish.tmp", "filestores/filestores.resume-publish.tmp"} {
 		dir := t.TempDir()
