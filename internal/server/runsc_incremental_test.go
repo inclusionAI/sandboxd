@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"os"
 	"os/exec"
@@ -101,7 +102,7 @@ func TestRunscPublication(t *testing.T) {
 		return strings.TrimSpace(string(b))
 	}
 	run("cc", "-static", "-O2", "-o", filepath.Join(guest, "probe"), "testdata/publication.c")
-	for _, scenario := range []string{"full", "publish", "restart", "readonly", "chain", "parent", "retained"} {
+	for _, scenario := range []string{"full", "publish", "restart", "readonly", "chain", "parent", "retained", "layers", "retained-layers"} {
 		t.Run(scenario, func(t *testing.T) {
 			if scenario == "full" {
 				t.Setenv("TEST_RUNSC_FULL", "1")
@@ -111,7 +112,7 @@ func TestRunscPublication(t *testing.T) {
 			output, err := os.MkdirTemp(base, "public-")
 			require.NoError(t, err)
 			defer os.RemoveAll(output)
-			if scenario == "retained" {
+			if strings.HasPrefix(scenario, "retained") {
 				if os.Getenv("INCREMENTAL_RW") == "" || os.Getenv("INCREMENTAL_RO") == "" {
 					t.Skip("requires independent writable and read-only clients")
 				}
@@ -154,6 +155,9 @@ func TestRunscPublication(t *testing.T) {
 				iface, err := net.InterfaceByName(tap)
 				require.NoError(t, err)
 				start := svc.StartConfig{ID: id, Rootfs: guest, DisableCgroup: true, Cwd: "/", Command: []string{"/probe"}, WritableLayerLimitBytes: 128 << 20, Stderr: filepath.Join(root, "err"), Network: &networkmanager.NetResource{Interface: iface, Ip: net.IPv4(10, 0, 0, 2), Gateway: net.IPv4(10, 0, 0, 1), Mask: net.CIDRMask(24, 32)}, CheckpointDir: origin}
+				if scenario == "layers" || strings.HasPrefix(scenario, "retained") {
+					start.ExtraConfig = `{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":64}]}`
+				}
 				if scenario == "readonly" {
 					start.RootfsReadonly = true
 					start.WritableLayerLimitBytes = 0
@@ -200,20 +204,55 @@ func TestRunscPublication(t *testing.T) {
 			}
 			s, probe, restart := client("a", "")
 			want := probe("?")
+			reserve := func() string {
+				name := uuid.NewString()
+				require.NoError(t, os.Mkdir(filepath.Join(output, name), 0700))
+				return name
+			}
 			var saved string
+			var retire []string
 			switch scenario {
-			case "retained":
-				reserve := func() string {
-					name := uuid.NewString()
-					require.NoError(t, os.Mkdir(filepath.Join(output, name), 0700))
-					return name
+			case "layers", "retained-layers":
+				g0 := checkpoint(s, reserve(), true)
+				verifyLayerCapture(t, g0, 0, 3)
+				child, write, _ := client("b", g0)
+				other, sibling, _ := client("d", g0)
+				if rw == "" {
+					// The local filesystem preserves unlinked open files. A shared
+					// store keeps the generation until both readers have exited.
+					require.NoError(t, os.RemoveAll(g0))
 				}
+				require.Equal(t, want, write("?"))
+				initial := want
+				peer := sibling("1")
+				require.NotEqual(t, initial, peer)
+				require.Equal(t, initial, write("?"))
+				for i, change := range []string{"r", "d"} {
+					next := write(change)
+					require.NotEqual(t, want, next)
+					want = next
+					saved = checkpoint(child, reserve(), true)
+					verifyLayerCapture(t, saved, i+1, 1<<i)
+					require.Equal(t, want, write("?"))
+					require.Equal(t, peer, sibling("?"))
+					require.Equal(t, initial, probe("?"))
+					if i == 0 {
+						retire = append(retire, saved)
+					}
+				}
+				for _, running := range []api.SandboxServiceClient{other, child} {
+					_, err := running.Delete(ctx, &api.DeleteRequest{ID: id})
+					require.NoError(t, err)
+				}
+				retire = append(retire, g0)
+			case "retained":
 				g0 := checkpoint(s, reserve(), true)
 				child, write, recoverChild := client("b", g0)
 				require.Equal(t, want, write("?"))
 				childValue := write("1")
 				require.Equal(t, want, probe("?"))
 				g1 := checkpoint(child, reserve(), true)
+				verifyLayerCapture(t, g1, 1, 3)
 				want = write("2")
 				require.NotEqual(t, childValue, want)
 				name := reserve()
@@ -235,8 +274,8 @@ func TestRunscPublication(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, os.SameFile(before, after))
 				t.Log("retry preserved the original marker, retiring both parent generations")
-				require.NoError(t, os.RemoveAll(g0))
-				require.NoError(t, os.RemoveAll(g1))
+				verifyLayerCapture(t, saved, 2, 3)
+				retire = append(retire, g0, g1)
 			case "full":
 				saved = checkpoint(s, "full", false)
 				require.FileExists(t, filepath.Join(saved, "checkpoint.img"))
@@ -282,11 +321,41 @@ func TestRunscPublication(t *testing.T) {
 				_, err = s.Delete(ctx, &api.DeleteRequest{ID: id})
 				require.NoError(t, err)
 			}
+			for _, old := range retire {
+				require.NoError(t, os.RemoveAll(old))
+				require.NoDirExists(t, old)
+			}
 			_, read, _ := client("c", saved)
 			got := read("?")
 			require.Equal(t, want, got)
 			t.Logf("%s restored %s", scenario, got)
 		})
+	}
+}
+
+func verifyLayerCapture(t *testing.T, dir string, generation, changed int) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "runsc", "manifest.json"))
+	require.NoError(t, err)
+	var m struct {
+		Version    int
+		Filestores []struct {
+			ResourcePath       string `json:"resource_path"`
+			Written, Inherited int64
+		}
+	}
+	require.NoError(t, json.Unmarshal(b, &m))
+	require.Equal(t, 2, m.Version)
+	require.Len(t, m.Filestores, 2)
+	for i, layer := range m.Filestores {
+		require.Equal(t, []string{"/", "/var/lib/akernel-image-snapshots"}[i], layer.ResourcePath)
+		t.Logf("G%d %s written=%d inherited=%d", generation, layer.ResourcePath, layer.Written, layer.Inherited)
+		if changed&(1<<i) != 0 {
+			require.GreaterOrEqual(t, layer.Written, int64(4096))
+		}
+		if generation > 0 {
+			require.GreaterOrEqual(t, layer.Inherited, int64(4096))
+		}
 	}
 }
 

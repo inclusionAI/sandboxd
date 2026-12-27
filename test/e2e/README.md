@@ -96,6 +96,10 @@ The released runtime pin still predates that option. The automatic case
 fails preflight against it. The regular matrix exercises explicit full
 and the default policy.
 
+For incremental runtime qualification, run `go test -count=1 -v ./internal/server -run '^TestRunscPublication$'` as root inside disposable network and mount namespaces. Set `INCREMENTAL_RUNSC` to the matching binary, `INCREMENTAL_XFS` to a writable local directory, and `INCREMENTAL_RW` and `INCREMENTAL_RO` to independent clients of the same disposable storage prefix. Provide a static C toolchain, TAP and iproute2. The `layers` and `retained-layers` cases exercise real file-backed mounts, inherited and newly written bytes, private sibling writes, deletion of older generations and independent restore. The `retained` case injects a stopping sync failure and replays it after restarting the service.
+
+These storage cases do not run a Docker daemon. Before releasing a DinD-capable build, also use the [on-demand Docker flow](../../doc/checkpoint-restore.md#on-demand-docker-image-access) to save a running container with distinct root and Docker upper data. Change each layer separately and then together, verify inherited and written bytes on each mount, retire older images after the final reader exits, and restore on another node. Check process continuity, both payloads, private sibling writes and a subsequent save. Confirm that restore and private writes do not mutate the shared namespace or upload objects. Repeat with local storage and a dual-view store. A successful full-mode checkpoint does not qualify incremental mode.
+
 Targeted images download only the runtime payload selected by each case.
 
 Build the project-owned artifacts or run one matrix-equivalent case with:

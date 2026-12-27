@@ -29,16 +29,28 @@
 #include <time.h>
 #include <unistd.h>
 // Reopen on every read, including the first access after public deletion.
-static void storage(unsigned char value, int write_data) {
+static unsigned char layers[2];
+static void storage(unsigned char value, int mask) {
   const char *paths[] = {"/upper-probe", "/var/lib/akernel-image-snapshots/probe"};
   for (int i = 0; i < 2; ++i) {
+    int write_data = mask & (1 << i);
     int fd = open(paths[i], write_data ? O_CREAT | O_RDWR : O_RDONLY, 0600);
     assert(fd >= 0);
     unsigned char block[4096], expected[4096];
-    memset(expected, value + i + 1, sizeof(expected));
-    off_t off = 4096 * (8 + i);
+    // A page that must be inherited even when this layer changes.
+    memset(expected, 0x5a + i, sizeof(expected));
+    if (write_data && value == 0)
+      assert(pwrite(fd, expected, sizeof(expected), 0) == sizeof(expected));
+    assert(pread(fd, block, sizeof(block), 0) == sizeof(block));
+    assert(memcmp(block, expected, sizeof(block)) == 0);
     if (write_data)
+      layers[i] = value;
+    memset(expected, layers[i] + i + 1, sizeof(expected));
+    off_t off = 4096 * (8 + i);
+    if (write_data) {
       assert(pwrite(fd, expected, sizeof(expected), off) == sizeof(expected));
+      assert(fsync(fd) == 0);
+    }
     assert(pread(fd, block, sizeof(block), off) == sizeof(block));
     assert(memcmp(block, expected, sizeof(block)) == 0);
     assert(close(fd) == 0);
@@ -93,7 +105,7 @@ int main(int argc, char **argv) {
   if (readonly) {
     assert(open("/upper-probe", O_CREAT | O_RDWR, 0600) < 0 && errno == EROFS);
   } else {
-    storage(0, 1);
+    storage(0, 3);
   }
   for (;;) {
     int fd = accept(s, 0, 0);
@@ -120,7 +132,8 @@ int main(int argc, char **argv) {
     if (readonly) {
       assert(open("/upper-probe", O_CREAT | O_RDWR, 0600) < 0 && errno == EROFS);
     } else {
-      storage(*sh, cmd == '1' || cmd == '2');
+      int mask = cmd == 'r' ? 1 : cmd == 'd' ? 2 : childCmd != '?' ? 3 : 0;
+      storage(cmd, mask);
     }
     {
       unsigned char expected[4096] = {0};
@@ -140,8 +153,8 @@ int main(int argc, char **argv) {
       uint64_t w = *(const volatile uint64_t *)(p + i);
       hash = (hash ^ w) * UINT64_C(1099511628211);
     }
-    dprintf(fd, "%" PRIu64 " %u %u %u %u %u\n", hash, *sh, child[1],
-            p[8192], p[12288], p[16384]);
+    dprintf(fd, "%" PRIu64 " %u %u %u %u %u %u %u\n", hash, *sh,
+            child[1], p[8192], p[12288], p[16384], layers[0], layers[1]);
     close(fd);
   }
 }
