@@ -973,13 +973,13 @@ func (c *Client) Wait(ctx context.Context, id string) (int, error) {
 	}
 	conn, err := connectRPC(state.Sandbox.ControlSocketPath)
 	if err != nil {
-		return 0, fmt.Errorf("connect runsc control socket for %s: %w", id, err)
+		return 0, state.waitError(ctx, id, fmt.Errorf("connect runsc control socket for %s: %w", id, err))
 	}
 	defer conn.Close()
 
 	var status *uint32
 	if err := callContext(ctx, conn, contMgrWait, &id, &status); err != nil {
-		return 0, err
+		return 0, state.waitError(ctx, id, err)
 	}
 	return decodeWaitStatus(status)
 }
@@ -1127,6 +1127,7 @@ type containerState struct {
 		CheckpointPins     string `json:"checkpointPins"`
 		ControlSocketPath  string `json:"controlSocketPath"`
 		Pid                int    `json:"pid"`
+		PidIdentity        uint64 `json:"pidIdentity,omitempty"`
 	} `json:"sandbox"`
 }
 
@@ -1166,11 +1167,13 @@ func (c *Client) markStateRunning(id string) error {
 		return err
 	}
 
-	var raw map[string]any
+	// Decoding through float64 can round a pidfs inode and make a live
+	// sentry look like a different process on the next Wait.
+	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("parse runsc state %s: %w", path, err)
 	}
-	raw["status"] = "running"
+	raw["status"] = json.RawMessage(`"running"`)
 
 	out, err := json.Marshal(raw)
 	if err != nil {

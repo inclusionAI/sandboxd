@@ -86,13 +86,17 @@ type Module struct {
 // Sandbox memory is exposed as the separate SandboxMemUsage observation
 // field; consumers must explicitly adopt it for admission. The value is
 // omitted while no fresh sample exists.
+//
+// Storage reports logical capacity because schedulers subtract reservations.
+// StorageAvailable reports the current logical free space.
 type resourceInfo struct {
-	Cpu             int64                 `json:"cpu"`
-	Mem             int64                 `json:"mem"`
-	SandboxMemUsage *uint64               `json:"sandbox_mem_usage,omitempty"`
-	Xpu             []xpumanager.Resource `json:"xpu"`
-	Storage         *uint64               `json:"storage,omitempty"`
-	Features        []string              `json:"features"`
+	Cpu              int64                 `json:"cpu"`
+	Mem              int64                 `json:"mem"`
+	SandboxMemUsage  *uint64               `json:"sandbox_mem_usage,omitempty"`
+	Xpu              []xpumanager.Resource `json:"xpu"`
+	Storage          *uint64               `json:"storage,omitempty"`
+	StorageAvailable *uint64               `json:"storage_available,omitempty"`
+	Features         []string              `json:"features"`
 }
 
 type xpuProvider interface {
@@ -292,8 +296,10 @@ func (m *Module) start(refreshInterval time.Duration) error {
 			info.Xpu = m.xpu.Resources()
 		}
 		if m.ephemeralStorageReady {
-			storageBytes := m.ephemeralStorageAvailable
-			info.Storage = &storageBytes
+			capacity := m.ephemeralStorageCapacity
+			available := m.ephemeralStorageAvailable
+			info.Storage = &capacity
+			info.StorageAvailable = &available
 			info.Features = append(info.Features, storageQuotaFeature)
 		}
 		m.mu.RUnlock()
