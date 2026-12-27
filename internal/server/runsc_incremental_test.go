@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	api "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
+	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/inclusionAI/sandboxd/pkg/runtime/runsc"
@@ -424,4 +425,54 @@ exit 0
 	b, err := os.ReadFile(filepath.Join(dir, "checkpoint.img"))
 	require.NoError(t, err)
 	require.Equal(t, "sealed", string(b))
+}
+
+type rejectOwnerHandler struct{ *retainedStopTestHandler }
+
+func (*rejectOwnerHandler) ValidateCaptureOwner(context.Context, string, string, bool) (bool, error) {
+	return false, os.ErrPermission
+}
+
+func TestCheckpointPreflightTrailer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     codes.Code
+		rejected bool
+	}{
+		{"owner", codes.InvalidArgument, true},
+		{"nonempty", codes.FailedPrecondition, true},
+		{"stopping", codes.InvalidArgument, false},
+		{"pending", codes.FailedPrecondition, false},
+		{"started", codes.InvalidArgument, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dst := filepath.Join(root, "image")
+			h := &retainedStopTestHandler{checkpointTestHandler: newCheckpointTestHandler(), pending: tc.name == "pending"}
+			var handler svc.Handler = h
+			switch tc.name {
+			case "owner", "stopping":
+				handler = &rejectOwnerHandler{h}
+			case "nonempty":
+				require.NoError(t, os.Mkdir(dst, 0700))
+				require.NoError(t, os.WriteFile(filepath.Join(dst, "prior"), []byte("retained"), 0600))
+			case "started":
+				h.checkpointFn = func(context.Context, svc.CheckpointConfig) error { return errord.ErrInvalidArgument }
+			}
+			service := newTestService(t, map[string]svc.Handler{"runsc": handler})
+			const id = "sbox-trailer"
+			storeRunningSandbox(t, service, id, "runsc")
+			var trailer metadata.MD
+			_, err := publicationRPC(t, service, root).Checkpoint(t.Context(), &api.CheckpointRequest{
+				ID: id, CheckpointDir: dst, LeaveRunning: tc.name != "stopping", TimeoutSeconds: 5,
+			}, grpc.Trailer(&trailer))
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if tc.rejected {
+				require.Equal(t, []string{"not-started-v1"}, trailer.Get("x-checkpoint-outcome"))
+			} else {
+				require.Empty(t, trailer.Get("x-checkpoint-outcome"))
+			}
+			require.Equal(t, tc.name == "started", len(h.checkpoints) == 1)
+		})
+	}
 }

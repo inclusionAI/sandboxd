@@ -30,7 +30,9 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -130,6 +132,16 @@ func (h *sandboxService) Checkpoint(
 	if !retry && current.Status.Get().State() != runtime.SandboxState_SANDBOX_STATE_RUNNING {
 		return nil, errord.ToGRPCf(errord.ErrFailedPrecondition, "sandbox %s is not running", request.ID)
 	}
+	// Only a definitive preflight rejection of this live request allows the
+	// caller to roll back guest preparation. A pending stop, conflicting
+	// capture or lost reply must keep its reservation.
+	reject := func(err error) error {
+		if request.LeaveRunning && checkpointCtx.Err() == nil && status.Code(err) != codes.Canceled && status.Code(err) != codes.DeadlineExceeded {
+			_ = grpc.SetTrailer(ctx, metadata.Pairs("x-checkpoint-outcome", "not-started-v1"))
+		}
+		return err
+	}
+
 	// An external execution owner reserves a unique directory before capture.
 	// It alone may reclaim it after an uncertain outcome or failed outer sync.
 	var managed bool
@@ -137,14 +149,14 @@ func (h *sandboxService) Checkpoint(
 	if guard != nil {
 		managed, err = guard.ValidateCaptureOwner(ctx, request.ID, request.CheckpointDir, retry)
 		if err != nil {
-			return nil, errord.ToGRPCf(errord.ErrInvalidArgument, "checkpoint output: %v", err)
+			return nil, reject(errord.ToGRPCf(errord.ErrInvalidArgument, "checkpoint output: %v", err))
 		}
 	}
 	directory := &checkpointDirectory{path: request.CheckpointDir}
 	if !managed || !retry {
 		directory, err = prepareCheckpointOutputDirectory(request.CheckpointDir)
 		if err != nil {
-			return nil, errord.ToGRPC(err)
+			return nil, reject(errord.ToGRPC(err))
 		}
 	}
 	directory.external = managed
@@ -154,7 +166,7 @@ func (h *sandboxService) Checkpoint(
 		resource, resourceErr := h.sandboxManager.CollectResourceByID(request.ID)
 		if resourceErr != nil {
 			_ = directory.cleanup()
-			return nil, errord.ToGRPC(resourceErr)
+			return nil, reject(errord.ToGRPC(resourceErr))
 		}
 		cgroupPath = resource.Resources[config.ResourceNameCgroup]
 		resources = checkpointGuestMemoryResources(sandbox.Spec)
@@ -169,7 +181,7 @@ func (h *sandboxService) Checkpoint(
 		release, err = h.checkpointExtraImages(checkpointCtx, sandbox.Metadata.GetDindCollectionID(), directory.path)
 		if err != nil {
 			cleanupErr := directory.cleanup()
-			return nil, errord.ToGRPC(errors.Join(fmt.Errorf("prepare DinD checkpoint: %w", err), cleanupErr))
+			return nil, reject(errord.ToGRPC(errors.Join(fmt.Errorf("prepare DinD checkpoint: %w", err), cleanupErr)))
 		}
 	}
 	captureStarted := time.Now()
