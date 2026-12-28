@@ -1095,7 +1095,7 @@ func NewSandboxService(root, configPath string) (result SandboxService, retErr e
 		return nil, fmt.Errorf("create sandbox root: %w", err)
 	}
 	xpuMgr := xpumanager.New(
-		cfg.RuntimeConfig.RuntimeBinary[config.RuntimeNameRunsc],
+		cfg.RuntimeConfig.RunscNVProxyBinary(),
 		cfg.RuntimeConfig.RuntimeBinary[config.RuntimeNameRunc] != "",
 		sandboxRoot,
 		cfg.XPUConfig,

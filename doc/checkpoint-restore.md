@@ -115,6 +115,8 @@ Runsc checkpoints preserve managed `/etc/hosts` contents and existence, includin
 
 The experimental `incremental` policy delegates incremental tracking and publication to a matching Systrap runsc build. It requires no parent path, generation selection, or Python composer. Use the complete matching runtime bundle on both nodes. The default remains `full`.
 
+Incremental runsc does not support NVIDIA GPUs because dirty tracking cannot observe device DMA. Use `full` for runsc GPU workloads. An eligible runc runtime can still serve its supported GPU models on the same node.
+
 ```toml
 [plugin.runtime.checkpoint_sync]
 sync_output = true

@@ -85,6 +85,55 @@ func TestNVIDIARuntimeSupportIsIndependent(t *testing.T) {
 	assert.True(t, provider.SupportsRuntime(config.RuntimeNameRunsc))
 }
 
+func TestRunscCheckpointGPUAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode    string
+		runc, nvproxy bool
+	}{
+		{"default", "", false, true},
+		{"full", "full", false, true},
+		{"incremental", "incremental", false, false},
+		{"mixed", " Incremental ", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.RuntimeConfig{
+				RuntimeBinary: map[string]string{config.RuntimeNameRunsc: "runsc"},
+				Runsc:         config.RunscConfig{CheckpointMode: tc.mode},
+			}
+			gpu := testNVIDIAProvider(t)
+			gpu.runscReady = false
+			gpu.runscBinary = cfg.RunscNVProxyBinary()
+			gpu.runcEnabled = tc.runc
+			gpu.run = func(context.Context, string, ...string) ([]byte, error) {
+				require.True(t, tc.nvproxy)
+				return []byte("570.195.03\n"), nil
+			}
+			require.NoError(t, gpu.configureRuntimeSupport(t.Context(), "570.195.03"))
+			device := gpu.devices[0]
+			device.ProductModel = "tesla-t4"
+			gpu.devices[0] = device
+			gpu.resources = buildResources(gpu.devices)
+			manager := &Manager{providers: map[string]Provider{TypeGPU: gpu}}
+			req := []*api.XpuAllocation{{Type: TypeGPU, DeviceIds: []uint32{0}}}
+			require.NoError(t, manager.ValidateRuntime(config.RuntimeNameRunsc, nil))
+			err := manager.ValidateRuntime(config.RuntimeNameRunsc, req)
+			if tc.nvproxy {
+				require.NoError(t, err)
+				require.Equal(t, gpu.Resources(), manager.Resources())
+			} else {
+				require.ErrorIs(t, err, errord.ErrInvalidArgument)
+				if tc.runc {
+					require.NoError(t, manager.ValidateRuntime(config.RuntimeNameRunc, req))
+					require.Equal(t, []Resource{{Type: TypeGPU, ProductModel: "tesla-t4", DeviceIDs: []uint32{0}}}, manager.Resources())
+				} else {
+					require.Empty(t, manager.Resources())
+				}
+			}
+			require.Empty(t, gpu.leases)
+		})
+	}
+}
+
 func TestParseNVIDIAInfoAndResources(t *testing.T) {
 	driver, devices, err := parseNVIDIAInfo(sampleNvidiaInfo)
 	require.NoError(t, err)

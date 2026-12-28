@@ -428,6 +428,16 @@ func NormalizeRunscCheckpointMode(value string) (string, error) {
 	}
 }
 
+// RunscNVProxyBinary returns the runsc binary eligible for GPU discovery.
+// Incremental dirty tracking cannot observe device DMA, even before the
+// first checkpoint. Leave runc discovery independent on mixed nodes.
+func (c *RuntimeConfig) RunscNVProxyBinary() string {
+	if mode, err := NormalizeRunscCheckpointMode(c.Runsc.CheckpointMode); err != nil || mode != CheckpointModeFull {
+		return ""
+	}
+	return c.RuntimeBinary[RuntimeNameRunsc]
+}
+
 // NormalizeCPULimitMode validates the configured CPU control mode. An empty
 // value selects quota, the default enforcement mode.
 func NormalizeCPULimitMode(value string) (string, error) {
