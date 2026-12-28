@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
+	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
@@ -517,6 +518,13 @@ func (c *Client) Checkpoint(
 	}
 	args = append(args, "--image-path", imageDir, id)
 	if err := c.runCheckpoint(ctx, id, args, nil); err != nil {
+		// Atomic publication can precede CLI failure. Once runsc clears
+		// its stop intent there may be no other copy to retry from.
+		if c.Options.AutomaticCheckpoints && !leaveRunning {
+			if _, statErr := os.Lstat(filepath.Join(imageDir, "runsc")); !errors.Is(statErr, os.ErrNotExist) {
+				return errors.Join(runtimecore.ErrCheckpointOutputUncertain, err, statErr)
+			}
+		}
 		return err
 	}
 	if sidecar {

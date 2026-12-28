@@ -39,6 +39,10 @@ type Handler interface {
 // caller owns the checkpoint and may retry source termination through Delete.
 var ErrCheckpointSourceStopPending = errors.New("checkpoint sealed, source stop unconfirmed")
 
+// ErrCheckpointOutputUncertain protects a stopping capture after a lost
+// result. Its output may be the only recovery copy. Never treat it as sealed.
+var ErrCheckpointOutputUncertain = errors.New("stopping checkpoint output unconfirmed")
+
 // CheckpointHandler is an optional capability implemented by runtimes that
 // can save and restore caller-owned checkpoint artifacts.
 type CheckpointHandler interface {

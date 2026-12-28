@@ -217,6 +217,13 @@ func (h *sandboxService) Checkpoint(
 				return nil, status.Errorf(codes.FailedPrecondition, "CHECKPOINT_PUBLISH_PENDING: %s: %v", request.ID, captureErr)
 			}
 		}
+		if errors.Is(captureErr, svc.ErrCheckpointOutputUncertain) {
+			code := codes.Unavailable
+			if checkpointCtx.Err() != nil {
+				code = status.FromContextError(checkpointCtx.Err()).Code()
+			}
+			return nil, status.Errorf(code, "CHECKPOINT_OUTPUT_UNCERTAIN: retained at %s: %v", directory.path, captureErr)
+		}
 		if checkpointCtx.Err() != nil {
 			captureErr = checkpointCtx.Err()
 		}

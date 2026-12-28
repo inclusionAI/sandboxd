@@ -134,6 +134,8 @@ The adapter supplies the normal OCI bundle, TAP and managed host files. On resto
 
 Request uncompressed checkpoints. This mode supports memory-only images, the writable root layer and up to 16 additional anonymous file-backed tmpfs mounts. The automatic policy enables tracking internally. Omit both roots for a single view. For a single view, if a stopping publication reports `CHECKPOINT_PUBLISH_PENDING`, retain the source and retry the stopping request into an empty output directory. For two views, follow the [reserved-directory retry rules](#dual-view-incremental-checkpoints). Incomplete captures without valid recovery metadata require inspection. Runtime publication and the outer sandboxd sync are separate barriers.
 
+If a single-view stopping request returns `CHECKPOINT_OUTPUT_UNCERTAIN` or loses its reply, preserve the entire output directory. The source may have exited and the runtime may have published its only image. Verify recovery before discarding it. Do not assume outer synchronization completed or retry into that directory.
+
 Incremental mode requires a runsc build advertising `filestores-v2` in `runsc --checkpoint-mode=incremental flags`. The runtime binds each member to its container and mount destination. Sandboxd checks the member names and sizes, opens the files in manifest order and retains them together. With two views, each origin filestore has its own checked publication source. The execution owner still holds one artifact per generation. Missing members, old incremental manifests and full-mode sidecars cannot be used as incremental inputs. Upgrade or roll back the paired binaries together after draining pending work.
 
 ### Migrating from the experimental daemon publisher

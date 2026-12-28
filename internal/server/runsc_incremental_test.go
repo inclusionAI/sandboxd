@@ -102,10 +102,23 @@ func TestRunscPublication(t *testing.T) {
 		return strings.TrimSpace(string(b))
 	}
 	run("cc", "-static", "-O2", "-o", filepath.Join(guest, "probe"), "testdata/publication.c")
-	for _, scenario := range []string{"full", "publish", "restart", "readonly", "chain", "parent", "retained", "layers", "retained-layers"} {
+	for _, scenario := range []string{"full", "publish", "lost-exit", "restart", "readonly", "chain", "parent", "retained", "layers", "retained-layers"} {
 		t.Run(scenario, func(t *testing.T) {
 			if scenario == "full" {
 				t.Setenv("TEST_RUNSC_FULL", "1")
+			}
+			if scenario == "lost-exit" {
+				// Fail the CLI only after the real stopping command has
+				// published the image and removed its recovery intent.
+				wrapper := filepath.Join(base, "fail-after-checkpoint")
+				require.NoError(t, os.WriteFile(wrapper, []byte(`#!/bin/sh
+case " $* " in
+  *" checkpoint "*) "$REAL_RUNSC" "$@" && exit 42; exit 1 ;;
+  *) exec "$REAL_RUNSC" "$@" ;;
+esac
+`), 0700))
+				t.Setenv("REAL_RUNSC", bin)
+				t.Setenv("INCREMENTAL_RUNSC", wrapper)
 			}
 			ctx := context.Background()
 			rw, ro := "", ""
@@ -215,6 +228,11 @@ func TestRunscPublication(t *testing.T) {
 			var saved string
 			var retire []string
 			switch scenario {
+			case "lost-exit":
+				saved = filepath.Join(output, reserve())
+				_, err = s.Checkpoint(ctx, &api.CheckpointRequest{ID: id, CheckpointDir: saved, TimeoutSeconds: 90})
+				require.ErrorContains(t, err, "CHECKPOINT_OUTPUT_UNCERTAIN")
+				require.ErrorContains(t, err, "exit status 42")
 			case "layers", "retained-layers":
 				g0 := checkpoint(s, reserve(), true)
 				verifyLayerCapture(t, g0, 0, 3)
@@ -469,6 +487,66 @@ func TestRunscPreflight(t *testing.T) {
 	cfg.RuntimeConfig.Runsc.Platform = "systrap"
 	cfg.RuntimeConfig.Runsc.CheckpointMode = "reflink"
 	check(bin, "full or incremental")
+}
+
+func TestLocalIncrementalStopOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		pending, keep bool
+	}{
+		{"success", "exit 0", false, true},
+		{"lost-reply", "exit 42", false, true},
+		{"timeout", "exec sleep 30", false, true},
+		{"pending", "exit 42", true, true},
+		{"before-publish", "exit 42", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			bin := filepath.Join(root, "runsc")
+			script := `#!/bin/sh
+set -eu
+while [ "$1" != "--image-path" ]; do shift; done
+printf hosts > "$2/hosts"
+`
+			if tc.name != "before-publish" {
+				script += "mkdir \"$2/runsc\" && printf saved > \"$2/runsc/checkpoint.img\"\n"
+			}
+			require.NoError(t, os.WriteFile(bin, []byte(script+tc.command), 0700))
+			const id = "sbox-local"
+			client := runsc.NewClient(bin, root)
+			client.Options.AutomaticCheckpoints = true
+			h := &pendingOrphanTestHandler{checkpointTestHandler: newCheckpointTestHandler(), orphanID: id}
+			h.checkpointFn = func(ctx context.Context, cfg svc.CheckpointConfig) error {
+				h.pending.Store(tc.pending)
+				return client.Checkpoint(ctx, cfg.ID, cfg.Directory, false, cfg.LeaveRunning)
+			}
+			s := newTestService(t, map[string]svc.Handler{"runsc": h})
+			storeRunningSandbox(t, s, id, "runsc")
+			dir := filepath.Join(root, "saved")
+			_, err := s.Checkpoint(t.Context(), &api.CheckpointRequest{ID: id, CheckpointDir: dir, TimeoutSeconds: 1})
+			switch tc.name {
+			case "success":
+				require.NoError(t, err)
+			case "pending":
+				require.ErrorContains(t, err, "CHECKPOINT_PUBLISH_PENDING")
+			case "timeout":
+				require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+			case "lost-reply":
+				require.ErrorContains(t, err, "CHECKPOINT_OUTPUT_UNCERTAIN")
+			default:
+				require.Error(t, err)
+			}
+			require.Len(t, h.checkpoints, 1)
+			if !tc.keep {
+				require.NoDirExists(t, dir)
+				return
+			}
+			require.FileExists(t, filepath.Join(dir, "hosts"))
+			data, err := os.ReadFile(filepath.Join(dir, "runsc", "checkpoint.img"))
+			require.NoError(t, err)
+			require.Equal(t, "saved", string(data))
+		})
+	}
 }
 
 func TestStoppedCheckpointInheritedOutputPipe(t *testing.T) {
