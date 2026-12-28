@@ -40,7 +40,7 @@ func TestDualSource(t *testing.T) {
 	defer origin.Close()
 	host := strings.TrimPrefix(origin.URL, "http://")
 	image := host + "/team/app:v1"
-	seedNydusRegistry(t, origin, image)
+	seedNydusVersion(t, origin, image, "5")
 	var status atomic.Int32
 	var gets atomic.Int32
 	owner := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +110,18 @@ func TestDualSource(t *testing.T) {
 	pinned, ok, err := c.ResolveSource(ctx, image)
 	if err != nil || !ok || !strings.Contains(pinned, "@sha256:") || gets.Load() != 0 || hits.Load() == 0 {
 		t.Fatalf("pin %s %v %v", pinned, ok, err)
+	}
+	for _, version := range []string{"6", "", "7"} {
+		tag := image + "-other" + version
+		seedNydusVersion(t, origin, tag, version)
+		got, matched, err := c.ResolveSource(ctx, tag)
+		if err != nil || matched || got != tag {
+			t.Fatalf("version %q claimed: %s %v", version, got, err)
+		}
+		before := hits.Load()
+		if _, _, err := c.FetchAndExtractBootstrap(ctx, got, t.TempDir(), ""); err != nil || hits.Load() != before || gets.Load() != 0 {
+			t.Fatalf("version %q left original bootstrap path: %v", version, err)
+		}
 	}
 	mirrorDown.Store(true)
 	if g := imageregistry.PullSources(host + "/team/app2:v1"); g != nil {

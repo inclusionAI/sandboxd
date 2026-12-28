@@ -70,7 +70,7 @@ func (c *RegistryClient) verifyReferrer(ctx context.Context, source name.Digest,
 		return "", fmt.Errorf("Nydus subject does not match %s", source.Name())
 	}
 	bootstrap := m.Layers[len(m.Layers)-1].Annotations
-	if bootstrap[LayerAnnotationNydusBootstrap] != "true" || bootstrap["containerd.io/snapshot/nydus-fs-version"] != "5" {
+	if !isV5Bootstrap(bootstrap) {
 		return "", fmt.Errorf("expected a RAFS v5 bootstrap")
 	}
 	config, _, err := c.shared.Metadata(ctx, source.Context().Digest(m.Config.Digest.String()).Name(), "blobs", false)
@@ -85,6 +85,10 @@ func (c *RegistryClient) verifyReferrer(ctx context.Context, source name.Digest,
 		return "", fmt.Errorf("Nydus source label does not match %s", source.Name())
 	}
 	return backend.Name(), nil
+}
+
+func isV5Bootstrap(annotations map[string]string) bool {
+	return annotations[LayerAnnotationNydusBootstrap] == "true" && annotations["containerd.io/snapshot/nydus-fs-version"] == "5"
 }
 
 func validMetadata(d v1.Descriptor) bool {

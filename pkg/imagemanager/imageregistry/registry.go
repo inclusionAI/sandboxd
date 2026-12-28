@@ -171,10 +171,13 @@ func (c *Client) remoteOptions(ctx context.Context, proxy string) []remote.Optio
 	if _, bootstrap := ctx.Value(rateLimitCancelKey{}).(context.CancelCauseFunc); !bootstrap {
 		tr = pullTransport{tr}
 	}
+	return append(imageOptions(ctx, tr), remote.WithAuthFromKeychain(c.keychain))
+}
+
+func imageOptions(ctx context.Context, tr http.RoundTripper) []remote.Option {
 	return []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithPlatform(v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}),
-		remote.WithAuthFromKeychain(c.keychain),
 		remote.WithTransport(tr),
 		remote.WithRetryBackoff(remote.Backoff{Steps: 1}),
 		remote.WithRetryStatusCodes(),

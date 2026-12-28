@@ -339,6 +339,11 @@ func TestNydusBootstrapProxyFallback(t *testing.T) {
 
 func seedNydusRegistry(t *testing.T, origin *httptest.Server, imageURL string) string {
 	t.Helper()
+	return seedNydusVersion(t, origin, imageURL, "")
+}
+
+func seedNydusVersion(t *testing.T, origin *httptest.Server, imageURL, version string) string {
+	t.Helper()
 	const content = "valid-bootstrap"
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -355,8 +360,12 @@ func seedNydusRegistry(t *testing.T, origin *httptest.Server, imageURL string) s
 	if err != nil {
 		t.Fatal(err)
 	}
+	annotations := map[string]string{LayerAnnotationNydusBootstrap: "true"}
+	if version != "" {
+		annotations["containerd.io/snapshot/nydus-fs-version"] = version
+	}
 	img, err := mutate.Append(empty.Image, mutate.Addendum{
-		Layer: layer, Annotations: map[string]string{LayerAnnotationNydusBootstrap: "true"},
+		Layer: layer, Annotations: annotations,
 	})
 	if err != nil {
 		t.Fatal(err)

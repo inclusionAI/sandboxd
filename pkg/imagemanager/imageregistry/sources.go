@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -43,7 +42,9 @@ type Sources struct {
 	Mirrors       map[string]string
 	Repositories  []string
 	Routes        map[string][]string
+	ref           name.Reference
 	endpoints     []string
+	transport     *http.Transport
 }
 
 // PullSources returns the configured mirror and owners for the image's repository.
@@ -62,25 +63,34 @@ func PullSources(image string) *Sources {
 	if err != nil || json.Unmarshal(b, &g) != nil || !slices.Contains(g.Repositories, ref.Context().Name()) {
 		return nil
 	}
-	cache := g.Mirrors[ref.Context().RegistryStr()]
 	owners := g.Routes[ref.Context().Name()]
 	if len(owners) == 0 || len(owners) > 2 {
 		return nil
 	}
-	g.endpoints = []string{cache}
-	for _, owner := range owners {
-		if !slices.Contains(g.endpoints, owner) {
-			g.endpoints = append(g.endpoints, owner)
-		}
-	}
-	if len(g.endpoints) < 2 {
-		return nil
-	}
-	for _, ep := range g.endpoints {
+	for _, ep := range append([]string{g.Mirrors[ref.Context().RegistryStr()]}, owners...) {
 		u, err := url.Parse(ep)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || ep != "https://"+u.Host || u.User != nil {
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || ep != "https://"+u.Host {
 			return nil
 		}
+		if !slices.Contains(g.endpoints, u.Host) {
+			g.endpoints = append(g.endpoints, u.Host)
+		}
+	}
+	ca, err := os.ReadFile(g.CA)
+	roots := x509.NewCertPool()
+	if len(g.endpoints) < 2 || err != nil || !roots.AppendCertsFromPEM(ca) {
+		return nil
+	}
+	cert, err := tls.LoadX509KeyPair(g.Cert, g.Key)
+	if err != nil {
+		return nil
+	}
+	g.ref = ref
+	g.transport = &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
+		TLSHandshakeTimeout:   500 * time.Millisecond,
+		ResponseHeaderTimeout: time.Second,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{cert}},
 	}
 	return &g
 }
@@ -97,7 +107,7 @@ func (t sourceTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	q := r.Clone(r.Context())
 	q.URL.Scheme = "https"
-	q.URL.Host = strings.TrimPrefix(t.endpoint, "https://")
+	q.URL.Host = t.endpoint
 	q.Host = t.host
 	q.Header.Del("Authorization")
 	q.Header.Del("Proxy-Authorization")
@@ -115,7 +125,12 @@ func (t sourceTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // Try runs one bounded attempt per endpoint. A failed config or layer fetch
 // restarts the whole attempt at the next endpoint with the same pinned digest.
-func (g *Sources) Try(ctx context.Context, limit time.Duration, fn func(context.Context, string) error) bool {
+func (g *Sources) Try(ctx context.Context, limit time.Duration, fn func(context.Context, name.Reference, v1.Image) error) bool {
+	if g == nil {
+		return false
+	}
+	defer g.transport.CloseIdleConnections()
+	repo := g.ref.Context()
 	for _, ep := range g.endpoints {
 		if ctx.Err() != nil {
 			return false
@@ -129,7 +144,12 @@ func (g *Sources) Try(ctx context.Context, limit time.Duration, fn func(context.
 			budget = min(budget, time.Until(d)/2)
 		}
 		attempt, cancel := context.WithTimeout(ctx, budget)
-		err := fn(attempt, ep)
+		// Optional endpoints authenticate with mTLS only, never the origin keychain.
+		tr := sourceTransport{g.transport, ep, repo.RegistryStr(), repo.RepositoryStr()}
+		img, err := remote.Image(g.ref, imageOptions(attempt, tr)...)
+		if err == nil {
+			err = fn(attempt, g.ref, img)
+		}
 		cancel()
 		var response *remoteTransport.Error
 		miss := errors.As(err, &response) && response.StatusCode == http.StatusNotFound
@@ -184,51 +204,4 @@ func (c *circuit) finish(failed bool, now time.Time) {
 	if c.failures >= 3 {
 		c.until = now.Add(5 * time.Second)
 	}
-}
-
-// Image uses a separate trust store and never shares the origin keychain.
-func (g *Sources) Image(ctx context.Context, image, endpoint string) (v1.Image, error) {
-	ref, err := name.ParseReference(NormalizeImageRef(image))
-	if err != nil {
-		return nil, err
-	}
-	if !slices.Contains(g.Repositories, ref.Context().Name()) || !slices.Contains(g.endpoints, endpoint) {
-		return nil, errors.New("repository outside source scope")
-	}
-	ca, err := os.ReadFile(g.CA)
-	if err != nil {
-		return nil, err
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(ca) {
-		return nil, errors.New("invalid source CA")
-	}
-	cert, err := tls.LoadX509KeyPair(g.Cert, g.Key)
-	if err != nil {
-		return nil, err
-	}
-	tr := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
-		TLSHandshakeTimeout:   500 * time.Millisecond,
-		IdleConnTimeout:       10 * time.Second,
-		ResponseHeaderTimeout: time.Second,
-		TLSClientConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			RootCAs:      roots,
-			Certificates: []tls.Certificate{cert},
-		},
-	}
-	transport := sourceTransport{
-		base:     tr,
-		endpoint: endpoint,
-		host:     ref.Context().RegistryStr(),
-		repo:     ref.Context().RepositoryStr(),
-	}
-	return remote.Image(ref,
-		remote.WithContext(ctx),
-		remote.WithTransport(transport),
-		remote.WithPlatform(v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}),
-		remote.WithRetryBackoff(remote.Backoff{Steps: 1}),
-		remote.WithRetryStatusCodes(),
-	)
 }
