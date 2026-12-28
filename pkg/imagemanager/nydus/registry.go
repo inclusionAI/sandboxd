@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -98,9 +99,9 @@ func (c *RegistryClient) FetchImageWithFallback(ctx context.Context, imageRef st
 
 // ResolveSource pins only explicit RAFS v5 hits. Other formats and misses
 // leave the existing proxy, suffix selection and format cache in control.
-func (c *RegistryClient) ResolveSource(ctx context.Context, image string) (string, bool, error) {
+func (c *RegistryClient) ResolveSource(ctx context.Context, image, proxyURL string) (string, bool, error) {
 	target := image
-	hit := tryV5(ctx, image, 1500*time.Millisecond, func(_ context.Context, ref name.Reference, img v1.Image) error {
+	hit := c.tryV5(ctx, image, proxyURL, 1500*time.Millisecond, func(_ context.Context, ref name.Reference, img v1.Image) error {
 		digest, err := img.Digest()
 		if err != nil {
 			return err
@@ -114,20 +115,53 @@ func (c *RegistryClient) ResolveSource(ctx context.Context, image string) (strin
 	return target, hit, ctx.Err()
 }
 
-func tryV5(ctx context.Context, image string, budget time.Duration, use func(context.Context, name.Reference, v1.Image) error) bool {
-	var v5 bool
-	ok := imageregistry.PullSources(image).Try(ctx, budget, func(attempt context.Context, ref name.Reference, img v1.Image) error {
-		m, err := img.Manifest()
-		if err != nil {
-			return err
+func (c *RegistryClient) tryV5(ctx context.Context, image, proxy string, budget time.Duration, use func(context.Context, name.Reference, v1.Image) error) bool {
+	if os.Getenv("SANDBOXD_PULL_CONFIG") == "" {
+		return false
+	}
+	ref, err := name.ParseReference(imageregistry.NormalizeImageRef(image))
+	if err != nil {
+		return false
+	}
+	host := imageregistry.LocalRegistry(ref.Context())
+	if host == "" {
+		return false
+	}
+	// Keep the original reference for Dragonfly and for digest pinning. Only
+	// the direct local attempt changes authority (including keychain lookup).
+	local := host + strings.TrimPrefix(ref.Name(), ref.Context().RegistryStr())
+	for _, target := range []string{ref.Name(), local} {
+		if target == ref.Name() && proxy == "" {
+			continue
 		}
-		v5 = len(m.Layers) > 0 && isV5Bootstrap(m.Layers[len(m.Layers)-1].Annotations)
-		if !v5 {
-			return nil
+		if target == local {
+			proxy = ""
 		}
-		return use(attempt, ref, img)
-	})
-	return ok && v5
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		if ctx.Err() != nil || budget <= 0 {
+			return false
+		}
+		attempt, cancel := context.WithTimeout(ctx, budget)
+		img, err := c.FetchImage(attempt, target, proxy, proxy != "")
+		if err == nil {
+			var m *v1.Manifest
+			m, err = img.Manifest()
+			if err == nil {
+				if len(m.Layers) == 0 || !isV5Bootstrap(m.Layers[len(m.Layers)-1].Annotations) {
+					cancel()
+					return false
+				}
+				err = use(attempt, ref, img)
+			}
+		}
+		cancel()
+		if err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // ProbeImageFormat checks the manifest through the configured proxy, with a
@@ -217,7 +251,7 @@ func (c *RegistryClient) FetchAndExtractBootstrapWithImageConfig(ctx context.Con
 	}
 	// A tag is probed once by MountOCI. Only try optional config and layer
 	// reads for immutable references, rechecking the version on recovery.
-	if strings.Contains(imageRef, "@") && tryV5(ctx, imageRef, 3*time.Second, func(attempt context.Context, _ name.Reference, img v1.Image) error {
+	if strings.Contains(imageRef, "@") && c.tryV5(ctx, imageRef, proxyURL, 3*time.Second, func(attempt context.Context, _ name.Reference, img v1.Image) error {
 		var err error
 		result.Env, result.ImageProcess, err = readImageProcess(img)
 		if err != nil || result.Path != "" {

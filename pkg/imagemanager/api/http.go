@@ -596,7 +596,7 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		for _, candidate := range candidates {
 			target := candidate
 			if ref.nydusURL == "" {
-				resolved, hit, err := w.nydusClient.ResolveSource(ctx, candidate)
+				resolved, hit, err := w.nydusClient.ResolveSource(ctx, candidate, w.ociMgr.RegistryProxyURL())
 				if err != nil {
 					return nil, err
 				}

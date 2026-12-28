@@ -16,10 +16,10 @@ package nydus
 
 import (
 	"context"
-	"crypto/x509"
+
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
+
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -78,11 +78,6 @@ func TestPullWithoutInternalRegistry(t *testing.T) {
 	}))
 	defer proxy.Close()
 	missing := httptest.NewTLSServer(http.NotFoundHandler())
-	cert := missing.TLS.Certificates[0]
-	der, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 	dead := missing.URL
 	missing.Close()
 	dir := t.TempDir()
@@ -99,24 +94,11 @@ func TestPullWithoutInternalRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 	authPath := write("origin.json", originAuth)
-	ca := write("ca", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
-	key := write("key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
-	cfg := func(repo, clientKey string) string {
-		t.Helper()
-		c, err := json.Marshal(imageregistry.Sources{
-			Repositories: []string{repo},
-			Mirrors:      map[string]string{host: dead},
-			Routes:       map[string][]string{repo: {"https://127.0.0.1:1"}},
-			CA:           ca,
-			Cert:         ca,
-			Key:          clientKey,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return write(filepath.Base(t.TempDir())+".json", c)
+	cfg := func(repo, local string) string {
+		data, _ := json.Marshal(map[string]string{repo: local})
+		return write(filepath.Base(t.TempDir())+".json", data)
 	}
-	unavailable := cfg(repoName, key)
+	unavailable := cfg(repoName, strings.TrimPrefix(dead, "https://"))
 	for _, tc := range []struct {
 		name, config, proxy string
 		direct              bool
@@ -124,8 +106,8 @@ func TestPullWithoutInternalRegistry(t *testing.T) {
 		{"disabled", "", proxy.URL, false},
 		{"secret absent", filepath.Join(dir, "absent"), proxy.URL, false},
 		{"invalid JSON", write("invalid", []byte("{")), proxy.URL, false},
-		{"repository not enrolled", cfg(host+"/team/other", key), proxy.URL, false},
-		{"identity absent", cfg(repoName, filepath.Join(dir, "not-mounted")), proxy.URL, false},
+		{"repository not enrolled", cfg(host+"/team/other", "cache.example"), proxy.URL, false},
+		{"invalid authority", cfg(repoName, filepath.Join(dir, "not-mounted")), proxy.URL, false},
 		{"new endpoints offline", unavailable, proxy.URL, false},
 		{"direct origin without proxy", unavailable, "", true},
 	} {
@@ -141,8 +123,8 @@ func TestPullWithoutInternalRegistry(t *testing.T) {
 			client := NewRegistryClientFromShared(shared)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			target, matched, err := client.ResolveSource(ctx, image)
-			if err != nil || matched || target != image || directHits.Load() != 0 {
+			target, matched, err := client.ResolveSource(ctx, image, tc.proxy)
+			if err != nil || (!matched && target != image) || (matched && (tc.config != unavailable || tc.direct)) || directHits.Load() != 0 {
 				t.Fatalf("optional resolution changed original candidate: %q %v %v, direct requests=%d", target, matched, err, directHits.Load())
 			}
 			isNydus, err := client.ProbeImageFormat(ctx, target, tc.proxy)

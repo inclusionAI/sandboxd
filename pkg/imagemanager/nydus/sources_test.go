@@ -16,10 +16,9 @@ package nydus
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
+
 	"encoding/json"
-	"encoding/pem"
+
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -43,9 +42,9 @@ func TestDualSource(t *testing.T) {
 	seedNydusVersion(t, origin, image, "5")
 	var status atomic.Int32
 	var gets atomic.Int32
-	owner := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != host || r.Header.Get("Authorization") != "" || len(r.TLS.PeerCertificates) != 1 {
-			t.Error("incorrect identity")
+	owner := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == host || r.Header.Get("Authorization") != "" || r.TLS == nil {
+			t.Error("wrong local registry identity")
 		}
 		gets.Add(1)
 		if code := int(status.Load()); code != 0 {
@@ -54,30 +53,13 @@ func TestDualSource(t *testing.T) {
 		}
 		repo.ServeHTTP(w, r)
 	}))
-	owner.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
-	owner.StartTLS()
 	defer owner.Close()
-	pair := owner.TLS.Certificates[0]
-	der, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	write := func(name string, b []byte) string {
-		t.Helper()
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, b, 0600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	crt := write("cert", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}))
-	key := write("key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	local := strings.TrimPrefix(owner.URL, "https://")
 	var mirrorDown atomic.Bool
 	var hits atomic.Int32
-	mirror := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		if r.Host != host || r.Header.Get("Authorization") != "" || len(r.TLS.PeerCertificates) != 1 {
+		if r.Host != host || r.Header.Get("Authorization") != "" {
 			t.Error("mirror identity")
 		}
 		if mirrorDown.Load() {
@@ -86,35 +68,27 @@ func TestDualSource(t *testing.T) {
 		}
 		repo.ServeHTTP(w, r)
 	}))
-	mirror.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
-	mirror.StartTLS()
 	defer mirror.Close()
-	config, err := json.Marshal(map[string]any{
-		"mirrors":      map[string]string{host: mirror.URL},
-		"routes":       map[string][]string{host + "/team/app": {owner.URL}},
-		"ca":           crt,
-		"cert":         crt,
-		"key":          key,
-		"repositories": []string{host + "/team/app"},
-	})
-	if err != nil {
+	config, _ := json.Marshal(map[string]string{host + "/team/app": local})
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, config, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SANDBOXD_PULL_CONFIG", write("config", config))
-	shared, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
+	t.Setenv("SANDBOXD_PULL_CONFIG", path)
+	shared, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http", local: "https"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := NewRegistryClientFromShared(shared)
 	ctx := t.Context()
-	pinned, ok, err := c.ResolveSource(ctx, image)
+	pinned, ok, err := c.ResolveSource(ctx, image, mirror.URL)
 	if err != nil || !ok || !strings.Contains(pinned, "@sha256:") || gets.Load() != 0 || hits.Load() == 0 {
 		t.Fatalf("pin %s %v %v", pinned, ok, err)
 	}
 	for _, version := range []string{"6", "", "7"} {
 		tag := image + "-other" + version
 		seedNydusVersion(t, origin, tag, version)
-		got, matched, err := c.ResolveSource(ctx, tag)
+		got, matched, err := c.ResolveSource(ctx, tag, mirror.URL)
 		if err != nil || matched || got != tag {
 			t.Fatalf("version %q claimed: %s %v", version, got, err)
 		}
@@ -124,14 +98,14 @@ func TestDualSource(t *testing.T) {
 		}
 	}
 	mirrorDown.Store(true)
-	if g := imageregistry.PullSources(host + "/team/app2:v1"); g != nil {
+	if _, ok, _ := c.ResolveSource(ctx, host+"/team/app2:v1", mirror.URL); ok || gets.Load() != 0 {
 		t.Fatal("sibling admitted")
 	}
 	for _, code := range []int{0, 404, 429, 503} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			status.Store(int32(code))
 			client := NewRegistryClientFromShared(shared)
-			got, nydus, err := client.ResolveSource(ctx, image)
+			got, nydus, err := client.ResolveSource(ctx, image, mirror.URL)
 			if err != nil || (code == 0 && (!nydus || got != pinned)) || (code != 0 && (nydus || got != image)) {
 				t.Fatalf("unexpected resolution %v %s %v", nydus, got, err)
 			}
@@ -150,7 +124,7 @@ func TestDualSource(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, _, err := c.ResolveSource(canceled, image); err != context.Canceled {
+	if _, _, err := c.ResolveSource(canceled, image, mirror.URL); err != context.Canceled {
 		t.Errorf("cancel: %v", err)
 	}
 }
