@@ -30,11 +30,12 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/registry"
+
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 )
 
-// The original proxy is the only working network path in these tests. An
-// optional source must never become a prerequisite to fetching an old image.
+// Old images must remain accessible through the configured proxy or directly
+// from the origin when optional sources are absent or unreachable.
 func TestPullWithoutInternalRegistry(t *testing.T) {
 	repo := registry.New()
 	var proxyHits, directHits atomic.Int32
@@ -86,6 +87,7 @@ func TestPullWithoutInternalRegistry(t *testing.T) {
 	missing.Close()
 	dir := t.TempDir()
 	write := func(name string, data []byte) string {
+		t.Helper()
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
@@ -100,7 +102,15 @@ func TestPullWithoutInternalRegistry(t *testing.T) {
 	ca := write("ca", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
 	key := write("key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 	cfg := func(repo, clientKey string) string {
-		c, err := json.Marshal(imageregistry.Sources{Repositories: []string{repo}, Mirrors: map[string]string{host: dead}, Routes: map[string][]string{repo: {"https://127.0.0.1:1"}}, CA: ca, Cert: ca, Key: clientKey})
+		t.Helper()
+		c, err := json.Marshal(imageregistry.Sources{
+			Repositories: []string{repo},
+			Mirrors:      map[string]string{host: dead},
+			Routes:       map[string][]string{repo: {"https://127.0.0.1:1"}},
+			CA:           ca,
+			Cert:         ca,
+			Key:          clientKey,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

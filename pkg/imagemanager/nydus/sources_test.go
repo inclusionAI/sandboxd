@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/registry"
+
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageregistry"
 )
 
@@ -63,6 +64,7 @@ func TestDualSource(t *testing.T) {
 	}
 	dir := t.TempDir()
 	write := func(name string, b []byte) string {
+		t.Helper()
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, b, 0600); err != nil {
 			t.Fatal(err)
@@ -87,14 +89,24 @@ func TestDualSource(t *testing.T) {
 	mirror.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	mirror.StartTLS()
 	defer mirror.Close()
-	config, _ := json.Marshal(map[string]any{"mirrors": map[string]string{host: mirror.URL}, "routes": map[string][]string{host + "/team/app": {owner.URL}}, "ca": crt, "cert": crt, "key": key, "repositories": []string{host + "/team/app"}})
+	config, err := json.Marshal(map[string]any{
+		"mirrors":      map[string]string{host: mirror.URL},
+		"routes":       map[string][]string{host + "/team/app": {owner.URL}},
+		"ca":           crt,
+		"cert":         crt,
+		"key":          key,
+		"repositories": []string{host + "/team/app"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("SANDBOXD_PULL_CONFIG", write("config", config))
 	shared, err := imageregistry.NewClientWithRegistrySchemes("", map[string]string{host: "http"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := NewRegistryClientFromShared(shared)
-	ctx := context.Background()
+	ctx := t.Context()
 	pinned, ok, err := c.ResolveSource(ctx, image)
 	if err != nil || !ok || !strings.Contains(pinned, "@sha256:") || gets.Load() != 0 || hits.Load() == 0 {
 		t.Fatalf("pin %s %v %v", pinned, ok, err)

@@ -46,6 +46,8 @@ type Sources struct {
 	endpoints     []string
 }
 
+// PullSources returns the configured mirror and owners for the image's repository.
+// A missing or invalid route leaves the caller on the original registry path.
 func PullSources(image string) *Sources {
 	path := os.Getenv("SANDBOXD_PULL_CONFIG")
 	if path == "" {
@@ -152,6 +154,7 @@ func breakerFor(ep string) *circuit {
 	v, _ := circuits.LoadOrStore(ep, &circuit{})
 	return v.(*circuit)
 }
+
 func (c *circuit) allow(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -164,6 +167,7 @@ func (c *circuit) allow(now time.Time) bool {
 	c.probing = true
 	return true
 }
+
 func (c *circuit) finish(failed bool, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -203,7 +207,28 @@ func (g *Sources) Image(ctx context.Context, image, endpoint string) (v1.Image, 
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{DialContext: (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext, TLSHandshakeTimeout: 500 * time.Millisecond, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{cert}}, IdleConnTimeout: 10 * time.Second, ResponseHeaderTimeout: time.Second}
-	transport := sourceTransport{tr, endpoint, ref.Context().RegistryStr(), ref.Context().RepositoryStr()}
-	return remote.Image(ref, remote.WithContext(ctx), remote.WithTransport(transport), remote.WithPlatform(v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}), remote.WithRetryBackoff(remote.Backoff{Steps: 1}), remote.WithRetryStatusCodes())
+	tr := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
+		TLSHandshakeTimeout:   500 * time.Millisecond,
+		IdleConnTimeout:       10 * time.Second,
+		ResponseHeaderTimeout: time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			RootCAs:      roots,
+			Certificates: []tls.Certificate{cert},
+		},
+	}
+	transport := sourceTransport{
+		base:     tr,
+		endpoint: endpoint,
+		host:     ref.Context().RegistryStr(),
+		repo:     ref.Context().RepositoryStr(),
+	}
+	return remote.Image(ref,
+		remote.WithContext(ctx),
+		remote.WithTransport(transport),
+		remote.WithPlatform(v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}),
+		remote.WithRetryBackoff(remote.Backoff{Steps: 1}),
+		remote.WithRetryStatusCodes(),
+	)
 }
