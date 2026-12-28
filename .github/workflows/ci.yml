@@ -223,6 +223,10 @@ jobs:
             needs_kvm: false
             needs_reflink: true
             runner: ubuntu-24.04
+          - name: runsc-incremental
+            needs_kvm: false
+            needs_reflink: true
+            runner: ubuntu-24.04
           - name: kata
             needs_kvm: true
           - name: firecracker

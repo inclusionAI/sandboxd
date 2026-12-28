@@ -85,7 +85,10 @@ func main() {
 	flag.Uint64Var(&value.storageMB, "storage-mb", 64, "writable layer in MiB")
 	flag.StringVar(&value.extraConfig, "extra-config", "",
 		"runtime-specific configuration as a JSON object")
-	flag.BoolVar(&value.compress, "compress", true, "compress checkpoint artifacts")
+	// The fast-exit and writable host-mount checks use the default here.
+	// Incremental runsc images require uncompressed, separately stored pages.
+	incrementalRunsc := os.Getenv("E2E_RUNTIME") == "runsc" && os.Getenv("E2E_RUNSC_CHECKPOINT_MODE") == "incremental"
+	flag.BoolVar(&value.compress, "compress", !incrementalRunsc, "compress checkpoint artifacts")
 	flag.BoolVar(&value.leaveRunning, "leave-running", true, "leave source running")
 	flag.StringVar(&value.snapshotType, "snapshot-type", "",
 		"checkpoint flavor: empty (auto), Full, Incremental, or SoftDirty")
