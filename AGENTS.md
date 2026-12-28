@@ -11,7 +11,7 @@
 
 For routine gVisor pins, sandboxd CI runs formatting, vet, unit tests and the full runtime matrix. AKernel CI runs standalone E2E on the submodule update PR. Do not repeat either suite locally or on a test host. Use targeted tests for failures or gaps in CI coverage.
 
-To reproduce the runtime suite manually, follow the [E2E commands](test/e2e/README.md#commands) and [host requirements](test/e2e/README.md#host-requirements). The full suite requires KVM. For `runsc-reflink`, set `E2E_HOME_FIXTURE_PARENT` to a reflink-enabled XFS directory shared by filestores and checkpoints.
+To reproduce the runtime suite manually, follow the [E2E commands](test/e2e/README.md#commands) and [host requirements](test/e2e/README.md#host-requirements). The full suite requires KVM. For `runsc-full` and `runsc-incremental`, set `E2E_HOME_FIXTURE_PARENT` to a reflink-enabled XFS directory shared by filestores and checkpoints.
 
 ## Runtime releases
 

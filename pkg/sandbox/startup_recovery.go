@@ -86,7 +86,10 @@ func (m *Manager) recoverRuntimeStates() {
 // on the next successful inventory, before runsc can be advertised again.
 func (m *Manager) reconcileStoppedRunscStates(ctx context.Context, handler svc.Handler, states []*svc.State) error {
 	for _, state := range states {
-		if state == nil || !config.IsValidSandboxID(state.ID) || m.sandboxes.Has(state.ID) {
+		if state == nil {
+			continue
+		}
+		if !config.IsValidSandboxID(state.ID) || m.sandboxes.Has(state.ID) {
 			continue
 		}
 		if state.Status != svc.SandboxStatusExited || state.InitProcessPid > 0 {
@@ -94,6 +97,13 @@ func (m *Manager) reconcileStoppedRunscStates(ctx context.Context, handler svc.H
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if publisher, ok := handler.(svc.CheckpointRecovery); ok {
+			pending, err := publisher.CheckpointPending(state.ID)
+			if pending || err != nil {
+				m.idGenerator.Reserve(state.ID)
+				continue
+			}
 		}
 		if err := handler.Delete(ctx, state.ID); err != nil {
 			return fmt.Errorf("delete stopped orphan runsc sandbox %s: %w", state.ID, err)

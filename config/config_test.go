@@ -79,23 +79,23 @@ func TestDefaultConfigUsesRunscSystrap(t *testing.T) {
 
 func TestRunscCheckpointMode(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
-		{"", "full"}, {"full", "full"}, {" Reflink ", "reflink"},
+		{"", "full"}, {"full", "full"}, {" Incremental ", "incremental"},
 	} {
 		got, err := NormalizeRunscCheckpointMode(tc.input)
 		if err != nil || got != tc.want {
 			t.Fatalf("mode %q: got %q, %v; want %q", tc.input, got, err, tc.want)
 		}
 	}
-	for _, input := range []string{"incremental", "softdirty", "unknown"} {
+	for _, input := range []string{"softdirty", "unknown", "auto", "reflink"} {
 		if _, err := NormalizeRunscCheckpointMode(input); err == nil {
 			t.Fatalf("accepted invalid runsc mode %q", input)
 		}
 	}
 	var cfg Config
-	if err := toml.Unmarshal([]byte("[plugin.runtime.runsc]\ncheckpoint_mode = \"reflink\"\n"), &cfg); err != nil {
+	if err := toml.Unmarshal([]byte("[plugin.runtime.runsc]\ncheckpoint_mode = \"incremental\"\n"), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.RuntimeConfig.Runsc.CheckpointMode != "reflink" {
+	if cfg.RuntimeConfig.Runsc.CheckpointMode != "incremental" {
 		t.Fatal("runsc checkpoint mode was not decoded")
 	}
 }

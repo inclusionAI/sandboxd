@@ -449,6 +449,59 @@ func (TrafficDelivery) EnumDescriptor() ([]byte, []int) {
 	return file_api_runtime_v1_sandbox_api_proto_rawDescGZIP(), []int{7}
 }
 
+// CheckpointInputPolicy describes ownership of a running capture.
+type CheckpointInputPolicy int32
+
+const (
+	// Retain capture files conservatively until the execution ends.
+	CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_UNSPECIFIED CheckpointInputPolicy = 0
+	// The execution does not retain a running capture's output.
+	CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_INDEPENDENT CheckpointInputPolicy = 1
+	// A reserved shared artifact carries checkpoint-dependencies.json v1.
+	CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_DECLARED_V1 CheckpointInputPolicy = 2
+)
+
+// Enum value maps for CheckpointInputPolicy.
+var (
+	CheckpointInputPolicy_name = map[int32]string{
+		0: "CHECKPOINT_INPUT_POLICY_UNSPECIFIED",
+		1: "CHECKPOINT_INPUT_POLICY_INDEPENDENT",
+		2: "CHECKPOINT_INPUT_POLICY_DECLARED_V1",
+	}
+	CheckpointInputPolicy_value = map[string]int32{
+		"CHECKPOINT_INPUT_POLICY_UNSPECIFIED": 0,
+		"CHECKPOINT_INPUT_POLICY_INDEPENDENT": 1,
+		"CHECKPOINT_INPUT_POLICY_DECLARED_V1": 2,
+	}
+)
+
+func (x CheckpointInputPolicy) Enum() *CheckpointInputPolicy {
+	p := new(CheckpointInputPolicy)
+	*p = x
+	return p
+}
+
+func (x CheckpointInputPolicy) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CheckpointInputPolicy) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_runtime_v1_sandbox_api_proto_enumTypes[8].Descriptor()
+}
+
+func (CheckpointInputPolicy) Type() protoreflect.EnumType {
+	return &file_api_runtime_v1_sandbox_api_proto_enumTypes[8]
+}
+
+func (x CheckpointInputPolicy) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CheckpointInputPolicy.Descriptor instead.
+func (CheckpointInputPolicy) EnumDescriptor() ([]byte, []int) {
+	return file_api_runtime_v1_sandbox_api_proto_rawDescGZIP(), []int{8}
+}
+
 // NetworkEndpoint identifies the remote peer matched by a traffic rule.
 type NetworkEndpoint struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -3038,8 +3091,10 @@ type RuntimeInfo struct {
 	SelectiveEgressV1 bool `protobuf:"varint,6,opt,name=selective_egress_v1,json=selectiveEgressV1,proto3" json:"selective_egress_v1,omitempty"`
 	// The server handles HostPath directory creation on Start, including restore.
 	SupportsHostPathCreation bool `protobuf:"varint,7,opt,name=supports_host_path_creation,json=supportsHostPathCreation,proto3" json:"supports_host_path_creation,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Advertises the contract before the caller freezes an execution.
+	CheckpointInputPolicy CheckpointInputPolicy `protobuf:"varint,8,opt,name=checkpoint_input_policy,json=checkpointInputPolicy,proto3,enum=runtime.v1.CheckpointInputPolicy" json:"checkpoint_input_policy,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *RuntimeInfo) Reset() {
@@ -3112,6 +3167,13 @@ func (x *RuntimeInfo) GetSupportsHostPathCreation() bool {
 		return x.SupportsHostPathCreation
 	}
 	return false
+}
+
+func (x *RuntimeInfo) GetCheckpointInputPolicy() CheckpointInputPolicy {
+	if x != nil {
+		return x.CheckpointInputPolicy
+	}
+	return CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_UNSPECIFIED
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.
@@ -3522,14 +3584,15 @@ const file_api_runtime_v1_sandbox_api_proto_rawDesc = "" +
 	"\x16memory_max_usage_bytes\x18\x04 \x01(\x04R\x13memoryMaxUsageBytes\x12\"\n" +
 	"\rcpu_kernel_ns\x18\x05 \x01(\x04R\vcpuKernelNs\x12\x1e\n" +
 	"\vcpu_user_ns\x18\x06 \x01(\x04R\tcpuUserNs\"\x1e\n" +
-	"\x1cListAvailableRuntimesRequest\"\xee\x02\n" +
+	"\x1cListAvailableRuntimesRequest\"\xc9\x03\n" +
 	"\vRuntimeInfo\x12#\n" +
 	"\rruntime_class\x18\x01 \x01(\tR\fruntimeClass\x12>\n" +
 	"\x1bsupports_checkpoint_restore\x18\x02 \x01(\bR\x19supportsCheckpointRestore\x126\n" +
 	"\x17checkpoint_handoff_path\x18\x03 \x01(\tR\x15checkpointHandoffPath\x12(\n" +
 	"\x10restore_env_path\x18\x04 \x01(\tR\x0erestoreEnvPath\x12.\n" +
 	"\x13selective_egress_v1\x18\x06 \x01(\bR\x11selectiveEgressV1\x12=\n" +
-	"\x1bsupports_host_path_creation\x18\a \x01(\bR\x18supportsHostPathCreationJ\x04\b\x05\x10\x06R#supports_read_only_oci_image_mounts\"}\n" +
+	"\x1bsupports_host_path_creation\x18\a \x01(\bR\x18supportsHostPathCreation\x12Y\n" +
+	"\x17checkpoint_input_policy\x18\b \x01(\x0e2!.runtime.v1.CheckpointInputPolicyR\x15checkpointInputPolicyJ\x04\b\x05\x10\x06R#supports_read_only_oci_image_mounts\"}\n" +
 	"\x1dListAvailableRuntimesResponse\x12'\n" +
 	"\x0fruntime_classes\x18\x01 \x03(\tR\x0eruntimeClasses\x123\n" +
 	"\bruntimes\x18\x02 \x03(\v2\x17.runtime.v1.RuntimeInfoR\bruntimes\"1\n" +
@@ -3575,7 +3638,11 @@ const file_api_runtime_v1_sandbox_api_proto_rawDesc = "" +
 	"\x0fTrafficDelivery\x12\n" +
 	"\n" +
 	"\x06DIRECT\x10\x00\x12\t\n" +
-	"\x05PROXY\x10\x012\xff\x04\n" +
+	"\x05PROXY\x10\x01*\x92\x01\n" +
+	"\x15CheckpointInputPolicy\x12'\n" +
+	"#CHECKPOINT_INPUT_POLICY_UNSPECIFIED\x10\x00\x12'\n" +
+	"#CHECKPOINT_INPUT_POLICY_INDEPENDENT\x10\x01\x12'\n" +
+	"#CHECKPOINT_INPUT_POLICY_DECLARED_V1\x10\x022\xff\x04\n" +
 	"\x0eSandboxService\x12>\n" +
 	"\x05Start\x12\x18.runtime.v1.StartRequest\x1a\x19.runtime.v1.StartResponse\"\x00\x12M\n" +
 	"\n" +
@@ -3599,7 +3666,7 @@ func file_api_runtime_v1_sandbox_api_proto_rawDescGZIP() []byte {
 	return file_api_runtime_v1_sandbox_api_proto_rawDescData
 }
 
-var file_api_runtime_v1_sandbox_api_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_api_runtime_v1_sandbox_api_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
 var file_api_runtime_v1_sandbox_api_proto_msgTypes = make([]protoimpl.MessageInfo, 48)
 var file_api_runtime_v1_sandbox_api_proto_goTypes = []any{
 	(NetworkPolicyAction)(0),              // 0: runtime.v1.NetworkPolicyAction
@@ -3610,127 +3677,129 @@ var file_api_runtime_v1_sandbox_api_proto_goTypes = []any{
 	(SandboxExitReason)(0),                // 5: runtime.v1.SandboxExitReason
 	(SandboxState)(0),                     // 6: runtime.v1.SandboxState
 	(TrafficDelivery)(0),                  // 7: runtime.v1.TrafficDelivery
-	(*NetworkEndpoint)(nil),               // 8: runtime.v1.NetworkEndpoint
-	(*PortRange)(nil),                     // 9: runtime.v1.PortRange
-	(*TrafficRule)(nil),                   // 10: runtime.v1.TrafficRule
-	(*TrafficPolicy)(nil),                 // 11: runtime.v1.TrafficPolicy
-	(*DNSRule)(nil),                       // 12: runtime.v1.DNSRule
-	(*DNSPolicy)(nil),                     // 13: runtime.v1.DNSPolicy
-	(*NetworkPolicy)(nil),                 // 14: runtime.v1.NetworkPolicy
-	(*SetNetworkPolicyRequest)(nil),       // 15: runtime.v1.SetNetworkPolicyRequest
-	(*SetNetworkPolicyResponse)(nil),      // 16: runtime.v1.SetNetworkPolicyResponse
-	(*S3Config)(nil),                      // 17: runtime.v1.S3Config
-	(*RootfsConfig)(nil),                  // 18: runtime.v1.RootfsConfig
-	(*Mount)(nil),                         // 19: runtime.v1.Mount
-	(*XpuAllocation)(nil),                 // 20: runtime.v1.XpuAllocation
-	(*CheckpointInfo)(nil),                // 21: runtime.v1.CheckpointInfo
-	(*StartRequest)(nil),                  // 22: runtime.v1.StartRequest
-	(*StartResponse)(nil),                 // 23: runtime.v1.StartResponse
-	(*CheckpointRequest)(nil),             // 24: runtime.v1.CheckpointRequest
-	(*CheckpointResponse)(nil),            // 25: runtime.v1.CheckpointResponse
-	(*DeleteRequest)(nil),                 // 26: runtime.v1.DeleteRequest
-	(*DeleteResponse)(nil),                // 27: runtime.v1.DeleteResponse
-	(*WaitRequest)(nil),                   // 28: runtime.v1.WaitRequest
-	(*WaitResponse)(nil),                  // 29: runtime.v1.WaitResponse
-	(*ListSandboxesRequest)(nil),          // 30: runtime.v1.ListSandboxesRequest
-	(*ListSandboxesResponse)(nil),         // 31: runtime.v1.ListSandboxesResponse
-	(*SandboxStatus)(nil),                 // 32: runtime.v1.SandboxStatus
-	(*KeyValue)(nil),                      // 33: runtime.v1.KeyValue
-	(*LinuxSandboxResources)(nil),         // 34: runtime.v1.LinuxSandboxResources
-	(*HugepageLimit)(nil),                 // 35: runtime.v1.HugepageLimit
-	(*SandboxMetadata)(nil),               // 36: runtime.v1.SandboxMetadata
-	(*SandboxMetadataList)(nil),           // 37: runtime.v1.SandboxMetadataList
-	(*StatsRequest)(nil),                  // 38: runtime.v1.StatsRequest
-	(*StatsResponse)(nil),                 // 39: runtime.v1.StatsResponse
-	(*ListAvailableRuntimesRequest)(nil),  // 40: runtime.v1.ListAvailableRuntimesRequest
-	(*RuntimeInfo)(nil),                   // 41: runtime.v1.RuntimeInfo
-	(*ListAvailableRuntimesResponse)(nil), // 42: runtime.v1.ListAvailableRuntimesResponse
-	(*ProcessUser)(nil),                   // 43: runtime.v1.ProcessUser
-	(*HostPathCreateOptions)(nil),         // 44: runtime.v1.HostPathCreateOptions
-	nil,                                   // 45: runtime.v1.StartRequest.EnvsEntry
-	nil,                                   // 46: runtime.v1.StartRequest.ResourcesEntry
-	nil,                                   // 47: runtime.v1.StartRequest.LabelsEntry
-	nil,                                   // 48: runtime.v1.StartRequest.MetricLabelsEntry
-	nil,                                   // 49: runtime.v1.ListSandboxesRequest.SelectorEntry
-	nil,                                   // 50: runtime.v1.SandboxStatus.LabelsEntry
-	nil,                                   // 51: runtime.v1.SandboxStatus.MetricLabelsEntry
-	nil,                                   // 52: runtime.v1.LinuxSandboxResources.UnifiedEntry
-	nil,                                   // 53: runtime.v1.SandboxMetadata.LabelsEntry
-	nil,                                   // 54: runtime.v1.SandboxMetadata.MetricLabelsEntry
-	nil,                                   // 55: runtime.v1.SandboxMetadataList.SandboxesEntry
+	(CheckpointInputPolicy)(0),            // 8: runtime.v1.CheckpointInputPolicy
+	(*NetworkEndpoint)(nil),               // 9: runtime.v1.NetworkEndpoint
+	(*PortRange)(nil),                     // 10: runtime.v1.PortRange
+	(*TrafficRule)(nil),                   // 11: runtime.v1.TrafficRule
+	(*TrafficPolicy)(nil),                 // 12: runtime.v1.TrafficPolicy
+	(*DNSRule)(nil),                       // 13: runtime.v1.DNSRule
+	(*DNSPolicy)(nil),                     // 14: runtime.v1.DNSPolicy
+	(*NetworkPolicy)(nil),                 // 15: runtime.v1.NetworkPolicy
+	(*SetNetworkPolicyRequest)(nil),       // 16: runtime.v1.SetNetworkPolicyRequest
+	(*SetNetworkPolicyResponse)(nil),      // 17: runtime.v1.SetNetworkPolicyResponse
+	(*S3Config)(nil),                      // 18: runtime.v1.S3Config
+	(*RootfsConfig)(nil),                  // 19: runtime.v1.RootfsConfig
+	(*Mount)(nil),                         // 20: runtime.v1.Mount
+	(*XpuAllocation)(nil),                 // 21: runtime.v1.XpuAllocation
+	(*CheckpointInfo)(nil),                // 22: runtime.v1.CheckpointInfo
+	(*StartRequest)(nil),                  // 23: runtime.v1.StartRequest
+	(*StartResponse)(nil),                 // 24: runtime.v1.StartResponse
+	(*CheckpointRequest)(nil),             // 25: runtime.v1.CheckpointRequest
+	(*CheckpointResponse)(nil),            // 26: runtime.v1.CheckpointResponse
+	(*DeleteRequest)(nil),                 // 27: runtime.v1.DeleteRequest
+	(*DeleteResponse)(nil),                // 28: runtime.v1.DeleteResponse
+	(*WaitRequest)(nil),                   // 29: runtime.v1.WaitRequest
+	(*WaitResponse)(nil),                  // 30: runtime.v1.WaitResponse
+	(*ListSandboxesRequest)(nil),          // 31: runtime.v1.ListSandboxesRequest
+	(*ListSandboxesResponse)(nil),         // 32: runtime.v1.ListSandboxesResponse
+	(*SandboxStatus)(nil),                 // 33: runtime.v1.SandboxStatus
+	(*KeyValue)(nil),                      // 34: runtime.v1.KeyValue
+	(*LinuxSandboxResources)(nil),         // 35: runtime.v1.LinuxSandboxResources
+	(*HugepageLimit)(nil),                 // 36: runtime.v1.HugepageLimit
+	(*SandboxMetadata)(nil),               // 37: runtime.v1.SandboxMetadata
+	(*SandboxMetadataList)(nil),           // 38: runtime.v1.SandboxMetadataList
+	(*StatsRequest)(nil),                  // 39: runtime.v1.StatsRequest
+	(*StatsResponse)(nil),                 // 40: runtime.v1.StatsResponse
+	(*ListAvailableRuntimesRequest)(nil),  // 41: runtime.v1.ListAvailableRuntimesRequest
+	(*RuntimeInfo)(nil),                   // 42: runtime.v1.RuntimeInfo
+	(*ListAvailableRuntimesResponse)(nil), // 43: runtime.v1.ListAvailableRuntimesResponse
+	(*ProcessUser)(nil),                   // 44: runtime.v1.ProcessUser
+	(*HostPathCreateOptions)(nil),         // 45: runtime.v1.HostPathCreateOptions
+	nil,                                   // 46: runtime.v1.StartRequest.EnvsEntry
+	nil,                                   // 47: runtime.v1.StartRequest.ResourcesEntry
+	nil,                                   // 48: runtime.v1.StartRequest.LabelsEntry
+	nil,                                   // 49: runtime.v1.StartRequest.MetricLabelsEntry
+	nil,                                   // 50: runtime.v1.ListSandboxesRequest.SelectorEntry
+	nil,                                   // 51: runtime.v1.SandboxStatus.LabelsEntry
+	nil,                                   // 52: runtime.v1.SandboxStatus.MetricLabelsEntry
+	nil,                                   // 53: runtime.v1.LinuxSandboxResources.UnifiedEntry
+	nil,                                   // 54: runtime.v1.SandboxMetadata.LabelsEntry
+	nil,                                   // 55: runtime.v1.SandboxMetadata.MetricLabelsEntry
+	nil,                                   // 56: runtime.v1.SandboxMetadataList.SandboxesEntry
 }
 var file_api_runtime_v1_sandbox_api_proto_depIdxs = []int32{
-	9,  // 0: runtime.v1.NetworkEndpoint.port_range:type_name -> runtime.v1.PortRange
+	10, // 0: runtime.v1.NetworkEndpoint.port_range:type_name -> runtime.v1.PortRange
 	0,  // 1: runtime.v1.TrafficRule.action:type_name -> runtime.v1.NetworkPolicyAction
 	1,  // 2: runtime.v1.TrafficRule.direction:type_name -> runtime.v1.NetworkDirection
 	2,  // 3: runtime.v1.TrafficRule.protocol:type_name -> runtime.v1.NetworkProtocol
-	8,  // 4: runtime.v1.TrafficRule.peer:type_name -> runtime.v1.NetworkEndpoint
-	9,  // 5: runtime.v1.TrafficRule.sandbox_port_range:type_name -> runtime.v1.PortRange
+	9,  // 4: runtime.v1.TrafficRule.peer:type_name -> runtime.v1.NetworkEndpoint
+	10, // 5: runtime.v1.TrafficRule.sandbox_port_range:type_name -> runtime.v1.PortRange
 	7,  // 6: runtime.v1.TrafficRule.delivery:type_name -> runtime.v1.TrafficDelivery
 	0,  // 7: runtime.v1.TrafficPolicy.default_action:type_name -> runtime.v1.NetworkPolicyAction
-	10, // 8: runtime.v1.TrafficPolicy.rules:type_name -> runtime.v1.TrafficRule
+	11, // 8: runtime.v1.TrafficPolicy.rules:type_name -> runtime.v1.TrafficRule
 	3,  // 9: runtime.v1.TrafficPolicy.mode:type_name -> runtime.v1.TrafficPolicyMode
 	0,  // 10: runtime.v1.TrafficPolicy.ingress_default_action:type_name -> runtime.v1.NetworkPolicyAction
 	0,  // 11: runtime.v1.TrafficPolicy.egress_default_action:type_name -> runtime.v1.NetworkPolicyAction
 	0,  // 12: runtime.v1.DNSRule.action:type_name -> runtime.v1.NetworkPolicyAction
 	0,  // 13: runtime.v1.DNSPolicy.default_action:type_name -> runtime.v1.NetworkPolicyAction
-	12, // 14: runtime.v1.DNSPolicy.rules:type_name -> runtime.v1.DNSRule
-	11, // 15: runtime.v1.NetworkPolicy.traffic:type_name -> runtime.v1.TrafficPolicy
-	13, // 16: runtime.v1.NetworkPolicy.dns:type_name -> runtime.v1.DNSPolicy
-	14, // 17: runtime.v1.SetNetworkPolicyRequest.network_policy:type_name -> runtime.v1.NetworkPolicy
+	13, // 14: runtime.v1.DNSPolicy.rules:type_name -> runtime.v1.DNSRule
+	12, // 15: runtime.v1.NetworkPolicy.traffic:type_name -> runtime.v1.TrafficPolicy
+	14, // 16: runtime.v1.NetworkPolicy.dns:type_name -> runtime.v1.DNSPolicy
+	15, // 17: runtime.v1.SetNetworkPolicyRequest.network_policy:type_name -> runtime.v1.NetworkPolicy
 	4,  // 18: runtime.v1.RootfsConfig.type:type_name -> runtime.v1.RootfsSrcType
-	17, // 19: runtime.v1.RootfsConfig.s3_config:type_name -> runtime.v1.S3Config
-	44, // 20: runtime.v1.Mount.create_options:type_name -> runtime.v1.HostPathCreateOptions
-	17, // 21: runtime.v1.Mount.s3_config:type_name -> runtime.v1.S3Config
-	18, // 22: runtime.v1.StartRequest.rootfs:type_name -> runtime.v1.RootfsConfig
-	45, // 23: runtime.v1.StartRequest.envs:type_name -> runtime.v1.StartRequest.EnvsEntry
-	19, // 24: runtime.v1.StartRequest.mounts:type_name -> runtime.v1.Mount
-	46, // 25: runtime.v1.StartRequest.resources:type_name -> runtime.v1.StartRequest.ResourcesEntry
-	47, // 26: runtime.v1.StartRequest.labels:type_name -> runtime.v1.StartRequest.LabelsEntry
-	48, // 27: runtime.v1.StartRequest.metric_labels:type_name -> runtime.v1.StartRequest.MetricLabelsEntry
-	20, // 28: runtime.v1.StartRequest.xpu_allocations:type_name -> runtime.v1.XpuAllocation
-	14, // 29: runtime.v1.StartRequest.network_policy:type_name -> runtime.v1.NetworkPolicy
-	21, // 30: runtime.v1.StartRequest.checkpoint_info:type_name -> runtime.v1.CheckpointInfo
-	43, // 31: runtime.v1.StartRequest.process_user:type_name -> runtime.v1.ProcessUser
+	18, // 19: runtime.v1.RootfsConfig.s3_config:type_name -> runtime.v1.S3Config
+	45, // 20: runtime.v1.Mount.create_options:type_name -> runtime.v1.HostPathCreateOptions
+	18, // 21: runtime.v1.Mount.s3_config:type_name -> runtime.v1.S3Config
+	19, // 22: runtime.v1.StartRequest.rootfs:type_name -> runtime.v1.RootfsConfig
+	46, // 23: runtime.v1.StartRequest.envs:type_name -> runtime.v1.StartRequest.EnvsEntry
+	20, // 24: runtime.v1.StartRequest.mounts:type_name -> runtime.v1.Mount
+	47, // 25: runtime.v1.StartRequest.resources:type_name -> runtime.v1.StartRequest.ResourcesEntry
+	48, // 26: runtime.v1.StartRequest.labels:type_name -> runtime.v1.StartRequest.LabelsEntry
+	49, // 27: runtime.v1.StartRequest.metric_labels:type_name -> runtime.v1.StartRequest.MetricLabelsEntry
+	21, // 28: runtime.v1.StartRequest.xpu_allocations:type_name -> runtime.v1.XpuAllocation
+	15, // 29: runtime.v1.StartRequest.network_policy:type_name -> runtime.v1.NetworkPolicy
+	22, // 30: runtime.v1.StartRequest.checkpoint_info:type_name -> runtime.v1.CheckpointInfo
+	44, // 31: runtime.v1.StartRequest.process_user:type_name -> runtime.v1.ProcessUser
 	5,  // 32: runtime.v1.WaitResponse.exit_reason:type_name -> runtime.v1.SandboxExitReason
-	49, // 33: runtime.v1.ListSandboxesRequest.selector:type_name -> runtime.v1.ListSandboxesRequest.SelectorEntry
-	32, // 34: runtime.v1.ListSandboxesResponse.sandboxes:type_name -> runtime.v1.SandboxStatus
+	50, // 33: runtime.v1.ListSandboxesRequest.selector:type_name -> runtime.v1.ListSandboxesRequest.SelectorEntry
+	33, // 34: runtime.v1.ListSandboxesResponse.sandboxes:type_name -> runtime.v1.SandboxStatus
 	6,  // 35: runtime.v1.SandboxStatus.state:type_name -> runtime.v1.SandboxState
-	50, // 36: runtime.v1.SandboxStatus.labels:type_name -> runtime.v1.SandboxStatus.LabelsEntry
-	19, // 37: runtime.v1.SandboxStatus.mounts:type_name -> runtime.v1.Mount
-	33, // 38: runtime.v1.SandboxStatus.envs:type_name -> runtime.v1.KeyValue
-	34, // 39: runtime.v1.SandboxStatus.resources:type_name -> runtime.v1.LinuxSandboxResources
-	51, // 40: runtime.v1.SandboxStatus.metric_labels:type_name -> runtime.v1.SandboxStatus.MetricLabelsEntry
-	43, // 41: runtime.v1.SandboxStatus.process_user:type_name -> runtime.v1.ProcessUser
+	51, // 36: runtime.v1.SandboxStatus.labels:type_name -> runtime.v1.SandboxStatus.LabelsEntry
+	20, // 37: runtime.v1.SandboxStatus.mounts:type_name -> runtime.v1.Mount
+	34, // 38: runtime.v1.SandboxStatus.envs:type_name -> runtime.v1.KeyValue
+	35, // 39: runtime.v1.SandboxStatus.resources:type_name -> runtime.v1.LinuxSandboxResources
+	52, // 40: runtime.v1.SandboxStatus.metric_labels:type_name -> runtime.v1.SandboxStatus.MetricLabelsEntry
+	44, // 41: runtime.v1.SandboxStatus.process_user:type_name -> runtime.v1.ProcessUser
 	5,  // 42: runtime.v1.SandboxStatus.exit_reason:type_name -> runtime.v1.SandboxExitReason
-	35, // 43: runtime.v1.LinuxSandboxResources.hugepage_limits:type_name -> runtime.v1.HugepageLimit
-	52, // 44: runtime.v1.LinuxSandboxResources.unified:type_name -> runtime.v1.LinuxSandboxResources.UnifiedEntry
-	53, // 45: runtime.v1.SandboxMetadata.labels:type_name -> runtime.v1.SandboxMetadata.LabelsEntry
-	54, // 46: runtime.v1.SandboxMetadata.metric_labels:type_name -> runtime.v1.SandboxMetadata.MetricLabelsEntry
-	55, // 47: runtime.v1.SandboxMetadataList.sandboxes:type_name -> runtime.v1.SandboxMetadataList.SandboxesEntry
-	41, // 48: runtime.v1.ListAvailableRuntimesResponse.runtimes:type_name -> runtime.v1.RuntimeInfo
-	36, // 49: runtime.v1.SandboxMetadataList.SandboxesEntry.value:type_name -> runtime.v1.SandboxMetadata
-	22, // 50: runtime.v1.SandboxService.Start:input_type -> runtime.v1.StartRequest
-	24, // 51: runtime.v1.SandboxService.Checkpoint:input_type -> runtime.v1.CheckpointRequest
-	26, // 52: runtime.v1.SandboxService.Delete:input_type -> runtime.v1.DeleteRequest
-	28, // 53: runtime.v1.SandboxService.Wait:input_type -> runtime.v1.WaitRequest
-	30, // 54: runtime.v1.SandboxService.List:input_type -> runtime.v1.ListSandboxesRequest
-	38, // 55: runtime.v1.SandboxService.Stats:input_type -> runtime.v1.StatsRequest
-	40, // 56: runtime.v1.SandboxService.ListAvailableRuntimes:input_type -> runtime.v1.ListAvailableRuntimesRequest
-	15, // 57: runtime.v1.SandboxService.SetNetworkPolicy:input_type -> runtime.v1.SetNetworkPolicyRequest
-	23, // 58: runtime.v1.SandboxService.Start:output_type -> runtime.v1.StartResponse
-	25, // 59: runtime.v1.SandboxService.Checkpoint:output_type -> runtime.v1.CheckpointResponse
-	27, // 60: runtime.v1.SandboxService.Delete:output_type -> runtime.v1.DeleteResponse
-	29, // 61: runtime.v1.SandboxService.Wait:output_type -> runtime.v1.WaitResponse
-	31, // 62: runtime.v1.SandboxService.List:output_type -> runtime.v1.ListSandboxesResponse
-	39, // 63: runtime.v1.SandboxService.Stats:output_type -> runtime.v1.StatsResponse
-	42, // 64: runtime.v1.SandboxService.ListAvailableRuntimes:output_type -> runtime.v1.ListAvailableRuntimesResponse
-	16, // 65: runtime.v1.SandboxService.SetNetworkPolicy:output_type -> runtime.v1.SetNetworkPolicyResponse
-	58, // [58:66] is the sub-list for method output_type
-	50, // [50:58] is the sub-list for method input_type
-	50, // [50:50] is the sub-list for extension type_name
-	50, // [50:50] is the sub-list for extension extendee
-	0,  // [0:50] is the sub-list for field type_name
+	36, // 43: runtime.v1.LinuxSandboxResources.hugepage_limits:type_name -> runtime.v1.HugepageLimit
+	53, // 44: runtime.v1.LinuxSandboxResources.unified:type_name -> runtime.v1.LinuxSandboxResources.UnifiedEntry
+	54, // 45: runtime.v1.SandboxMetadata.labels:type_name -> runtime.v1.SandboxMetadata.LabelsEntry
+	55, // 46: runtime.v1.SandboxMetadata.metric_labels:type_name -> runtime.v1.SandboxMetadata.MetricLabelsEntry
+	56, // 47: runtime.v1.SandboxMetadataList.sandboxes:type_name -> runtime.v1.SandboxMetadataList.SandboxesEntry
+	8,  // 48: runtime.v1.RuntimeInfo.checkpoint_input_policy:type_name -> runtime.v1.CheckpointInputPolicy
+	42, // 49: runtime.v1.ListAvailableRuntimesResponse.runtimes:type_name -> runtime.v1.RuntimeInfo
+	37, // 50: runtime.v1.SandboxMetadataList.SandboxesEntry.value:type_name -> runtime.v1.SandboxMetadata
+	23, // 51: runtime.v1.SandboxService.Start:input_type -> runtime.v1.StartRequest
+	25, // 52: runtime.v1.SandboxService.Checkpoint:input_type -> runtime.v1.CheckpointRequest
+	27, // 53: runtime.v1.SandboxService.Delete:input_type -> runtime.v1.DeleteRequest
+	29, // 54: runtime.v1.SandboxService.Wait:input_type -> runtime.v1.WaitRequest
+	31, // 55: runtime.v1.SandboxService.List:input_type -> runtime.v1.ListSandboxesRequest
+	39, // 56: runtime.v1.SandboxService.Stats:input_type -> runtime.v1.StatsRequest
+	41, // 57: runtime.v1.SandboxService.ListAvailableRuntimes:input_type -> runtime.v1.ListAvailableRuntimesRequest
+	16, // 58: runtime.v1.SandboxService.SetNetworkPolicy:input_type -> runtime.v1.SetNetworkPolicyRequest
+	24, // 59: runtime.v1.SandboxService.Start:output_type -> runtime.v1.StartResponse
+	26, // 60: runtime.v1.SandboxService.Checkpoint:output_type -> runtime.v1.CheckpointResponse
+	28, // 61: runtime.v1.SandboxService.Delete:output_type -> runtime.v1.DeleteResponse
+	30, // 62: runtime.v1.SandboxService.Wait:output_type -> runtime.v1.WaitResponse
+	32, // 63: runtime.v1.SandboxService.List:output_type -> runtime.v1.ListSandboxesResponse
+	40, // 64: runtime.v1.SandboxService.Stats:output_type -> runtime.v1.StatsResponse
+	43, // 65: runtime.v1.SandboxService.ListAvailableRuntimes:output_type -> runtime.v1.ListAvailableRuntimesResponse
+	17, // 66: runtime.v1.SandboxService.SetNetworkPolicy:output_type -> runtime.v1.SetNetworkPolicyResponse
+	59, // [59:67] is the sub-list for method output_type
+	51, // [51:59] is the sub-list for method input_type
+	51, // [51:51] is the sub-list for extension type_name
+	51, // [51:51] is the sub-list for extension extendee
+	0,  // [0:51] is the sub-list for field type_name
 }
 
 func init() { file_api_runtime_v1_sandbox_api_proto_init() }
@@ -3754,7 +3823,7 @@ func file_api_runtime_v1_sandbox_api_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_runtime_v1_sandbox_api_proto_rawDesc), len(file_api_runtime_v1_sandbox_api_proto_rawDesc)),
-			NumEnums:      8,
+			NumEnums:      9,
 			NumMessages:   48,
 			NumExtensions: 0,
 			NumServices:   1,
