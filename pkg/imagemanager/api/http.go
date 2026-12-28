@@ -594,9 +594,20 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 		}
 		var sourceOCI bool
 		for _, candidate := range candidates {
-			attempt, err := w.tryMountNydus(ctx, req.ImageURL, candidate, ref)
+			target := candidate
+			if ref.nydusURL == "" {
+				resolved, hit, err := w.nydusClient.ResolveSource(ctx, candidate)
+				if err != nil {
+					return nil, err
+				}
+				if hit {
+					target = resolved
+					w.nydusCache.Set(target, true)
+				}
+			}
+			attempt, err := w.tryMountNydus(ctx, req.ImageURL, target, ref)
 			if err == nil {
-				w.recordMount(req.ImageURL, "nydus", candidate, attempt.mountPoint)
+				w.recordMount(req.ImageURL, "nydus", target, attempt.mountPoint)
 				return &OCIMountResponse{MountPath: attempt.mountPoint, Env: attempt.env, ImageProcess: attempt.imageProcess}, nil
 			}
 			if ctx.Err() != nil {

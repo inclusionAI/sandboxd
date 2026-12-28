@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/avast/retry-go/v4"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	remoteTransport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/sirupsen/logrus"
@@ -94,6 +95,49 @@ func (c *RegistryClient) FetchImageWithFallback(ctx context.Context, imageRef st
 	return c.shared.FetchImageWithFallback(ctx, imageRef, proxyURL)
 }
 
+// ResolveSource only claims an image on a positive Nydus hit. A miss is
+// transparent to the existing proxy, format cache and OCI/suffix selection.
+func (c *RegistryClient) ResolveSource(ctx context.Context, image string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	sources := imageregistry.PullSources(image)
+	if sources == nil {
+		return image, false, nil
+	}
+	ref, err := name.ParseReference(imageregistry.NormalizeImageRef(image))
+	if err != nil {
+		return image, false, nil
+	}
+	var manifest string
+	sources.Try(ctx, 1500*time.Millisecond, func(attempt context.Context, endpoint string) error {
+		img, err := sources.Image(attempt, image, endpoint)
+		if err != nil {
+			return err
+		}
+		isNydus, err := c.isNydusImage(img)
+		if err != nil || !isNydus {
+			return err
+		}
+		digest, err := img.Digest()
+		if err != nil {
+			return err
+		}
+		if pinned, ok := ref.(name.Digest); ok && pinned.DigestStr() != digest.String() {
+			return fmt.Errorf("manifest digest mismatch")
+		}
+		manifest = ref.Context().Digest(digest.String()).Name()
+		return nil
+	})
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if manifest == "" {
+		return image, false, nil
+	}
+	return manifest, true, nil
+}
+
 // ProbeImageFormat checks the manifest through the configured proxy, with a
 // bounded proxy attempt and one origin fallback while the caller is active.
 func (c *RegistryClient) ProbeImageFormat(ctx context.Context, imageRef, proxyURL string) (bool, error) {
@@ -159,6 +203,7 @@ func (c *RegistryClient) FetchAndExtractBootstrapWithImageConfig(ctx context.Con
 
 	cache := c.getBootstrapCache()
 	imageRef := imageregistry.NormalizeImageRef(imageURL)
+	sources := imageregistry.PullSources(imageRef)
 	var result bootstrapResult
 
 	stageStart := time.Now()
@@ -177,11 +222,21 @@ func (c *RegistryClient) FetchAndExtractBootstrapWithImageConfig(ctx context.Con
 		stageStart = time.Now()
 		var env []string
 		var process *imageconfig.Process
-		err := retryNydusFetch(ctx, imageURL, shouldRetryDirectNydusFetch, func() error {
-			var err error
-			env, process, err = c.fetchImageProcess(ctx, imageRef)
+		var err error
+		found := sources != nil && sources.Try(ctx, 3*time.Second, func(attempt context.Context, endpoint string) error {
+			img, fetchErr := sources.Image(attempt, imageRef, endpoint)
+			if fetchErr != nil {
+				return fetchErr
+			}
+			env, process, err = readImageProcess(img)
 			return err
 		})
+		if !found {
+			err = retryNydusFetch(ctx, imageURL, shouldRetryDirectNydusFetch, func() error {
+				env, process, err = c.fetchImageProcess(ctx, imageRef)
+				return err
+			})
+		}
 		timing.Stage("fetch_env_on_cache_hit", time.Since(stageStart))
 		if err != nil {
 			err = fmt.Errorf("failed to resolve image config for %s: %w", imageURL, err)
@@ -194,7 +249,7 @@ func (c *RegistryClient) FetchAndExtractBootstrapWithImageConfig(ctx context.Con
 		return result.Path, env, process, nil
 	}
 
-	fetchAndExtract := func(parent context.Context, proxy string) (r bootstrapResult, retErr error) {
+	fetchAndExtract := func(parent context.Context, proxy, endpoint string) (r bootstrapResult, retErr error) {
 		ctx, stop := imageregistry.WithRateLimitCancellation(parent)
 		defer stop()
 		defer func() {
@@ -204,7 +259,13 @@ func (c *RegistryClient) FetchAndExtractBootstrapWithImageConfig(ctx context.Con
 		}()
 
 		stageStart := time.Now()
-		img, err := c.FetchImage(ctx, imageRef, proxy, proxy != "")
+		var img v1.Image
+		var err error
+		if endpoint != "" {
+			img, err = sources.Image(ctx, imageRef, endpoint)
+		} else {
+			img, err = c.FetchImage(ctx, imageRef, proxy, proxy != "")
+		}
 		if err != nil {
 			return r, fmt.Errorf("failed to fetch image %s: %w", imageURL, err)
 		}
@@ -234,29 +295,38 @@ func (c *RegistryClient) FetchAndExtractBootstrapWithImageConfig(ctx context.Con
 		return r, nil
 	}
 
-	attemptCtx := ctx
-	shouldRetry := shouldRetryDirectNydusFetch
-	if proxyURL != "" {
-		var stopProxy context.CancelFunc
-		attemptCtx, stopProxy = context.WithTimeout(ctx, nydusProxyTimeout)
-		defer stopProxy()
-		shouldRetry = shouldRetryNydusFetch
-	}
-	attemptStart := time.Now()
-	err := retryNydusFetch(attemptCtx, imageURL, shouldRetry, func() error {
-		var err error
-		result, err = fetchAndExtract(attemptCtx, proxyURL)
+	var err error
+	found := sources != nil && sources.Try(ctx, 3*time.Second, func(attempt context.Context, endpoint string) error {
+		result, err = fetchAndExtract(attempt, "", endpoint)
 		return err
 	})
+	// Re-enter the original path, including its proxy, credentials, retry
+	// and rate-limit policy, even when an optional source was configured.
+	if !found {
+		attemptCtx := ctx
+		shouldRetry := shouldRetryDirectNydusFetch
+		if proxyURL != "" {
+			var stopProxy context.CancelFunc
+			attemptCtx, stopProxy = context.WithTimeout(ctx, nydusProxyTimeout)
+			defer stopProxy()
+			shouldRetry = shouldRetryNydusFetch
+		}
+		attemptStart := time.Now()
+		err = retryNydusFetch(attemptCtx, imageURL, shouldRetry, func() error {
+			var err error
+			result, err = fetchAndExtract(attemptCtx, proxyURL, "")
+			return err
+		})
 
-	if err != nil && proxyURL != "" && ctx.Err() == nil && shouldFallbackFromProxy(err) {
-		logrus.WithFields(logrus.Fields{
-			"image": imageURL, "proxy_elapsed_ms": time.Since(attemptStart).Milliseconds(),
-		}).WithError(err).Warn("Nydus bootstrap proxy failed, fallback to origin")
-		proxyErr := err
-		result, err = fetchAndExtract(ctx, "")
-		if err != nil {
-			err = fmt.Errorf("Nydus bootstrap proxy failed (%v); origin failed: %w", proxyErr, err)
+		if err != nil && proxyURL != "" && ctx.Err() == nil && shouldFallbackFromProxy(err) {
+			logrus.WithFields(logrus.Fields{
+				"image": imageURL, "proxy_elapsed_ms": time.Since(attemptStart).Milliseconds(),
+			}).WithError(err).Warn("Nydus bootstrap proxy failed, fallback to origin")
+			proxyErr := err
+			result, err = fetchAndExtract(ctx, "", "")
+			if err != nil {
+				err = fmt.Errorf("Nydus bootstrap proxy failed (%v); origin failed: %w", proxyErr, err)
+			}
 		}
 	}
 
