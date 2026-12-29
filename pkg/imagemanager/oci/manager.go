@@ -45,9 +45,9 @@ import (
 
 const (
 	containerNamePrefix = "akernel-oci-"
-	// Earlier trees can contain whiteouts applied through a
-	// same-layer symlink. Leave mounted versions on their original keys.
-	materializedCachePrefix = "v7:"
+	// Rebuild trees extracted before hard links were confined to the
+	// layer root. Existing mounts retain their original storage keys.
+	materializedCachePrefix = "v8:"
 
 	// PruneInterval is the interval between background disk-pressure GC checks.
 	PruneInterval = 2 * time.Minute

@@ -75,7 +75,7 @@ func (m *Manager) decodeLegacyMountDetails(rec *OciMountRecord) {
 		switch version {
 		case "v2":
 			layers[i] = digest
-		case "v3", "v4", "v5", "v6", "v7":
+		case "v3", "v4", "v5", "v6", "v7", "v8":
 			layers[i] = digest
 			chains = nil
 		}
