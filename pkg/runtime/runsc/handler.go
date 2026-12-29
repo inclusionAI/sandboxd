@@ -298,19 +298,25 @@ func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointC
 		if err := r.ValidateCheckpointOutput(config.Directory); err != nil {
 			return err
 		}
+		var pending bool
 		if c.Options.views != nil {
-			pending, err := c.Options.views.stopping(config.ID)
+			pending, err = c.Options.views.stopping(config.ID)
 			if err != nil {
 				return err
 			}
-			if pending {
-				return c.Checkpoint(ctx, config.ID, config.Directory, config.Compress, config.LeaveRunning)
+		}
+		if !pending {
+			if err := writeCheckpointHosts(bundle, config.Directory); err != nil {
+				return err
 			}
 		}
-		if err := writeCheckpointHosts(bundle, config.Directory); err != nil {
+		if err := c.Checkpoint(ctx, config.ID, config.Directory, config.Compress, config.LeaveRunning); err != nil {
 			return err
 		}
-		return c.Checkpoint(ctx, config.ID, config.Directory, config.Compress, config.LeaveRunning)
+		if err := r.writeRuntimeManifest(ctx, c, config.Directory); err != nil {
+			logrus.WithError(err).WithField("checkpoint_dir", config.Directory).Warn("write checkpoint runtime manifest")
+		}
+		return nil
 	}
 	state, seed, err := managedHostsCheckpointMaterial(bundle)
 	if err != nil {

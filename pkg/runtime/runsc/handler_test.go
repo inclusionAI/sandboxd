@@ -129,6 +129,20 @@ func TestRunscProbeRejectsSingleStoreIncremental(t *testing.T) {
 	require.NoError(t, probeRunscFlags(t.Context(), bin, false, false, false, false))
 }
 
+func TestRunscProbeStripsSidecarEnv(t *testing.T) {
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "/stale/sidecars")
+	bin := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+if [ -n "${GVISOR_SIDECAR_BINARIES_DIR:-}" ]; then
+  echo "unexpected GVISOR_SIDECAR_BINARIES_DIR=$GVISOR_SIDECAR_BINARIES_DIR" >&2
+  exit 1
+fi
+echo --checkpoint-mode filestores-v2
+`
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0755))
+	require.NoError(t, probeRunscFlags(t.Context(), bin, false, false, true, false))
+}
+
 func TestNewRunscHandlerRejectsMissingFilestore(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "sandboxd", "root")
 	_, err := NewHandler(config.Config{RootDir: rootDir}, "/usr/local/bin/runsc", nil)
@@ -583,4 +597,75 @@ func TestHandlerCheckpointManifestWriteFailurePreservesCheckpoint(t *testing.T) 
 	matches, globErr := filepath.Glob(filepath.Join(checkpointDir, "."+runtimeManifestFileName+".tmp-*"))
 	assert.NoError(t, globErr)
 	assert.Empty(t, matches)
+}
+
+func TestHandlerCheckpointAutomaticWritesRuntimeManifestAndPassesLayoutCheck(t *testing.T) {
+	t.Setenv(runscProtocolEnv, "")
+	baseDir := t.TempDir()
+	bundleRoot := filepath.Join(baseDir, "containers")
+	bundleDir := filepath.Join(bundleRoot, "sbox-auto-manifest")
+	require.NoError(t, os.MkdirAll(bundleDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte(`{}`), 0644))
+
+	binDir := filepath.Join(baseDir, "gvisor-13")
+	require.NoError(t, os.MkdirAll(binDir, 0755))
+	binary := filepath.Join(binDir, "runsc")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'runsc version release-20261012.0-akernel.13\nspec: 1.1.0-rc.1\n'
+  exit 0
+fi
+dir=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--image-path" ]; then
+    dir="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+mkdir -p "$dir/runsc"
+printf '{"version":2,"generation":"g1","pages_bytes":5,"filestores":[]}' > "$dir/runsc/manifest.json"
+printf 'state' > "$dir/runsc/checkpoint.img"
+printf 'meta' > "$dir/runsc/pages_meta.img"
+printf 'pages' > "$dir/runsc/pages.img"
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, gvisorVersionFileName), []byte("release-20261012.0-akernel.13\n"), 0644))
+
+	checkpointDir := filepath.Join(baseDir, "checkpoint")
+	require.NoError(t, os.MkdirAll(checkpointDir, 0700))
+	client := NewClientWithOptions(binary, filepath.Join(baseDir, "runsc-root"), Options{
+		AutomaticCheckpoints: true,
+	})
+	handler := &Handler{
+		runsc:       client,
+		sandboxRoot: bundleRoot,
+	}
+	require.NoError(t, handler.Checkpoint(context.Background(), runtimecore.CheckpointConfig{
+		ID:        "sbox-auto-manifest",
+		Directory: checkpointDir,
+	}))
+
+	manifestPath := filepath.Join(checkpointDir, runtimeManifestFileName)
+	info, err := os.Stat(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	data, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+
+	var manifest runtimeManifest
+	require.NoError(t, json.Unmarshal(data, &manifest))
+	assert.Equal(t, 1, manifest.SchemaVersion)
+	assert.Equal(t, "runsc", manifest.Runtime)
+	assert.Equal(t, "release-20261012.0-akernel.13", manifest.VersionID)
+	assert.Equal(t, "release-20261012.0-akernel.13", manifest.RunscVersion)
+	assert.Equal(t, testFileSHA256(t, binary), manifest.RunscSHA256)
+	assert.Equal(t, ProtocolV1, manifest.ProtocolProfile)
+
+	// runtime-manifest.json must coexist cleanly with #134 layout validation and automatic image loading.
+	require.NoError(t, rejectIncomplete(checkpointDir))
+	img, err := openAutomaticImage(filepath.Join(checkpointDir, checkpointImageName), false)
+	require.NoError(t, err)
+	img.close()
 }
