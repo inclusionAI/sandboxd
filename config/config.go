@@ -41,11 +41,40 @@ const (
 type Config struct {
 	// PluginConfig is the config for sandbox plugin.
 	PluginConfig `toml:"plugin" json:"plugin"`
+	Logging      LoggingConfig `toml:"logging" json:"logging"`
 	// RootDir is the root directory path for managing sandbox service files
 	// (metadata checkpoint etc.)
 	RootDir string `json:"rootDir" toml:"rootDir"`
 	// StoreDir is the root directory path for storing all necessary metadata.
 	StoreDir string `json:"stateDir" toml:"storeDir"`
+}
+
+// LoggingConfig controls rotation of the daemon log selected by --log-file.
+type LoggingConfig struct {
+	MaxSizeMB  int  `toml:"max_size_mb" json:"maxSizeMB"`
+	MaxBackups int  `toml:"max_backups" json:"maxBackups"`
+	MaxAgeDays int  `toml:"max_age_days" json:"maxAgeDays"`
+	Compress   bool `toml:"compress" json:"compress"`
+}
+
+func DefaultLoggingConfig() LoggingConfig {
+	return LoggingConfig{MaxSizeMB: 256, MaxBackups: 5, MaxAgeDays: 30, Compress: true}
+}
+
+func (c LoggingConfig) Validate() error {
+	// Lumberjack converts MiB to int64 bytes and days to time.Duration.
+	const maxMiB = math.MaxInt64 >> 20
+	const maxDays = math.MaxInt64 / int64(24*time.Hour)
+	if c.MaxSizeMB <= 0 || int64(c.MaxSizeMB) > maxMiB {
+		return fmt.Errorf("logging.max_size_mb must be between 1 and %d", maxMiB)
+	}
+	if c.MaxBackups < 0 {
+		return fmt.Errorf("logging.max_backups must be non-negative")
+	}
+	if c.MaxAgeDays < 0 || int64(c.MaxAgeDays) > maxDays {
+		return fmt.Errorf("logging.max_age_days must be between 0 and %d", maxDays)
+	}
+	return nil
 }
 
 // HostPathRoot permits recursive directory creation on one exact worker mount.
@@ -508,6 +537,7 @@ type NetworkConfig struct {
 // DefaultConfig returns the programmatic default sandboxd configuration.
 func DefaultConfig() Config {
 	return Config{
+		Logging: DefaultLoggingConfig(),
 		PluginConfig: PluginConfig{
 			NetworkConfig: NetworkConfig{
 				NatBackend:                         "iptables",

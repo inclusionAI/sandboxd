@@ -74,8 +74,19 @@ func main() {
 		fmt.Println("")
 		return
 	}
-	if err := setGLogLevel(); err != nil {
-		logrus.WithError(err).Warning("failed to configure logging")
+	if configFile == "" {
+		configFile = filepath.Join(root, "config.toml")
+	}
+	cfg, err := server.LoadNodeConfig(root, configFile)
+	if err != nil {
+		// Keep startup errors in --log-file even when the TOML is invalid.
+		cfg.Logging = config.DefaultLoggingConfig()
+	}
+	if logErr := configureLogging(cfg.Logging); logErr != nil {
+		logrus.WithError(logErr).Warning("failed to configure logging")
+	}
+	if err != nil {
+		logrus.WithError(err).Fatal("Failed to load Sandbox configuration")
 	}
 
 	defer func() {
@@ -91,10 +102,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if configFile == "" {
-		configFile = filepath.Join(root, "config.toml")
-	}
-	sandboxService, err := server.NewSandboxService(root, configFile)
+	sandboxService, err := server.NewSandboxService(cfg)
 	if err != nil {
 		logrus.WithError(err).Fatal("Failed to create Sandbox service")
 	}
@@ -160,7 +168,17 @@ func initFlag() {
 	flag.Parse()
 }
 
-func setGLogLevel() error {
+func newLogWriter(path string, cfg config.LoggingConfig) *lumberjack.Logger {
+	return &lumberjack.Logger{
+		Filename:   path,
+		MaxSize:    cfg.MaxSizeMB,
+		MaxBackups: cfg.MaxBackups,
+		MaxAge:     cfg.MaxAgeDays,
+		Compress:   cfg.Compress,
+	}
+}
+
+func configureLogging(cfg config.LoggingConfig) error {
 	l, err := logrus.ParseLevel(logLevel)
 	if err != nil {
 		l = logrus.InfoLevel
@@ -172,13 +190,7 @@ func setGLogLevel() error {
 		return err
 	}
 
-	logrus.SetOutput(&lumberjack.Logger{
-		Filename:   logFile,
-		MaxSize:    256, // MiB per file
-		MaxBackups: 5,
-		MaxAge:     30, // days
-		Compress:   true,
-	})
+	logrus.SetOutput(newLogWriter(logFile, cfg))
 	logrus.Infof("set log level to %s", l.String())
 
 	fs := flag.NewFlagSet("klog", flag.PanicOnError)
