@@ -1436,12 +1436,13 @@ func unpackLayer(ctx context.Context, r io.Reader, dst string, idx *directoryInd
 			if linkTarget == "" {
 				return 0, fmt.Errorf("invalid hardlink target %s", hdr.Linkname)
 			}
-			absLinkTarget := filepath.Join(dst, linkTarget)
-			if err := os.RemoveAll(target); err != nil {
-				return 0, fmt.Errorf("failed to replace hardlink %s: %w", target, err)
+			// Resolve both names under the layer root, including symlinks
+			// in the source's parent directories.
+			if err := root.RemoveAll(relPath); err != nil {
+				return 0, fmt.Errorf("failed to replace hardlink %s: %w", relPath, err)
 			}
-			if err := os.Link(absLinkTarget, target); err != nil {
-				return 0, fmt.Errorf("failed to create hardlink %s -> %s: %w", target, absLinkTarget, err)
+			if err := root.Link(linkTarget, relPath); err != nil {
+				return 0, fmt.Errorf("failed to create hardlink %s -> %s: %w", relPath, linkTarget, err)
 			}
 			// A link header only adds a name. Its (often zero) mode must
 			// not overwrite the metadata of the shared inode.
