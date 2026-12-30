@@ -89,7 +89,9 @@ func TestRebootFenceRejectsPodResetDirectoryBeforeDeletingState(t *testing.T) {
 	require.NoError(t, os.WriteFile(cfgPath, []byte(fmt.Sprintf("storeDir = %q\nrootDir = %q\n", storeDir, dir)), 0600))
 	for _, path := range []string{fence, filepath.Join(alias, "fence")} {
 		t.Setenv("AKERNEL_REBOOT_FENCE_PATH", path)
-		_, err := NewSandboxService(dir, cfgPath)
+		nodeCfg, loadErr := LoadNodeConfig(dir, cfgPath)
+		require.NoError(t, loadErr)
+		_, err := NewSandboxService(nodeCfg)
 		require.ErrorContains(t, err, "would be cleared")
 		reloaded, err := loadRebootGate(fence)
 		require.NoError(t, err)

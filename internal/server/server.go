@@ -849,7 +849,11 @@ func decodeNodeConfig(data []byte, cfg *config.Config) error {
 	if tree.Has("plugin.managed_runtime") || tree.Has("plugin.image.management_socket") {
 		return errors.New("managed_runtime and image.management_socket have been removed; migrate to [plugin.dind]")
 	}
+	cfg.Logging = config.DefaultLoggingConfig()
 	if err := tree.Unmarshal(cfg); err != nil {
+		return err
+	}
+	if err := cfg.Logging.Validate(); err != nil {
 		return err
 	}
 	tables := []*toml.Tree{tree}
@@ -898,8 +902,6 @@ func decodeNodeConfig(data []byte, cfg *config.Config) error {
 	return nil
 }
 
-// NewSandboxService creates a new sandbox service.
-// root is the working root directory; configPath is the path to config.toml.
 // resetStateIfPodChanged wipes persisted state when sandboxd starts in a
 // different pod than the one that wrote it. The hostname is used as the pod
 // identity (k8s sets it to the pod name; same pod across in-sandbox service
@@ -994,22 +996,23 @@ func validateMemoryLimitConfig(cfg config.Config) error {
 	return nil
 }
 
-func NewSandboxService(root, configPath string) (result SandboxService, retErr error) {
-	// if root dir is not exist, create it
-	if _, err := os.Stat(root); os.IsNotExist(err) {
-		if err := os.MkdirAll(root, 0755); err != nil {
-			return nil, err
-		}
-	}
-
-	// read and unmarshal config.toml
+// LoadNodeConfig reads the node configuration once for logging and service startup.
+func LoadNodeConfig(root, configPath string) (config.Config, error) {
 	var cfg config.Config
-	cfg.RuntimeConfig.FilestoreOvercommitRatio = config.DefaultFilestoreOvercommitRatio
-	if configBytes, err := os.ReadFile(configPath); err != nil {
-		return nil, err
-	} else if err := decodeNodeConfig(configBytes, &cfg); err != nil {
-		return nil, err
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return cfg, err
 	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.RuntimeConfig.FilestoreOvercommitRatio = config.DefaultFilestoreOvercommitRatio
+	err = decodeNodeConfig(data, &cfg)
+	return cfg, err
+}
+
+// NewSandboxService creates a service from the configuration returned by LoadNodeConfig.
+func NewSandboxService(cfg config.Config) (result SandboxService, retErr error) {
 	if err := validateHostPathRoots(cfg.HostPathRoots); err != nil {
 		return nil, err
 	}

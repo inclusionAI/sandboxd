@@ -32,6 +32,9 @@ func TestPublicSampleConfigIsComplete(t *testing.T) {
 		t.Fatalf("decode sample config: %v", err)
 	}
 
+	if cfg.Logging != DefaultConfig().Logging {
+		t.Fatalf("sample logging settings differ from defaults: %+v", cfg.Logging)
+	}
 	if cfg.RootDir == "" || cfg.StoreDir == "" {
 		t.Fatal("sample config must define rootDir and storeDir")
 	}

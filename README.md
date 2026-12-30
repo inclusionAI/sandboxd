@@ -74,6 +74,12 @@ cgroup-disabled execution is selected.
 See [test/e2e/README.md](test/e2e/README.md#gpu-debug-image) for the validated
 GPU debug image and manual CUDA test.
 
+## Daemon log rotation
+
+The optional `[logging]` table in [sandboxd.toml](configs/sandboxd.toml) controls the daemon log selected by `--log-file` (default `./sandboxd.log`). Restart sandboxd after changing the file. The log level still comes from `--log-level`. Sandbox stdout and stderr are independent.
+
+By default, sandboxd rotates before a write would exceed 256 MiB (`max_size_mb`), compresses backups with gzip (`compress = true`) and keeps up to 5 backups (`max_backups`) for up to 30 days (`max_age_days`). Omitted fields keep these defaults. Set either retention limit to 0 to disable that limit. With both limits at 0, backups accumulate indefinitely. File size must be positive and retention limits must be non-negative.
+
 ## OCI image cache
 
 `[plugin.image].oci_zero_ref_ttl` configures node-wide retention of unreferenced OCI layers and lowerdirs. Omit it for the existing 30-minute TTL, or set it to `"0s"` to retain idle cache until disk-pressure GC needs the space. See [OCI cache retention](doc/oci-cache.md) for configuration and cleanup semantics.

@@ -248,7 +248,9 @@ registry_auths_path = "../../configs/registry_auths.json"
 root = %q
 `, root, store, filepath.Join(root, "images"), dind)
 			require.NoError(t, os.WriteFile(cfg, []byte(text), 0600))
-			svc, err := NewSandboxService(root, cfg)
+			nodeCfg, loadErr := LoadNodeConfig(root, cfg)
+			require.NoError(t, loadErr)
+			svc, err := NewSandboxService(nodeCfg)
 			switch tc {
 			case "changed", "changed-unreferenced", "valid":
 				require.NoError(t, err)
@@ -528,7 +530,9 @@ registry_auths_path = "../../configs/registry_auths.json"
 root = %q
 `, h.config.RootDir, store, filepath.Join(t.TempDir(), "images"), root)
 						require.NoError(t, os.WriteFile(cfg, []byte(text), 0600))
-						restarted, startErr := NewSandboxService(h.config.RootDir, cfg)
+						nodeCfg, loadErr := LoadNodeConfig(h.config.RootDir, cfg)
+						require.NoError(t, loadErr)
+						restarted, startErr := NewSandboxService(nodeCfg)
 						err = startErr
 						if restarted != nil {
 							t.Cleanup(restarted.Shutdown)

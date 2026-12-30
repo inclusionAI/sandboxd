@@ -46,6 +46,8 @@ import (
 	"k8s.io/klog/v2"
 )
 
+const logTimestampFormat = "2006-01-02 15:04:05.000"
+
 var (
 	root          = config.DefaultRootDir
 	configFile    = ""
@@ -74,15 +76,28 @@ func main() {
 		fmt.Println("")
 		return
 	}
-	if err := setGLogLevel(); err != nil {
-		logrus.WithError(err).Warning("failed to configure logging")
+	if configFile == "" {
+		configFile = filepath.Join(root, "config.toml")
+	}
+	cfg, err := server.LoadNodeConfig(root, configFile)
+	if err != nil {
+		// Opening lumberjack would start backup cleanup with an unverified policy.
+		line := fmt.Sprintf("time=%q level=fatal msg=%q error=%q\n",
+			time.Now().Format(logTimestampFormat), "Failed to load Sandbox configuration", err.Error())
+		if writeErr := appendStartupLog(logFile, line); writeErr != nil {
+			fmt.Fprint(os.Stderr, line)
+		}
+		os.Exit(1)
+	}
+	if logErr := configureLogging(cfg.Logging); logErr != nil {
+		logrus.WithError(logErr).Warning("failed to configure logging")
 	}
 
 	defer func() {
 		if r := recover(); r != nil {
 			buf := make([]byte, 1024*1024)
 			bufLen := runtime.Stack(buf, true)
-			logrus.Errorf("panic: %v\n%s", r, buf[:bufLen])
+			logPanic(logrus.StandardLogger(), r, buf[:bufLen], cfg.Logging.MaxSizeMB)
 		}
 
 		removeSocket(socketAddress)
@@ -91,10 +106,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if configFile == "" {
-		configFile = filepath.Join(root, "config.toml")
-	}
-	sandboxService, err := server.NewSandboxService(root, configFile)
+	sandboxService, err := server.NewSandboxService(cfg)
 	if err != nil {
 		logrus.WithError(err).Fatal("Failed to create Sandbox service")
 	}
@@ -148,6 +160,33 @@ func main() {
 	serveGrpc(ctx, rpc, shutDownFunc)
 }
 
+func appendStartupLog(path, line string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(line)
+	return err
+}
+
+func logPanic(logger *logrus.Logger, cause any, stack []byte, maxSizeMB int) {
+	// TextFormatter can escape one byte as four characters. Leave room for
+	// the timestamp, level and message prefix within each lumberjack write.
+	limit := ((int64(maxSizeMB) << 20) - 1024) / 4
+	bounded := func(s string) string {
+		if int64(len(s)) > limit {
+			return s[:limit] + "... [truncated]"
+		}
+		return s
+	}
+	logger.Errorf("panic: %s", bounded(fmt.Sprint(cause)))
+	logger.Errorf("stack: %s", bounded(string(stack)))
+}
+
 func initFlag() {
 	flag.BoolVar(&versionFlag, "version", false, "print version information and exit")
 	flag.StringVar(&root, "root", root, "configuration directory; config defaults to <root>/config.toml")
@@ -160,25 +199,29 @@ func initFlag() {
 	flag.Parse()
 }
 
-func setGLogLevel() error {
+func newLogWriter(path string, cfg config.LoggingConfig) *lumberjack.Logger {
+	return &lumberjack.Logger{
+		Filename:   path,
+		MaxSize:    cfg.MaxSizeMB,
+		MaxBackups: cfg.MaxBackups,
+		MaxAge:     cfg.MaxAgeDays,
+		Compress:   cfg.Compress,
+	}
+}
+
+func configureLogging(cfg config.LoggingConfig) error {
 	l, err := logrus.ParseLevel(logLevel)
 	if err != nil {
 		l = logrus.InfoLevel
 	}
 	logrus.SetLevel(l)
-	logrus.SetFormatter(&logrus.TextFormatter{TimestampFormat: "2006-01-02 15:04:05.000", FullTimestamp: true})
+	logrus.SetFormatter(&logrus.TextFormatter{TimestampFormat: logTimestampFormat, FullTimestamp: true})
 
 	if err := os.MkdirAll(filepath.Dir(logFile), 0755); err != nil {
 		return err
 	}
 
-	logrus.SetOutput(&lumberjack.Logger{
-		Filename:   logFile,
-		MaxSize:    256, // MiB per file
-		MaxBackups: 5,
-		MaxAge:     30, // days
-		Compress:   true,
-	})
+	logrus.SetOutput(newLogWriter(logFile, cfg))
 	logrus.Infof("set log level to %s", l.String())
 
 	fs := flag.NewFlagSet("klog", flag.PanicOnError)
