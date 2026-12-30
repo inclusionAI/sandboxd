@@ -157,6 +157,39 @@ func setDispatcher(r *rulesBatch, chain, target string, create bool) {
 	r.add("-A", chain, "-j", "RETURN")
 }
 
+// Replace both endpoint-owned dispatchers in a single filter commit.
+// Neither direction can observe an empty chain or a half-activated pair.
+func (b *filterBatch) switchDispatchers(se, si, egress, ingress string) error {
+	var rules rulesBatch
+	setDispatcher(&rules, se, egress, false)
+	setDispatcher(&rules, si, ingress, false)
+	return b.v4.commit(rules)
+}
+
+func (b *iptablesBackend) blockDispatchers(se, si string) error {
+	if b.batch != nil {
+		if err := b.batch.switchDispatchers(se, si, dropBarrierChain, dropBarrierChain); err == nil {
+			return nil
+		}
+		// A missing chain rejects the entire transaction. Repair each
+		// direction independently, including the emergency DROP.
+	}
+	return errors.Join(b.forceStableBarrier(se), b.forceStableBarrier(si))
+}
+
+func (b *iptablesBackend) activateDispatchers(se, si, ge, gi string) error {
+	var err error
+	if b.batch != nil {
+		err = b.batch.switchDispatchers(se, si, ge, gi)
+	} else if err = b.activateStable(se, ge); err == nil {
+		err = b.activateStable(si, gi)
+	}
+	if err != nil {
+		return errors.Join(err, b.blockDispatchers(se, si))
+	}
+	return nil
+}
+
 func (b *iptablesBackend) createBatch(ip net.IP, entry persistedEntry) error {
 	se, si, ge, gi := iptablesChainNames(ip, entry.Generation)
 	var ipv6, barrier, active rulesBatch
@@ -220,10 +253,7 @@ func (c filterCommands) detach(client iptablesClient, hooks []iptablesHook) ([]i
 
 func (b *iptablesBackend) cleanupBatch(ip net.IP, entry persistedEntry) error {
 	se, si, ge, gi := iptablesChainNames(ip, entry.Generation)
-	var barrier rulesBatch
-	setDispatcher(&barrier, se, dropBarrierChain, false)
-	setDispatcher(&barrier, si, dropBarrierChain, false)
-	if err := b.batch.v4.commit(barrier); err != nil {
+	if err := b.batch.switchDispatchers(se, si, dropBarrierChain, dropBarrierChain); err != nil {
 		return err
 	}
 	if err := b.syncDelivery(ip, entry, persistedEntry{}); err != nil {

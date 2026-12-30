@@ -21,6 +21,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -234,4 +236,156 @@ awk '/^COMMIT$/{print "-A missing-acl-chain -j DROP"} {print}' | "$ACL_TEST_REAL
 	}
 	require.NoError(t, m.Register(replacement, policy), "cleaned endpoint must be reusable")
 	require.Equal(t, []string{replacement.SandboxID}, m.OwnerIDs())
+}
+
+// Reject guard removal, then exercise both batch and individual repair.
+func TestIntegrationIPTablesDNSBatchRecovery(t *testing.T) {
+	b, err := newIPTablesBackend(net.ParseIP("10.88.0.1"))
+	require.NoError(t, err)
+	defer b.close()
+	require.NotNil(t, b.batch)
+	entry := persistedEntry{
+		IP: "10.88.0.214", HostVeth: "aclbatch214", Generation: 1,
+		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
+			IngressDefaultAction: actionAllow, EgressDefaultAction: actionAllow,
+			Rules: []TrafficRule{{
+				Action: actionDeny, Directions: []uint8{directionEgress},
+				Protocol: 6, PeerDomain: "blocked.example", Priority: 200,
+			}},
+		}},
+	}
+	require.NoError(t, b.apply(persistedEntry{}, entry))
+	defer b.cleanup(entry)
+	ip := net.ParseIP(entry.IP)
+	se, si, ge, gi := iptablesChainNames(ip, entry.Generation)
+	next := entry
+	next.DomainGrants = []persistedDomainGrant{{
+		Question: "blocked.example", IP: "192.0.2.10", ExpiresAt: time.Now().Add(time.Minute).UnixNano(),
+	}}
+	check := func(t *testing.T, chain, target string) {
+		t.Helper()
+		ok, err := b.stableIsCanonical(chain, target)
+		require.NoError(t, err)
+		require.True(t, ok, "%s -> %s", chain, target)
+	}
+	for _, repair := range []string{"batch", "individual"} {
+		t.Run(repair, func(t *testing.T) {
+			tmp := t.TempDir()
+			restore := b.batch.v4.restore
+			t.Setenv("ACL_TEST_REAL_RESTORE", restore)
+			t.Setenv("ACL_TEST_TRACE", filepath.Join(tmp, "trace"))
+			t.Setenv("ACL_TEST_REPAIR", repair)
+			b.batch.v4.restore = filepath.Join(tmp, "restore")
+			defer func() { b.batch.v4.restore = restore }()
+			require.NoError(t, os.WriteFile(b.batch.v4.restore, []byte(`#!/bin/sh
+tee -a "$ACL_TEST_TRACE" | awk '
+/^-D SD-A-/ || (ENVIRON["ACL_TEST_REPAIR"] == "individual" && /^-A SD-A-.* -j SD-ACL-DROP$/) {
+    print "-A missing-acl-chain -j DROP"
+}
+{print}' | "$ACL_TEST_REAL_RESTORE" "$@"
+`), 0700))
+			require.Error(t, b.applyDomainGrants(entry, next))
+			check(t, se, dropBarrierChain)
+			check(t, si, dropBarrierChain)
+			require.NoError(t, b.applyDomainGrants(next, entry))
+			check(t, se, ge)
+			check(t, si, gi)
+			trace, err := os.ReadFile(os.Getenv("ACL_TEST_TRACE"))
+			require.NoError(t, err)
+			// Insert, rejected removal, barrier, repair barrier and activation.
+			require.Equal(t, 5, strings.Count(string(trace), "COMMIT\n"))
+			require.Equal(t, 6, strings.Count(string(trace), "-I SD-A-"))
+			require.Equal(t, 6, strings.Count(string(trace), "-D SD-A-"))
+			require.Equal(t, 2, strings.Count(string(trace), "-A "+se+" -j "+dropBarrierChain))
+			require.Equal(t, 2, strings.Count(string(trace), "-A "+si+" -j "+dropBarrierChain))
+		})
+	}
+}
+
+func TestIntegrationIPTablesDNSGuardScope(t *testing.T) {
+	f := newACLConformanceFixture(t, aclBackendIPTables)
+	f.setPolicy(t, trafficPolicy(actionAllow, policyModeStateful))
+	topo, b := f.topology, f.manager.iptables
+	se, si, _, _ := iptablesChainNames(topo.sandboxIP, 0)
+	guard := func(t *testing.T, peer net.IP, field string) {
+		t.Helper()
+		guards := domainPeerGuards(topo.sandboxIP, se, si, map[string]struct{}{peer.String(): {}})
+		if field != "" {
+			// Isolate the tuple match so a packet address cannot mask a regression.
+			guards = slices.DeleteFunc(guards, func(h iptablesHook) bool { return !slices.Contains(h.rule, field) })
+			require.Len(t, guards, 2)
+		}
+		require.NoError(t, b.changePeerGuards(guards, true))
+		t.Cleanup(func() { require.NoError(t, b.changePeerGuards(guards, false)) })
+	}
+	t.Run("self address", func(t *testing.T) {
+		guard(t, topo.sandboxIP, "")
+		f.assertTCPFromNode(t, topo.sandboxIP, 50090, true)
+	})
+
+	// Only the translated endpoint listens on this path.
+	rule := []string{"PREROUTING", "-s", topo.sandboxIP.String(), "-d", topo.remoteIP.String(),
+		"-p", "tcp", "--dport", "18082", "-j", "DNAT", "--to-destination", topo.remoteAliasIP.String() + ":18080"}
+	runACLCommand(t, "iptables", append([]string{"-t", "nat", "-A"}, rule...)...)
+	defer runACLCommand(t, "iptables", append([]string{"-t", "nat", "-D"}, rule...)...)
+	f.assertTCP(t, topo.remoteIP, 18082, true)
+	for field, peer := range map[string]net.IP{"--ctorigdst": topo.remoteIP, "--ctreplsrc": topo.remoteAliasIP} {
+		t.Run(field, func(t *testing.T) {
+			guard(t, peer, field)
+			f.assertTCP(t, topo.remoteIP, 18082, false)
+		})
+	}
+	f.assertTCP(t, topo.remoteIP, 18082, true)
+}
+
+type rejectEmergencyDrop struct{ iptablesClient }
+
+func (c rejectEmergencyDrop) Insert(table, chain string, pos int, rule ...string) error {
+	if equalStringSlice(rule, []string{"-j", "DROP"}) {
+		return errors.New("injected emergency drop failure")
+	}
+	return c.iptablesClient.Insert(table, chain, pos, rule...)
+}
+
+// Exercise the individual command path. Reversing the update uses a real
+// conntrack dump, so this regression belongs in the private network suite.
+func TestIntegrationIPTablesIndividualGuardRecovery(t *testing.T) {
+	for _, fault := range []string{"guard deletion", "both emergency drops"} {
+		t.Run(fault, func(t *testing.T) {
+			b, client, previous, next := failingDomainUpdate(t, actionAllow)
+			se, si, ge, gi := iptablesChainNames(net.ParseIP(previous.IP), previous.Generation)
+			out, in := cloneRules(client.chains[ge]), cloneRules(client.chains[gi])
+			if fault == "guard deletion" {
+				client.failOne = func(op, chain string, rule []string) bool {
+					return op == "delete" && chain == ge &&
+						equalStringSlice(rule, []string{"-d", previous.DomainGrants[0].IP, "-j", dropBarrierChain})
+				}
+				require.ErrorContains(t, b.applyDomainGrants(previous, next), "injected iptables failure")
+				require.Equal(t, dropBarrierChain, client.target(t, se))
+				require.Equal(t, dropBarrierChain, client.target(t, si))
+			} else {
+				b.client = rejectEmergencyDrop{client}
+				require.ErrorContains(t, b.applyDomainGrants(previous, next), "injected emergency drop failure")
+				require.Equal(t, ge, client.target(t, se))
+				require.Equal(t, gi, client.target(t, si))
+				require.NotEqual(t, in, client.chains[gi])
+				b.client = client
+			}
+			require.NotEqual(t, out, client.chains[ge])
+			check := func() {
+				t.Helper()
+				require.Equal(t, ge, client.target(t, se))
+				require.Equal(t, gi, client.target(t, si))
+				require.Equal(t, out, client.chains[ge])
+				require.Equal(t, in, client.chains[gi])
+			}
+			require.NoError(t, b.applyDomainGrants(next, previous))
+			check()
+			renewed := previous
+			renewed.DomainGrants = append([]persistedDomainGrant(nil), previous.DomainGrants...)
+			renewed.DomainGrants[0].ExpiresAt += int64(time.Minute)
+			require.NoError(t, b.applyDomainGrants(previous, renewed))
+			check()
+		})
+	}
 }

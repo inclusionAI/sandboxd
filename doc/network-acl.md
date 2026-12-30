@@ -313,8 +313,16 @@ consume the bit owned by that endpoint's direction. Thus one sandbox cannot
 authorize state on behalf of another sandbox that denied the NEW flow. Policy
 replacement removes the affected sandbox's conntrack entries before the next
 generation becomes reachable.
-Both per-sandbox dispatchers remain on a drop barrier while a changed DNS grant
-and its dependent conntrack state are replaced.
+
+For iptables, sandboxd checks renewal eligibility per address across all its effective rules. A live address with unchanged memberships can renew in place even when another address rotates or expires. Cached DNS replies count down in whole seconds, so a deadline can move backwards by less than a second. The backend installs the new timeout without adding a grace period. A reduction of one second or more, an expired grant or a membership change requires guarded reconciliation for that address.
+
+The backend checks both dispatchers and batches live updates with `ipset restore` using `add ... timeout ... -exist`. A partial write or crossing an old or new deadline during the import requires guarded reconciliation for all changed addresses. A zero timeout is never written to a timed ACL set.
+
+On a healthy generation, temporary DROP rules precede stateful accepts in both directions for the changed peers only. They match packet addresses directly. The conntrack matches for the original destination and translated reply source also require the sandbox as the original source. This keeps a DNS answer containing the sandbox’s own address from blocking node-initiated connections to Execd. One `iptables-restore --wait --noflush` transaction guards both directions before the first ipset swap. Another removes the guards after the replacement sets and dependent flows have been reconciled. The backend fills each temporary set in one import and discards incomplete sets before publication.
+
+If an update fails, sandboxd attempts to block both directions until the reverse update completes. Blocking and activation each replace both endpoint dispatchers in a single filter commit. If a barrier transaction fails, sandboxd inserts an emergency DROP in each affected dispatcher before removing its jumps and generated peer guards. An unknown conditional rule stops repair with the emergency DROP in place. On the individual command path the guards reside in the generation chains. If blocking itself fails, the guards stay in place. A retry checks both chains for leftover guards and rebuilds them behind a full barrier before activation.
+
+DNS cleanup requests IPv4 conntrack entries filtered by the sandbox's original source and rechecks the endpoint and changed peer before deleting a flow. Selective endpoints retain TCP delivery state across DNS changes. Kernels that do not support the filter can return the full table. The kernel may walk unrelated buckets even with filtering. Cleanup remains synchronous for the affected peers. Endpoint teardown and policy replacement keep their existing conntrack behavior.
 
 With bpfnat, renewing a still-valid DNS answer without changing any effective rule or shortening any deadline updates only the affected domain entries. It does not pause the endpoint or scan connection and fragment maps. This includes all rules sharing the same address. Renewal does not extend cached connection or fragment deadlines.
 
@@ -350,6 +358,8 @@ if destruction also fails, the lease remains quarantined and cannot be
 allocated to another sandbox.
 
 ## Verification
+
+`TestIPTablesLoadedDNS` creates a private network namespace and seeds 0, 10k, 50k and 100k unrelated UDP conntrack records over loopback. It runs the same unrelated ping and TCP echo probes through first resolution, renewal, rotation, shorter TTL and natural expiry. It reports the total table count; this is not a count of simultaneous clients.
 
 `TestSelectiveFragments` routes a 1,100-byte TCP echo over a 600-byte MTU hop before TC. It checks complete payloads, the original destination at the transparent listener, and both DIRECT and PROXY entries in the fragment map. `TestSelectiveCache` checks the classifier on first and later fragments, including replies and expiration. `TestIntegrationUpgradeV2PinsToV3` checks coexistence, isolation and cleanup of old and new pins.
 
