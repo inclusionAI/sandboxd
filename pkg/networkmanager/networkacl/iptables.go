@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"sort"
@@ -918,13 +919,13 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 		// Guard both directions before swapping any set. Never remove a
 		// partial guard after failure until the full barrier is in place.
 		// A batch replaces both dispatchers on rollback, removing all
-		// guards in the same commit. Individual repairs require simple
-		// dispatcher jumps, so keep their guards in the generation.
+		// guards in the same commit. The individual path keeps its
+		// guards in generation chains until the barrier is in place.
 		egress, ingress := generationEgress, generationIngress
 		if b.batch != nil {
 			egress, ingress = stableEgress, stableIngress
 		}
-		guards := domainPeerGuards(egress, ingress, changed)
+		guards := domainPeerGuards(ip, egress, ingress, changed)
 		defer func() {
 			if result == nil {
 				result = b.changePeerGuards(guards, false)
@@ -966,16 +967,19 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 	return b.activateDispatchers(stableEgress, stableIngress, generationEgress, generationIngress)
 }
 
-// Prepend guards ahead of ESTABLISHED/RELATED. Match
-// both the packet and the original/translated peer used by conntrack.
-// The shared drop target distinguishes guards from ordinary policy DROPs.
-func domainPeerGuards(egress, ingress string, peers map[string]struct{}) []iptablesHook {
+// Match packet addresses and both sides of DNAT before ESTABLISHED/RELATED.
+// Like conntrack cleanup, only inspect tuples originating in this sandbox.
+// A self-address answer must not catch connections initiated by the node.
+func domainPeerGuards(ip net.IP, egress, ingress string, peers map[string]struct{}) []iptablesHook {
+	source := ip.String()
 	var rules []iptablesHook
 	for peer := range peers {
 		for _, dir := range []struct{ chain, flag string }{{egress, "-d"}, {ingress, "-s"}} {
 			rules = append(rules, iptablesHook{dir.chain, []string{dir.flag, peer, "-j", dropBarrierChain}})
 			for _, field := range []string{"--ctorigdst", "--ctreplsrc"} {
-				rules = append(rules, iptablesHook{dir.chain, []string{"-m", "conntrack", field, peer, "-j", dropBarrierChain}})
+				rules = append(rules, iptablesHook{dir.chain, []string{
+					"-m", "conntrack", "--ctorigsrc", source, field, peer, "-j", dropBarrierChain,
+				}})
 			}
 		}
 	}
@@ -1334,6 +1338,32 @@ func (b *iptablesBackend) stableIsCanonical(stable, target string) (bool, error)
 	return firstOK && secondOK && first == target && second == "RETURN", nil
 }
 
+// Only accept the conditional jumps emitted by domainPeerGuards. The
+// iptables listing can render a single packet address with a /32 suffix.
+func isDomainPeerGuard(stable string, spec []string) bool {
+	if len(spec) < 4 || spec[len(spec)-2] != "-j" || spec[len(spec)-1] != dropBarrierChain {
+		return false
+	}
+	peer, err := netip.ParseAddr(strings.TrimSuffix(spec[len(spec)-3], "/32"))
+	if err != nil || !peer.Is4() {
+		return false
+	}
+	if len(spec) == 4 {
+		return (spec[0] == "-d" && strings.HasSuffix(stable, "-E")) ||
+			(spec[0] == "-s" && strings.HasSuffix(stable, "-I"))
+	}
+	if len(spec) != 8 || spec[0] != "-m" || spec[1] != "conntrack" || spec[2] != "--ctorigsrc" ||
+		(spec[4] != "--ctorigdst" && spec[4] != "--ctreplsrc") {
+		return false
+	}
+	src, err := netip.ParseAddr(strings.TrimSuffix(spec[3], "/32"))
+	if err != nil || !src.Is4() {
+		return false
+	}
+	se, si, _, _ := iptablesChainNames(net.IP(src.AsSlice()), 0)
+	return stable == se || stable == si
+}
+
 // forceStableBarrier repairs a stable dispatcher without ever exposing an
 // empty chain. A direct DROP is inserted first, all repository-owned jump
 // rules are removed behind it, and then the canonical shared drop barrier is
@@ -1353,21 +1383,24 @@ func (b *iptablesBackend) forceStableBarrier(stable string) error {
 	if err != nil {
 		return fmt.Errorf("read blocked network ACL chain %s: %w", stable, err)
 	}
-	targetCounts := make(map[string]int)
+	// Validate the entire listing before removing anything behind DROP.
+	var stale [][]string
 	for _, rule := range rules[1:] {
-		target, ok := stableRuleTarget(rule, stable)
-		if !ok {
+		if target, ok := stableRuleTarget(rule, stable); ok {
+			if target != "DROP" {
+				stale = append(stale, []string{"-j", target})
+			}
+			continue
+		}
+		fields := strings.Fields(rule)
+		if len(fields) < 2 || fields[0] != "-A" || fields[1] != stable || !isDomainPeerGuard(stable, fields[2:]) {
 			return fmt.Errorf("network ACL chain %s has an invalid dispatcher rule %q", stable, rule)
 		}
-		if target != "DROP" {
-			targetCounts[target]++
-		}
+		stale = append(stale, fields[2:])
 	}
-	for target, count := range targetCounts {
-		for range count {
-			if err := b.client.Delete(filterTable, stable, "-j", target); err != nil {
-				return fmt.Errorf("remove stale target %s from network ACL chain %s: %w", target, stable, err)
-			}
+	for _, spec := range stale {
+		if err := b.client.Delete(filterTable, stable, spec...); err != nil {
+			return fmt.Errorf("remove stale rule from network ACL chain %s: %w", stable, err)
 		}
 	}
 	if err := b.client.Insert(filterTable, stable, 1, "-j", dropBarrierChain); err != nil {

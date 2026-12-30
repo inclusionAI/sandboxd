@@ -261,6 +261,23 @@ func TestEnsureDropBarrierRejectsConditionalDropAsCanonical(t *testing.T) {
 	assert.Equal(t, []string{"-j", "DROP"}, client.chains[dropBarrierChain][0])
 }
 
+func TestIPTablesBarrierRejectsUnknownGuards(t *testing.T) {
+	se, _, ge, _ := iptablesChainNames(net.ParseIP("10.88.0.2"), 1)
+	for _, rule := range [][]string{
+		{"-d", "192.0.2.0/24", "-j", dropBarrierChain},
+		{"-s", "192.0.2.1", "-j", dropBarrierChain},
+		{"-d", "192.0.2.1", "-j", "RETURN"},
+		{"-m", "conntrack", "--ctorigsrc", "10.88.0.3", "--ctorigdst", "192.0.2.1", "-j", dropBarrierChain},
+	} {
+		client := newMemoryIPTables()
+		b := &iptablesBackend{client: client}
+		before := [][]string{{"-d", "192.0.2.2/32", "-j", dropBarrierChain}, rule, {"-j", ge}, {"-j", "RETURN"}}
+		client.chains[se] = cloneRules(before)
+		require.ErrorContains(t, b.forceStableBarrier(se), "invalid dispatcher rule")
+		require.Equal(t, append([][]string{{"-j", "DROP"}}, before...), client.chains[se])
+	}
+}
+
 func TestIPTablesPrerequisiteProbeFailsClosedWithoutConnmark(t *testing.T) {
 	client := newMemoryIPTables()
 	client.failOne = func(operation, chain string, rulespec []string) bool {
