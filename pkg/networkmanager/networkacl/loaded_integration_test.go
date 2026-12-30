@@ -79,9 +79,13 @@ func checkLoadedUpdate(t *testing.T, f *aclConformanceFixture, target TrafficRul
 	target.PeerPortFirst, target.PeerPortLast = 18080, 18080
 	alias := peerRule(actionAllow, directionEgress, 6, topo.remoteAliasIP, 18081, 0)
 	alias.PeerPrefix = 32
+	// A policy switch can invalidate the request's state before its echo
+	// reply arrives. Allow ICMP from the probe peer in both generations.
+	icmpIngress := peerRule(actionAllow, directionIngress, unix.IPPROTO_ICMP, topo.remoteIP, 0, 0)
+	icmpIngress.PeerPrefix = 32
 	policy := func() Policy {
 		alias.Priority++
-		return Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny, Rules: []TrafficRule{target, alias}}}
+		return Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny, Rules: []TrafficRule{target, alias, icmpIngress}}}
 	}
 	m := f.manager
 	require.NoError(t, m.Register(f.binding, policy()))
