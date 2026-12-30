@@ -487,16 +487,24 @@ func TestIPTablesV2PriorityCIDRPortRangesAndDomainSets(t *testing.T) {
 	assert.LessOrEqual(t, len(domainSetName(net.ParseIP("255.255.255.255"), ^uint64(0), 255, false)), 31)
 }
 
-func TestChangedIPSetPeersDetectsOneRuleRemovedForSharedAddress(t *testing.T) {
+func TestChangedDomainPeersDetectsOneRuleRemovedForSharedAddress(t *testing.T) {
 	previous := persistedEntry{DomainGrants: []persistedDomainGrant{
 		{IP: "192.0.2.10", RuleIndex: 1, ExpiresAt: 100},
 		{IP: "192.0.2.10", RuleIndex: 2, ExpiresAt: 200},
+		{IP: "192.0.2.12", RuleIndex: 1}, // Delivery only.
+		{IP: "192.0.2.12", RuleIndex: 2, ExpiresAt: 200},
 	}}
 	next := persistedEntry{DomainGrants: []persistedDomainGrant{
 		{IP: "192.0.2.10", RuleIndex: 2, ExpiresAt: 200},
+		{IP: "192.0.2.12", RuleIndex: 2, ExpiresAt: 200},
 	}}
 
-	assert.Equal(t, map[string]struct{}{"192.0.2.10": {}}, changedIPSetPeers(previous, next))
+	changed := map[string]struct{}{"192.0.2.10": {}, "192.0.2.12": {}}
+	old, fresh := domainDeadlines(previous), domainDeadlines(next)
+	for _, diff := range []domainChanges{changedDomainPeers(old, fresh), changedDomainPeers(fresh, old)} {
+		assert.Equal(t, changed, diff.peers)
+		assert.Equal(t, map[string]struct{}{"192.0.2.10": {}}, diff.invalidate)
+	}
 }
 
 func TestConntrackFiltersMatchNATRewrittenSandboxFlows(t *testing.T) {
@@ -547,6 +555,21 @@ func TestIPTablesStagesCompleteDomainSetBeforeActivation(t *testing.T) {
 	assert.Regexp(t, "^add "+temporary+" 192[.]0[.]2[.]10 timeout [1-9][0-9]*\n$", recorder.commands[3][1])
 	assert.Equal(t, []string{"swap", temporary, stable}, recorder.commands[4])
 	assert.Equal(t, []string{"destroy", temporary}, recorder.commands[5])
+
+	// A partial history import must not publish either set.
+	rule := &entry.Policy.Traffic.Rules[0]
+	rule.Action, rule.Proxy, rule.PeerPort = actionAllow, true, 443
+	entry.DomainGrants[0].ExpiresAt = 0
+	recorder.commands = nil
+	recorder.failOne = func(args []string) bool { return args[0] == "restore" }
+	require.ErrorContains(t, backend.stageDomainGrants(entry), "injected ipset failure")
+	delivery := domainSetName(net.ParseIP(entry.IP), entry.Generation, proxySetIndex(0), true)
+	require.Contains(t, recorder.commands, []string{"restore", "add " + delivery + " 192.0.2.10 timeout 0\n"})
+	for _, cmd := range recorder.commands {
+		require.NotEqual(t, "swap", cmd[0])
+	}
+	cleanup := recorder.commands[len(recorder.commands)-2:]
+	require.ElementsMatch(t, [][]string{{"destroy", temporary}, {"destroy", delivery}}, cleanup)
 }
 
 func TestIPTablesDomainPreparationFailureInstallsBarrierFirst(t *testing.T) {

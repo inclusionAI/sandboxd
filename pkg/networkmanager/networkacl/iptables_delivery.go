@@ -106,7 +106,7 @@ func deliveryRules(ip net.IP, entry persistedEntry) rulesBatch {
 	r.add("-j", "MARK", "--set-xmark", "0x01000000/0x07000000")
 	for i, rule := range entry.Policy.Traffic.Rules {
 		if rule.Proxy {
-			match := iptablesMatch(entry.Policy, i, directionEgress, entry.Generation, ip)
+			match := iptablesMatch(entry.Policy.SchemaVersion, rule, proxySetIndex(i), directionEgress, entry.Generation, ip)
 			r.add(append(match, "-j", "MARK", "--set-xmark", proxyMark)...)
 		}
 	}

@@ -180,8 +180,15 @@ func (u tcpUpdate) retain(direction uint8, peer net.IP, peerPort, localPort uint
 		}
 		s := selectorForTCP(r)
 		s.direction = direction
-		if !s.matches(direction, addr, peerPort, localPort) || s.domain != "" && u.grants[i][peerIP] == 0 {
+		if !s.matches(direction, addr, peerPort, localPort) {
 			continue
+		}
+		if s.domain != "" {
+			_, steer := u.grants[proxySetIndex(i)][peerIP]
+			proxy = proxy || steer
+			if u.grants[i][peerIP] == 0 {
+				continue
+			}
 		}
 		proxy = proxy || r.Proxy
 		if !matched || r.Priority > priority || (r.Priority == priority && r.Action == actionDeny) {

@@ -454,15 +454,15 @@ static long inspect_domain_rule(__u32 index, void *opaque)
     if (bounded_index >= context->policy->rule_count)
         return 1;
     rule = &context->policy->rules[bounded_index];
-    if (rule->expires_at <= context->now)
-        return 0;
     if (rule->protocol != 0 && rule->protocol != context->protocol)
         return 0;
     if (!port_matches(context->peer_port, rule->peer_port_first, rule->peer_port_last) ||
         !port_matches(context->sandbox_port, rule->sandbox_port_first, rule->sandbox_port_last))
         return 0;
     context->result.proxy |= rule->proxy && rule->action == ACL_ALLOW;
-    consider_action(&context->result, rule->action, rule->priority, rule->expires_at);
+    /* Cached addresses still select delivery. Only live answers affect ACL permissions. */
+    if (rule->expires_at > context->now)
+        consider_action(&context->result, rule->action, rule->priority, rule->expires_at);
     return 0;
 }
 

@@ -684,6 +684,68 @@ func TestIntegrationExpiredDomainGrantDeletesDataplaneKey(t *testing.T) {
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
+func TestIntegrationProxyHistoryMap(t *testing.T) {
+	require.NoError(t, rlimit.RemoveMemlock())
+	spec, err := loadNetworkacl()
+	require.NoError(t, err)
+	// Exercise the real hash map limit without filling the node-wide map.
+	spec.Maps["DOMAIN_V3_MAP"].MaxEntries = 1
+	m := &Manager{}
+	defer m.objects.close()
+	for name, dst := range map[string]**ebpf.Map{
+		"POLICY_V3_MAP": &m.objects.Policies, "DOMAIN_V3_MAP": &m.objects.DomainPolicies,
+		"UPDATING_PEERS": &m.objects.UpdatingPeers, "PEER_EPOCHS": &m.objects.PeerEpochs,
+	} {
+		spec.Maps[name].Pinning = ebpf.PinNone
+		*dst, err = ebpf.NewMap(spec.Maps[name])
+		require.NoError(t, err)
+	}
+	require.NoError(t, m.objects.Policies.Put(uint32(1), policyV3Value{Generation: 1, DNSEpoch: 1}))
+	entry := persistedEntry{Generation: 1, IfIndex: 1, Policy: Policy{Traffic: &TrafficPolicy{
+		Rules: []TrafficRule{{PeerDomain: "api.test", Protocol: 6, Action: actionAllow, Proxy: true, PeerPortFirst: 443, PeerPortLast: 443}},
+	}}}
+	old := persistedDomainGrant{Question: "api.test", IP: "192.0.2.1"}
+	key := domainPolicyKey{Generation: 1, IfIndex: 1, PeerIP: ipv4Value(net.ParseIP(old.IP))}
+	history := entry
+	history.DomainGrants = []persistedDomainGrant{old}
+
+	t.Run("expiry despite clock gap", func(t *testing.T) {
+		defer m.objects.DomainPolicies.Delete(key)
+		live := entry
+		grant := old
+		grant.ExpiresAt = time.Now().Add(time.Minute).UnixNano()
+		live.DomainGrants = []persistedDomainGrant{grant}
+		require.NoError(t, m.applyDomainGrantsLocked(entry, live))
+		// Wall time has passed the deadline but the kernel clock has not.
+		live.DomainGrants[0].ExpiresAt = time.Now().Add(-time.Minute).UnixNano()
+		require.NoError(t, m.applyDomainGrantsLocked(live, history))
+		var v domainPolicyValue
+		require.NoError(t, m.objects.DomainPolicies.Lookup(key, &v))
+		require.Equal(t, uint8(1), v.Rules[0].Proxy)
+		require.Zero(t, v.Rules[0].ExpiresAt)
+	})
+
+	t.Run("replace and rollback at capacity", func(t *testing.T) {
+		require.NoError(t, m.applyDomainGrantsLocked(entry, history))
+		next := entry
+		next.DomainGrants = []persistedDomainGrant{{Question: old.Question, IP: "192.0.2.2", ExpiresAt: time.Now().Add(time.Minute).UnixNano()}}
+		require.NoError(t, m.applyDomainGrantsLocked(history, next))
+		installed := key
+		installed.PeerIP = ipv4Value(net.ParseIP(next.DomainGrants[0].IP))
+		var v domainPolicyValue
+		require.NoError(t, m.objects.DomainPolicies.Lookup(installed, &v))
+		require.NotZero(t, v.Rules[0].ExpiresAt)
+		require.NoError(t, m.applyDomainGrantsLocked(next, history))
+
+		// A real overflow fails after one insertion. Restore the original key.
+		next.DomainGrants = append(next.DomainGrants, persistedDomainGrant{Question: old.Question, IP: "192.0.2.3"})
+		require.ErrorIs(t, m.applyDomainGrantsLocked(history, next), unix.E2BIG)
+		require.NoError(t, m.objects.DomainPolicies.Lookup(key, &v))
+		require.Equal(t, uint8(1), v.Rules[0].Proxy)
+		require.NoError(t, m.applyDomainGrantsLocked(next, history))
+	})
+}
+
 func TestIntegrationDNSQueryFilterKeepsOrdinaryState(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1)}

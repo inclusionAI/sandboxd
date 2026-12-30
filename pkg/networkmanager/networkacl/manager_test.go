@@ -115,12 +115,12 @@ func TestCompilePreviousDomainPoliciesRetainsExpiredKeysForCleanup(t *testing.T)
 		Generation: 3, IfIndex: 7, PeerIP: ipv4Value(net.ParseIP("192.0.2.40")),
 	}
 
-	previous, err := compileDomainPoliciesAt(entry, wallNow, 500, true)
+	previous, err := compileDomainPoliciesAt(entry, wallNow, 500, true, nil)
 	require.NoError(t, err)
 	require.Contains(t, previous, key)
 	assert.Equal(t, uint64(0), previous[key].Rules[0].ExpiresAt)
 
-	next, err := compileDomainPoliciesAt(entry, wallNow, 500, false)
+	next, err := compileDomainPoliciesAt(entry, wallNow, 500, false, nil)
 	require.NoError(t, err)
 	assert.NotContains(t, next, key)
 }

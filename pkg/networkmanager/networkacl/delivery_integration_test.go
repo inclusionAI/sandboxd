@@ -472,6 +472,115 @@ func testSelectiveDelivery(t *testing.T, backend string) {
 		require.NoError(t, m.Remove(binding.SandboxID))
 	})
 
+	learn := func(t *testing.T, ip net.IP, ttl uint32) {
+		t.Helper()
+		names := []string{"api.test"}
+		auth, ok := m.authorizeDNS(topo.sandboxIP, names)
+		require.True(t, ok)
+		name := dnsmessage.MustNewName("api.test.")
+		msg := dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+			Answers: []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: ttl}, Body: &dnsmessage.AResource{A: [4]byte(ip.To4())}}}}
+		raw, err := msg.Pack()
+		require.NoError(t, err)
+		_, err = m.observeDNS(auth, topo.sandboxIP, names, names, raw)
+		require.NoError(t, err)
+	}
+	t.Run("history eviction preserves UDP", func(t *testing.T) {
+		startACLHelperServer(t, topo.remoteNamespace, "udp-server", ":19090")
+		open := *p.Traffic
+		open.EgressDefaultAction, open.Rules = actionAllow, []TrafficRule{proxy}
+		require.NoError(t, m.Register(binding, Policy{SchemaVersion: 2, Traffic: &open}))
+		defer func() { require.NoError(t, m.Remove(binding.SandboxID)) }()
+		f.setDomainGrants(t, []persistedDomainGrant{{Question: "api.test", IP: topo.remoteIP.String()}})
+		f.assertTCP(t, topo.remoteIP, 18080, true)
+		require.Len(t, hits, 1)
+		<-hits
+		f.assertUDP(t, topo.remoteIP, 19090, 64, true)
+		udpState := func() uint64 {
+			t.Helper()
+			if m.iptables == nil {
+				m.mu.RLock()
+				entry := m.entries[binding.SandboxID]
+				m.mu.RUnlock()
+				key := domainPolicyKey{Generation: entry.Generation, IfIndex: uint32(entry.IfIndex), PeerIP: ipv4Value(topo.remoteIP)}
+				var epoch uint64
+				require.NoError(t, m.objects.PeerEpochs.Lookup(key, &epoch))
+				return epoch
+			}
+			flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.InetFamily(unix.AF_INET))
+			require.NoError(t, err)
+			for _, flow := range flows {
+				tuple := flow.Forward
+				if tuple.Protocol == unix.IPPROTO_UDP && tuple.SrcIP.Equal(topo.sandboxIP) && tuple.DstIP.Equal(topo.remoteIP) && tuple.DstPort == 19090 {
+					return uint64(tuple.SrcPort)
+				}
+			}
+			return 0
+		}
+		before := udpState()
+		require.NotZero(t, before)
+		f.setDomainGrants(t, nil)
+		require.Equal(t, before, udpState())
+		f.assertTCP(t, topo.remoteIP, 18080, true)
+		require.Empty(t, hits)
+	})
+
+	t.Run("cached IP after DNS expiry", func(t *testing.T) {
+		open := *p.Traffic
+		open.EgressDefaultAction = actionAllow
+		open.Rules = []TrafficRule{proxy}
+		policy := Policy{SchemaVersion: 2, Traffic: &open}
+		require.NoError(t, m.Register(binding, policy))
+		defer func() { require.NoError(t, m.Remove(binding.SandboxID)) }()
+		checkProxy := func() {
+			t.Helper()
+			f.assertTCP(t, topo.remoteIP, 18080, true)
+			require.Len(t, hits, 1)
+			require.Equal(t, topo.remoteIP.String()+":18080", <-hits)
+		}
+		learn(t, topo.remoteIP, 1)
+		checkProxy()
+		time.Sleep(1100 * time.Millisecond)
+		require.NoError(t, m.expireEntryGrants(binding.SandboxID))
+		checkProxy()
+		f.assertTCP(t, topo.remoteIP, 18081, true)
+		require.Empty(t, hits)
+
+		closed := open
+		closed.EgressDefaultAction = actionDeny
+		f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &closed})
+		f.assertTCP(t, topo.remoteIP, 18080, false)
+		require.Empty(t, hits)
+		learn(t, topo.remoteIP, 60)
+		checkProxy()
+		learn(t, topo.remoteAliasIP, 60)
+		f.assertTCP(t, topo.remoteIP, 18080, false)
+		f.setPolicy(t, p) // An independent permit restores access to the old IP.
+		checkProxy()
+		f.restart(t)
+		m = f.manager
+		checkProxy()
+		blocked := open
+		deny := direct
+		deny.Action = actionDeny
+		blocked.Rules = []TrafficRule{deny, proxy}
+		f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &blocked})
+		f.assertTCP(t, topo.remoteIP, 18080, false)
+		require.Empty(t, hits)
+		removed := open
+		removed.Rules = []TrafficRule{direct}
+		f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &removed})
+		f.setPolicy(t, policy)
+		f.assertTCP(t, topo.remoteIP, 18080, true)
+		require.Empty(t, hits)
+		learn(t, topo.remoteIP, 60)
+		learn(t, topo.remoteAliasIP, 60)
+		checkProxy()
+		require.NoError(t, m.Remove(binding.SandboxID))
+		require.NoError(t, m.Register(binding, policy))
+		f.assertTCP(t, topo.remoteIP, 18080, true)
+		require.Empty(t, hits)
+	})
 	t.Run("selective TCP lifetime", func(t *testing.T) {
 		require.NoError(t, m.Register(binding, p))
 		defer m.Remove(binding.SandboxID)
@@ -682,16 +791,7 @@ func testSelectiveDelivery(t *testing.T, backend string) {
 	f.assertTCP(t, topo.remoteIP, 18080, true)
 	require.Empty(t, hits)
 
-	names := []string{"api.test"}
-	auth, ok := m.authorizeDNS(topo.sandboxIP, names)
-	require.True(t, ok)
-	name := dnsmessage.MustNewName("api.test.")
-	msg := dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
-		Answers: []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, Body: &dnsmessage.AResource{A: [4]byte(topo.remoteIP)}}}}
-	raw, err := msg.Pack()
-	require.NoError(t, err)
-	_, err = m.observeDNS(auth, topo.sandboxIP, names, names, raw)
-	require.NoError(t, err)
+	learn(t, topo.remoteIP, 60)
 	f.assertTCP(t, topo.remoteIP, 18080, true)
 	require.Empty(t, hits)
 	// The first PROXY gets the existing DNS observation without a new query.
@@ -936,6 +1036,13 @@ func TestSelectiveCache(t *testing.T) {
 	check(m.objects.ManagedOut, first, redirect)
 	out(443, 16, redirect)
 	check(m.objects.ManagedOut, tail, redirect)
+	out(443, 2, redirect) // The static permit still allows the cached address.
+	p.RuleCount = 0
+	update()
+	out(443, 2, drop) // Expired delivery cannot supply an ALLOW.
+	p.RuleCount = 2
+	update()
+	require.NoError(t, m.objects.DomainPolicies.Delete(&k))
 	out(443, 2, direct)
 	// An incoming SYN and its response must not use the proxy path.
 	grant(^uint64(0))
