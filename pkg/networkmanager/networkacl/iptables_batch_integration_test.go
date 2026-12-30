@@ -291,32 +291,54 @@ tee -a "$ACL_TEST_TRACE" | awk '/^-D SD-A-/{print "-A missing-acl-chain -j DROP"
 	require.Equal(t, 6, strings.Count(string(trace), "-D SD-A-"))
 }
 
+type rejectEmergencyDrop struct{ iptablesClient }
+
+func (c rejectEmergencyDrop) Insert(table, chain string, pos int, rule ...string) error {
+	if equalStringSlice(rule, []string{"-j", "DROP"}) {
+		return errors.New("injected emergency drop failure")
+	}
+	return c.iptablesClient.Insert(table, chain, pos, rule...)
+}
+
 // Exercise the individual command path. Reversing the update uses a real
 // conntrack dump, so this regression belongs in the private network suite.
 func TestIntegrationIPTablesIndividualGuardRecovery(t *testing.T) {
-	b, client, previous, next := failingDomainUpdate(t, actionAllow)
-	se, si, ge, gi := iptablesChainNames(net.ParseIP(previous.IP), previous.Generation)
-	out, in := cloneRules(client.chains[ge]), cloneRules(client.chains[gi])
-	client.failOne = func(op, chain string, rule []string) bool {
-		return op == "delete" && chain == ge &&
-			equalStringSlice(rule, []string{"-d", previous.DomainGrants[0].IP, "-j", dropBarrierChain})
+	for _, fault := range []string{"guard deletion", "both emergency drops"} {
+		t.Run(fault, func(t *testing.T) {
+			b, client, previous, next := failingDomainUpdate(t, actionAllow)
+			se, si, ge, gi := iptablesChainNames(net.ParseIP(previous.IP), previous.Generation)
+			out, in := cloneRules(client.chains[ge]), cloneRules(client.chains[gi])
+			if fault == "guard deletion" {
+				client.failOne = func(op, chain string, rule []string) bool {
+					return op == "delete" && chain == ge &&
+						equalStringSlice(rule, []string{"-d", previous.DomainGrants[0].IP, "-j", dropBarrierChain})
+				}
+				require.ErrorContains(t, b.applyDomainGrants(previous, next), "injected iptables failure")
+				require.Equal(t, dropBarrierChain, client.target(t, se))
+				require.Equal(t, dropBarrierChain, client.target(t, si))
+			} else {
+				b.client = rejectEmergencyDrop{client}
+				require.ErrorContains(t, b.applyDomainGrants(previous, next), "injected emergency drop failure")
+				require.Equal(t, ge, client.target(t, se))
+				require.Equal(t, gi, client.target(t, si))
+				require.NotEqual(t, in, client.chains[gi])
+				b.client = client
+			}
+			require.NotEqual(t, out, client.chains[ge])
+			check := func() {
+				t.Helper()
+				require.Equal(t, ge, client.target(t, se))
+				require.Equal(t, gi, client.target(t, si))
+				require.Equal(t, out, client.chains[ge])
+				require.Equal(t, in, client.chains[gi])
+			}
+			require.NoError(t, b.applyDomainGrants(next, previous))
+			check()
+			renewed := previous
+			renewed.DomainGrants = append([]persistedDomainGrant(nil), previous.DomainGrants...)
+			renewed.DomainGrants[0].ExpiresAt += int64(time.Minute)
+			require.NoError(t, b.applyDomainGrants(previous, renewed))
+			check()
+		})
 	}
-	require.ErrorContains(t, b.applyDomainGrants(previous, next), "injected iptables failure")
-	require.Equal(t, dropBarrierChain, client.target(t, se))
-	require.Equal(t, dropBarrierChain, client.target(t, si))
-	require.NotEqual(t, out, client.chains[ge])
-	check := func() {
-		t.Helper()
-		require.Equal(t, ge, client.target(t, se))
-		require.Equal(t, gi, client.target(t, si))
-		require.Equal(t, out, client.chains[ge])
-		require.Equal(t, in, client.chains[gi])
-	}
-	require.NoError(t, b.applyDomainGrants(next, previous))
-	check()
-	renewed := previous
-	renewed.DomainGrants = append([]persistedDomainGrant(nil), previous.DomainGrants...)
-	renewed.DomainGrants[0].ExpiresAt += int64(time.Minute)
-	require.NoError(t, b.applyDomainGrants(previous, renewed))
-	check()
 }

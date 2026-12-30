@@ -863,6 +863,27 @@ func (b *iptablesBackend) deleteDomainSets(ip net.IP, generation uint64, policy 
 	return errors.Join(errs...)
 }
 
+// A failed emergency DROP can leave a canonical dispatcher pointing at
+// a generation with stale peer guards. Repair it behind a full barrier
+// before retrying, even if the retry would only renew timeouts.
+func (b *iptablesBackend) domainChainActive(stable, generation string) (bool, error) {
+	active, err := b.stableIsCanonical(stable, generation)
+	if err != nil || !active || b.batch != nil {
+		// Batch guards are in the dispatcher itself.
+		return active, err
+	}
+	rules, err := b.client.List(filterTable, generation)
+	if err != nil {
+		return false, fmt.Errorf("read network ACL chain %s: %w", generation, err)
+	}
+	for _, rule := range rules {
+		if strings.HasSuffix(rule, " -j "+dropBarrierChain) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (result error) {
 	if next.Policy.Traffic == nil || !policyHasDomainRules(next.Policy) {
 		return nil
@@ -880,18 +901,21 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 	block := func() error {
 		return b.blockDispatchers(stableEgress, stableIngress)
 	}
-	out, errOut := b.stableIsCanonical(stableEgress, generationEgress)
-	in, errIn := b.stableIsCanonical(stableIngress, generationIngress)
+	out, errOut := b.domainChainActive(stableEgress, generationEgress)
+	in, errIn := b.domainChainActive(stableIngress, generationIngress)
 	if err := errors.Join(errOut, errIn); err != nil {
 		return errors.Join(err, block())
 	}
 	active := out && in
 	if active {
 		old, fresh := ipsetDeadlines(previous, changed), ipsetDeadlines(next, changed)
-		if b.renewIPSetGrants(ip, next.Generation, old, fresh) {
+		for peer := range b.renewIPSetGrants(ip, next.Generation, old, fresh) {
+			delete(changed, peer)
+		}
+		if len(changed) == 0 {
 			return nil
 		}
-		// Guard both directions before touching any set. Never remove a
+		// Guard both directions before swapping any set. Never remove a
 		// partial guard after failure until the full barrier is in place.
 		// A batch replaces both dispatchers on rollback, removing all
 		// guards in the same commit. Individual repairs require simple
@@ -1004,42 +1028,60 @@ func ipsetDeadlines(entry persistedEntry, changed map[string]struct{}) map[grant
 	return deadlines
 }
 
-// Refresh only live, identical per-rule memberships. A gap, partial
-// refresh or deadline crossed during the writes needs full reconciliation.
-func (b *iptablesBackend) renewIPSetGrants(ip net.IP, generation uint64, old, fresh map[grantKey]int64) bool {
-	if len(old) == 0 || len(old) != len(fresh) {
-		return false
+// Return only peers renewed in place. Every rule for a peer must stay
+// live and keep its membership, even when other addresses rotate or expire.
+func (b *iptablesBackend) renewIPSetGrants(ip net.IP, generation uint64, old, fresh map[grantKey]int64) map[string]struct{} {
+	renew := make(map[string]struct{})
+	for key, expiry := range fresh {
+		if prior, ok := old[key]; ok && prior != expiry {
+			renew[key.peer] = struct{}{}
+		}
 	}
-	deadline := int64(1<<63 - 1)
+	now := time.Now().UnixNano()
 	for key, expiry := range old {
 		next, ok := fresh[key]
-		if !ok || next < expiry || (expiry == 0 && next != 0) {
-			return false
+		// An unchanged delivery-only selector is never a timed grant.
+		if ok && expiry == 0 && next == 0 {
+			continue
 		}
-		// A retained proxy address is only a delivery selector. Never
-		// copy it into the timed ACL set or let it mask a membership change.
-		if expiry != 0 {
-			deadline = min(deadline, expiry)
+		// Cached DNS TTLs count down in whole seconds. A backward step
+		// smaller than one second can be rounding. Always program the
+		// new deadline, without adding any grace to the grant.
+		if !ok || min(expiry, next) <= now || expiry-next >= int64(time.Second) {
+			delete(renew, key.peer)
 		}
 	}
-	if time.Now().UnixNano() >= deadline {
-		return false
+	for key := range fresh {
+		if _, ok := old[key]; !ok {
+			delete(renew, key.peer)
+		}
 	}
+	if len(renew) == 0 {
+		return nil
+	}
+	deadline := int64(1<<63 - 1)
 	var batch strings.Builder
 	for key, expiry := range fresh {
+		if _, ok := renew[key.peer]; !ok || expiry == 0 {
+			continue
+		}
+		deadline = min(deadline, old[key], expiry)
 		if old[key] == expiry {
 			continue
 		}
 		name := domainSetName(ip, generation, int(key.ruleIndex), false)
 		ttl := ipsetTTL(expiry)
 		if ttl < 1 || net.ParseIP(key.peer).To4() == nil {
-			return false
+			return nil
 		}
 		fmt.Fprintf(&batch, "add %s %s timeout %d -exist\n", name, key.peer, ttl)
 	}
-	// ipset restore can apply a prefix on failure. The caller reconciles
-	// all affected sets behind guards in that case.
-	return batch.Len() != 0 && b.ipset.Restore(batch.String()) == nil && time.Now().UnixNano() < deadline
+	// A failed import may have applied a prefix. Reconcile all changed
+	// peers if any old or new deadline was crossed during the import.
+	if time.Now().UnixNano() >= deadline || b.ipset.Restore(batch.String()) != nil || time.Now().UnixNano() >= deadline {
+		return nil
+	}
+	return renew
 }
 
 // Publish into either an inactive generation or a guarded live one.

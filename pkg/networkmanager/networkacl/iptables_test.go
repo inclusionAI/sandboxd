@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -758,14 +759,14 @@ func TestIPTablesLiveRenewal(t *testing.T) {
 	recorder := &recordingIPSet{}
 	backend := &iptablesBackend{ipset: recorder}
 	for _, next := range []map[grantKey]int64{
-		{a: later}, {a: later, b: exp - 1}, {a: later, {"192.0.2.11", 2}: exp},
+		{a: later}, {a: later, b: exp - int64(time.Second)}, {a: later, b: 0}, {a: later, {"192.0.2.11", 2}: exp},
 	} {
-		require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+		require.Empty(t, backend.renewIPSetGrants(ip, 1, old, next))
 	}
-	require.False(t, backend.renewIPSetGrants(ip, 1, map[grantKey]int64{a: 1, b: exp}, old))
+	require.Empty(t, backend.renewIPSetGrants(ip, 1, map[grantKey]int64{a: 1, b: exp}, old))
 	require.Empty(t, recorder.commands)
 	next := map[grantKey]int64{a: later, b: exp}
-	require.True(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Equal(t, map[string]struct{}{a.peer: {}}, backend.renewIPSetGrants(ip, 1, old, next))
 	require.Len(t, recorder.commands, 1)
 	require.Equal(t, "restore", recorder.commands[0][0])
 	require.Regexp(t, "^add "+domainSetName(ip, 1, 1, false)+" 192[.]0[.]2[.]10 timeout [1-9][0-9]* -exist\n$", recorder.commands[0][1])
@@ -773,7 +774,7 @@ func TestIPTablesLiveRenewal(t *testing.T) {
 	history := grantKey{a.peer, 3}
 	old[history] = 0
 	next[b], next[history] = later, 0
-	require.True(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Equal(t, map[string]struct{}{a.peer: {}}, backend.renewIPSetGrants(ip, 1, old, next))
 	require.Len(t, recorder.commands, 2)
 	batch := recorder.commands[1][1]
 	require.Equal(t, 2, strings.Count(batch, " -exist\n"))
@@ -781,13 +782,51 @@ func TestIPTablesLiveRenewal(t *testing.T) {
 	require.Contains(t, batch, domainSetName(ip, 1, 2, false))
 	require.NotContains(t, batch, domainSetName(ip, 1, 3, false))
 	recorder.failOne = func([]string) bool { return true }
-	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Empty(t, backend.renewIPSetGrants(ip, 1, old, next))
 	next[history] = later
-	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Empty(t, backend.renewIPSetGrants(ip, 1, old, next))
 	delete(next, history)
 	next[grantKey{a.peer, 4}] = 0
-	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Empty(t, backend.renewIPSetGrants(ip, 1, old, next))
 	require.Len(t, recorder.commands, 3)
+}
+
+func TestIPTablesMixedRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ip := net.ParseIP("10.88.0.2")
+		a, b, c := grantKey{"192.0.2.10", 1}, grantKey{"192.0.2.11", 1}, grantKey{"192.0.2.12", 1}
+		now := time.Now()
+		exp := now.Add(30 * time.Second).UnixNano()
+		old := map[grantKey]int64{a: exp, b: exp}
+		recorder := &recordingIPSet{}
+		backend := &iptablesBackend{ipset: recorder}
+		// Cross an upstream second boundary after only 200ms. The new
+		// deadline is 800ms earlier. Install 29s, not the old 30s.
+		time.Sleep(200 * time.Millisecond)
+		next := map[grantKey]int64{a: time.Now().Add(29 * time.Second).UnixNano(), c: exp}
+		want := map[string]struct{}{a.peer: {}}
+		require.Equal(t, want, backend.renewIPSetGrants(ip, 1, old, next))
+		require.Equal(t, [][]string{{"restore", "add " + domainSetName(ip, 1, 1, false) + " " + a.peer + " timeout 29 -exist\n"}}, recorder.commands)
+
+		// Expiring a sibling cannot disqualify a live extension.
+		old[b] = now.UnixNano()
+		delete(next, c)
+		next[a] = now.Add(time.Minute).UnixNano()
+		require.Equal(t, want, backend.renewIPSetGrants(ip, 1, old, next))
+		// Adding a rule to the same address must guard the entire peer.
+		next[grantKey{a.peer, 2}] = exp
+		require.Empty(t, backend.renewIPSetGrants(ip, 1, old, next))
+		require.Len(t, recorder.commands, 2)
+
+		// Crossing the earlier, fresh deadline during restore needs repair.
+		next = map[grantKey]int64{a: exp - int64(800*time.Millisecond)}
+		recorder.failOne = func([]string) bool {
+			time.Sleep(29 * time.Second)
+			return false
+		}
+		require.Empty(t, backend.renewIPSetGrants(ip, 1, old, next))
+		require.Len(t, recorder.commands, 3)
+	})
 }
 
 func failingDomainUpdate(t *testing.T, action uint8) (*iptablesBackend, *memoryIPTables, persistedEntry, persistedEntry) {
