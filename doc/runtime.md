@@ -307,6 +307,8 @@ It is cleaned by normal or idempotent sandbox deletion.
 
 ### Runtime inventory failures and readiness
 
+If `runsc list` exits successfully but a descendant keeps an output pipe open past the drain deadline, sandboxd validates the captured inventory while the poll context is still live. An incomplete JSON document, a nonzero exit or an expired poll still fails the inventory.
+
 Periodic runtime inventories run concurrently with independent ten-second budgets. A failed or timed-out inventory closes admission and removes only that runtime class from `ListAvailableRuntimes`; existing sandbox metadata and status remain intact. A later successful inventory reopens the class. Delete and cleanup operations remain available during degradation. A handler that ignores cancellation cannot accumulate overlapping inventory calls across passes.
 
 Process readiness checks recovery, resource/image/storage modules and the result of local housekeeping. Failed local metadata reads, status persistence or recycled-path cleanup close readiness until a successful pass. A completed successful pass taking more than five seconds emits a latency warning without closing admission afterward: checkpoint writeback can delay a small status-file sync even when the runtime and resource inventory remain healthy. Time spent waiting for external runtime inventories is accounted separately, so a slow `runsc list` cannot mark an otherwise healthy Firecracker/PVM service unready. Runtime inventory warnings identify the affected class. Backend, capacity freshness and restore compatibility checks remain enforced.

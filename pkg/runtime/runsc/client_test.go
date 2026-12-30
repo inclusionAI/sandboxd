@@ -577,3 +577,40 @@ func TestListDeadlineWithInheritedOutputPipe(t *testing.T) {
 		t.Fatalf("ListJSON blocked on inherited pipe for %s", elapsed)
 	}
 }
+
+func TestListJSONAfterProcessExitWithInheritedPipe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stdout string
+		code   string
+		want   string
+	}{
+		{"inventory", `[{"id":"live","status":"running"}]`, "0", "live"},
+		{"empty", "null", "0", "null"},
+		{"truncated", `[{"id":"live"}`, "0", ""},
+		{"exit-error", "[]", "1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			binary := filepath.Join(dir, "runsc")
+			script := "#!/bin/sh\nprintf '%s\\n' '" + tc.stdout + "'\nsleep 4 &\nexit " + tc.code + "\n"
+			if err := os.WriteFile(binary, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			// Finish writing all executable fixtures before any child forks.
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			out, err := NewClient(binary, dir).ListJSON(ctx)
+			if tc.want == "" {
+				if err == nil || out != nil {
+					t.Fatalf("accepted failed or incomplete list: %s, %v", out, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(string(out), tc.want) {
+				t.Fatalf("list = %s, %v, want %s", out, err, tc.want)
+			}
+		})
+	}
+}
