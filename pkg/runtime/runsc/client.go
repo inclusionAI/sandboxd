@@ -539,6 +539,12 @@ func (c *Client) Checkpoint(
 	return nil
 }
 
+// outputPipeDelay reports a successful process exit followed by a timeout
+// draining inherited pipes. Callers still have to validate the result.
+func outputPipeDelay(cmd *exec.Cmd, err error) bool {
+	return errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()
+}
+
 // runCheckpoint distinguishes the exit of runsc from draining its output.
 // A descendant can hold a pipe open after a successful publication. In that
 // case the caller must still validate and commit the published generation.
@@ -547,7 +553,7 @@ func (c *Client) runCheckpoint(ctx context.Context, id string, args []string, fi
 	cmd.ExtraFiles = files
 	cmd.WaitDelay = time.Second
 	output, err := cmd.CombinedOutput()
-	if err == nil || (errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
+	if err == nil || outputPipeDelay(cmd, err) {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1082,10 +1088,12 @@ func (c *Client) ListJSON(ctx context.Context) ([]byte, error) {
 	// Bound inherited pipes if a child outlives the canceled list process.
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	// A descendant may still hold a pipe after list wrote its inventory.
+	// Parse the entire JSON document below, even after a pipe timeout.
+	if err != nil && !outputPipeDelay(cmd, err) {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			if detail := outputSnippet(exitErr.Stderr); detail != "" {
