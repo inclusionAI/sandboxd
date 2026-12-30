@@ -17,6 +17,7 @@ package runsc
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -111,6 +112,73 @@ func (a *createLinksAndRoutesArgs) setFilePayload(files []*os.File) {
 	a.payload.Files = files
 }
 
+type routeV3 struct {
+	Destination netip.Prefix
+	Gateway     netip.Addr
+	MTU         uint32
+}
+
+type defaultRouteV3 struct {
+	Route routeV3
+	Name  string
+}
+
+type loopbackLinkV3 struct {
+	Name      string
+	Addresses []netip.Prefix
+	Routes    []routeV3
+	GVisorGRO bool
+}
+
+type neighborV3 struct {
+	IP           netip.Addr
+	HardwareAddr net.HardwareAddr
+}
+
+type fdBasedLinkV3 struct {
+	Name                 string
+	InterfaceIndex       int
+	MTU                  int
+	Addresses            []netip.Prefix
+	Routes               []routeV3
+	GSOMaxSize           uint32
+	GVisorGSOEnabled     bool
+	GVisorGRO            bool
+	TXChecksumOffload    bool
+	RXChecksumOffload    bool
+	LinkAddress          net.HardwareAddr
+	QDisc                int
+	TBFRate              uint64
+	TBFBurst             uint32
+	Neighbors            []neighborV3
+	NumChannels          int
+	ProcessorsPerChannel int
+}
+
+type createLinksAndRoutesArgsV3 struct {
+	payload filePayload `json:"-"`
+
+	LoopbackLinks []loopbackLinkV3
+	FDBasedLinks  []fdBasedLinkV3
+
+	Defaultv4Gateway defaultRouteV3
+	Defaultv6Gateway defaultRouteV3
+
+	PCAP                    bool
+	LogPackets              bool
+	NATBlob                 bool
+	PauseExternalNetworking bool
+	AllowConnectedOnSave    bool
+}
+
+func (a *createLinksAndRoutesArgsV3) filePayload() []*os.File {
+	return a.payload.Files
+}
+
+func (a *createLinksAndRoutesArgsV3) setFilePayload(files []*os.File) {
+	a.payload.Files = files
+}
+
 // OpenTAP attaches one non-blocking queue to a cached persistent TAP. gVisor
 // consumes ordinary Ethernet frames, so this FD deliberately omits IFF_VNET_HDR;
 // Kata and Firecracker request vnet headers on their own TAP queues.
@@ -140,29 +208,37 @@ func OpenTAP(iface net.Interface) (_ *os.File, retErr error) {
 	return file, nil
 }
 
-// BuildNetworkArgs converts sandboxd's bridge/TAP allocation into the
-// upstream gVisor SetNetworkArgs RPC payload.
-func BuildNetworkArgs(network NetworkConfig, tap *os.File) (*createLinksAndRoutesArgs, error) {
+func validateNetworkConfig(network NetworkConfig, tap *os.File) (net.IP, net.IP, int, error) {
 	if network.Interface == nil {
-		return nil, fmt.Errorf("network interface is nil")
+		return nil, nil, 0, fmt.Errorf("network interface is nil")
 	}
 	if tap == nil {
-		return nil, fmt.Errorf("TAP file is nil")
+		return nil, nil, 0, fmt.Errorf("TAP file is nil")
 	}
 	if len(network.LinkAddress) == 0 {
-		return nil, fmt.Errorf("guest link MAC is empty")
+		return nil, nil, 0, fmt.Errorf("guest link MAC is empty")
 	}
 	ip4 := network.IP.To4()
 	if ip4 == nil {
-		return nil, fmt.Errorf("only IPv4 network is supported in the first open-source runsc adapter, got %q", network.IP)
+		return nil, nil, 0, fmt.Errorf("only IPv4 network is supported in the first open-source runsc adapter, got %q", network.IP)
 	}
 	gateway4 := network.Gateway.To4()
 	if gateway4 == nil {
-		return nil, fmt.Errorf("only IPv4 gateway is supported in the first open-source runsc adapter, got %q", network.Gateway)
+		return nil, nil, 0, fmt.Errorf("only IPv4 gateway is supported in the first open-source runsc adapter, got %q", network.Gateway)
 	}
 	prefixLen, bits := network.Mask.Size()
 	if bits != 32 || prefixLen <= 0 {
-		return nil, fmt.Errorf("invalid IPv4 mask %v", network.Mask)
+		return nil, nil, 0, fmt.Errorf("invalid IPv4 mask %v", network.Mask)
+	}
+	return ip4, gateway4, prefixLen, nil
+}
+
+// BuildNetworkArgs converts sandboxd's bridge/TAP allocation into the
+// upstream gVisor SetNetworkArgs RPC payload (v1/v2 wire format).
+func BuildNetworkArgs(network NetworkConfig, tap *os.File) (*createLinksAndRoutesArgs, error) {
+	ip4, gateway4, prefixLen, err := validateNetworkConfig(network, tap)
+	if err != nil {
+		return nil, err
 	}
 
 	subnet := net.IPNet{
@@ -210,4 +286,67 @@ func BuildNetworkArgs(network NetworkConfig, tap *os.File) (*createLinksAndRoute
 			Name:  containerNICName,
 		},
 	}, nil
+}
+
+// buildNetworkArgsV3 converts sandboxd's bridge/TAP allocation into the
+// gVisor release-20261221.0+ SetNetworkArgs RPC payload using net/netip types.
+func buildNetworkArgsV3(network NetworkConfig, tap *os.File) (*createLinksAndRoutesArgsV3, error) {
+	ip4, gateway4, prefixLen, err := validateNetworkConfig(network, tap)
+	if err != nil {
+		return nil, err
+	}
+
+	ipAddr := netip.AddrFrom4([4]byte(ip4)).Unmap()
+	gatewayAddr := netip.AddrFrom4([4]byte(gateway4)).Unmap()
+	ifacePrefix := netip.PrefixFrom(ipAddr, prefixLen)
+	subnetPrefix := ifacePrefix.Masked()
+	defaultDest := netip.PrefixFrom(netip.IPv4Unspecified(), 0)
+
+	return &createLinksAndRoutesArgsV3{
+		payload: filePayload{
+			Files: []*os.File{tap},
+		},
+		LoopbackLinks: []loopbackLinkV3{
+			{
+				Name: containerLoName,
+				Addresses: []netip.Prefix{
+					netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
+					netip.PrefixFrom(netip.IPv6Loopback(), 128),
+				},
+			},
+		},
+		FDBasedLinks: []fdBasedLinkV3{
+			{
+				Name:        containerNICName,
+				MTU:         network.Interface.MTU,
+				LinkAddress: network.LinkAddress,
+				Addresses: []netip.Prefix{
+					ifacePrefix,
+				},
+				Routes: []routeV3{
+					{Destination: subnetPrefix},
+				},
+				QDisc:       qDiscFIFO,
+				NumChannels: 1,
+			},
+		},
+		Defaultv4Gateway: defaultRouteV3{
+			Route: routeV3{
+				Destination: defaultDest,
+				Gateway:     gatewayAddr,
+			},
+			Name: containerNICName,
+		},
+	}, nil
+}
+
+func buildNetworkArgsForProfile(profile ProtocolProfile, network NetworkConfig, tap *os.File) (any, error) {
+	switch profile {
+	case ProtocolV1, ProtocolV2:
+		return BuildNetworkArgs(network, tap)
+	case ProtocolV3:
+		return buildNetworkArgsV3(network, tap)
+	default:
+		return nil, fmt.Errorf("unsupported runsc protocol profile %q", profile)
+	}
 }

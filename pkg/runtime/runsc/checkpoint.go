@@ -104,6 +104,7 @@ func probeRunscFlags(ctx context.Context, bin string, demand, unit, automatic, r
 	}
 	for _, args := range commands {
 		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = runscCommandEnv(os.Environ())
 		cmd.WaitDelay = time.Second
 		out, err := cmd.CombinedOutput()
 		if err != nil && !(args[0] == "checkpoint" && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 128) {
