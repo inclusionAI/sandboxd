@@ -205,6 +205,37 @@ func TestWaitQueuedBeforeRestoreReplies(t *testing.T) {
 	}
 }
 
+func TestExitWaitRemainsQueuedWhileFilesystemRestoreLoads(t *testing.T) {
+	const id = "fast-filesystem-restore"
+	c := NewClient("/bin/true", t.TempDir())
+	writeWaitTestState(t, c, id, filepath.Join(c.RootDir, "closed.sock"))
+	exitWait, exitPeer := waitSocketPair(t)
+	filesystemWait, filesystemPeer := waitSocketPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.waitForFilesystemRestore(ctx, id, exitWait, filesystemWait) }()
+	var request clientCall
+	if err := json.NewDecoder(filesystemPeer).Decode(&request); err != nil || request.Method != contMgrWaitFSRestore {
+		t.Fatalf("filesystem wait request = %v, %v", request, err)
+	}
+	readWaitRequest(t, exitPeer, id)
+	if err := json.NewEncoder(exitPeer).Encode(callResult{Success: true, Result: 73 << 8}); err != nil {
+		t.Fatal(err)
+	}
+	exitPeer.Close()
+	if err := json.NewEncoder(filesystemPeer).Encode(callResult{Success: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Wait(ctx, id)
+	if err != nil || got != 73 {
+		t.Fatalf("Wait = %d, %v; want 73", got, err)
+	}
+}
+
 func TestStartupWaitReattachesAfterBrokenConnection(t *testing.T) {
 	const id = "restored"
 	c := NewClient("/bin/true", t.TempDir())

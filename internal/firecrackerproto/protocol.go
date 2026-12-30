@@ -65,7 +65,11 @@ const (
 	// occurred (completed, failed, or restored) so it can signal the
 	// cooperative handoff FIFO inside the guest (PR #30).
 	MessageCheckpoint MessageType = 10
-	MessageResponse   MessageType = 100
+	// Filesystem checkpoint operations use the private ext4 mount.
+	MessageFilesystemProbe  MessageType = 11
+	MessageFilesystemFreeze MessageType = 12
+	MessageFilesystemThaw   MessageType = 13
+	MessageResponse         MessageType = 100
 )
 
 // CheckpointRequest carries the checkpoint lifecycle event to the guest agent.

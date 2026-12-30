@@ -39,8 +39,10 @@ func TestV010WireContract(t *testing.T) {
 	sum := sha256.Sum256(wire)
 	// SandboxMetadata field 9 stores the private DinD collection ID.
 	// RuntimeInfo field 5 remains reserved. Field 8 advertises capture input ownership.
+	// Filesystem support adds fields 7 in CheckpointRequest, 2 in CheckpointInfo,
+	// and 9 in RuntimeInfo.
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "f95b0e72c1ef421a12fbb21305eca002d40c7d77558d5c35c90c06d6d8c9f6f0"
+	const want = "c26034382dd05278fa6b72959510aad013a18dd25e57055bd115ca3a535fae16"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}

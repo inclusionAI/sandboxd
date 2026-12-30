@@ -73,14 +73,15 @@ var (
 )
 
 type firecrackerPersistedState struct {
-	ID          string                    `json:"id"`
-	PID         int                       `json:"pid"`
-	BundlePath  string                    `json:"bundle_path"`
-	APIPath     string                    `json:"api_path"`
-	VsockPath   string                    `json:"vsock_path"`
-	OverlayPath string                    `json:"overlay_path"`
-	VirtioFS    *firecrackerVirtioFSState `json:"virtio_fs,omitempty"`
-	CreatedAt   string                    `json:"created_at"`
+	ID                           string                    `json:"id"`
+	PID                          int                       `json:"pid"`
+	BundlePath                   string                    `json:"bundle_path"`
+	APIPath                      string                    `json:"api_path"`
+	VsockPath                    string                    `json:"vsock_path"`
+	OverlayPath                  string                    `json:"overlay_path"`
+	FilesystemCheckpointEligible bool                      `json:"filesystem_checkpoint_eligible,omitempty"`
+	VirtioFS                     *firecrackerVirtioFSState `json:"virtio_fs,omitempty"`
+	CreatedAt                    string                    `json:"created_at"`
 	// MemoryMiB is the guest memory size in MiB, recorded so incremental
 	// checkpoints can preallocate or clone a full-size base memory file.
 	MemoryMiB uint32 `json:"memory_mib,omitempty"`
@@ -226,6 +227,7 @@ type Handler struct {
 	binary            string
 	sandboxRoot       string
 	storageRoot       string
+	resolverPaths     []string
 	runtimeRoot       string
 	kernelPath        string
 	initrdPath        string
@@ -301,6 +303,7 @@ func (handler *Handler) CheckpointRestoreCapabilities() runtimecore.CheckpointRe
 	return runtimecore.CheckpointRestoreCapabilities{
 		CheckpointHandoffPath: firecrackerproto.CheckpointHandoffPath,
 		RestoreEnvPath:        firecrackerproto.RestoreEnvPath,
+		FilesystemCheckpoint:  handler.supportsFilesystemCheckpoint(),
 	}
 }
 
@@ -442,6 +445,7 @@ func NewHandlerForRuntime(
 		binary:                 binary,
 		sandboxRoot:            sandboxRoot,
 		storageRoot:            storageRoot,
+		resolverPaths:          []string{cfg.ResolvConfPath, cfg.DirectResolvConfPath, "/etc/resolv.conf"},
 		runtimeRoot:            firecrackerproto.HostRuntimeRoot,
 		writableIOEngine:       firecrackerConfig.WritableIOEngine,
 		writableCacheType:      firecrackerConfig.WritableCacheType,
@@ -692,6 +696,22 @@ func (handler *Handler) Start(
 	if err != nil {
 		return err
 	}
+	if startConfig.FilesystemDir != "" {
+		targetStorage, err := util.JoinWithinRoot(handler.storageRoot, startConfig.ID)
+		if err != nil {
+			return err
+		}
+		for _, target := range []string{bundlePath, targetStorage, handler.runtimeDirectory(startConfig.ID)} {
+			if err := util.ValidateRestoreDirectorySeparation(startConfig.FilesystemDir, target); err != nil {
+				return err
+			}
+		}
+	}
+	overlaySize := handler.writableLayerSize(startConfig)
+	filesystemEligible := handler.filesystemEligible(plan, spec, bundlePath)
+	if startConfig.FilesystemDir != "" && !filesystemEligible {
+		return fmt.Errorf("Firecracker filesystem restore requires compatible EROFS storage")
+	}
 	storageDir, err := createFirecrackerStorageDirectory(
 		handler.storageRoot,
 		startConfig.ID,
@@ -708,15 +728,12 @@ func (handler *Handler) Start(
 			)
 		}
 	}()
-	overlaySize := startConfig.WritableLayerLimitBytes
-	if overlaySize == 0 {
-		overlaySize = handler.defaultDisk
+	var overlayPath string
+	if startConfig.FilesystemDir != "" {
+		overlayPath, err = handler.restoreFilesystemOverlay(ctx, startConfig.FilesystemDir, storageDir, overlaySize, len(plan.virtioFSExports) > 0)
+	} else {
+		overlayPath, err = createFirecrackerOverlay(handler.storageRoot, startConfig.ID, overlaySize)
 	}
-	overlayPath, err := createFirecrackerOverlay(
-		handler.storageRoot,
-		startConfig.ID,
-		overlaySize,
-	)
 	if err != nil {
 		return err
 	}
@@ -841,14 +858,15 @@ func (handler *Handler) Start(
 	}
 	instance := &firecrackerInstance{
 		state: firecrackerPersistedState{
-			ID:          startConfig.ID,
-			PID:         command.Process.Pid,
-			BundlePath:  bundlePath,
-			APIPath:     apiPath,
-			VsockPath:   vsockPath,
-			OverlayPath: overlayPath,
-			VirtioFS:    virtioFSState,
-			CreatedAt:   time.Now().Format(time.RFC3339Nano),
+			ID:                           startConfig.ID,
+			PID:                          command.Process.Pid,
+			BundlePath:                   bundlePath,
+			APIPath:                      apiPath,
+			VsockPath:                    vsockPath,
+			OverlayPath:                  overlayPath,
+			FilesystemCheckpointEligible: filesystemEligible,
+			VirtioFS:                     virtioFSState,
+			CreatedAt:                    time.Now().Format(time.RFC3339Nano),
 		},
 		done:    make(chan struct{}),
 		vmmExit: make(chan error, 1),

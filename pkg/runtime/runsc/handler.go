@@ -55,6 +55,7 @@ type Handler struct {
 	runsc     runscClient
 	ociLoader runtimecore.OciLoader
 
+	filesystemCheckpoint   bool
 	rootfsOverlayTmpfsSize string
 	filestoreDir           string
 	sandboxRoot            string
@@ -131,21 +132,23 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		return nil, fmt.Errorf("initialize EROFS loop manager: %w", err)
 	}
 
+	client := NewClientWithOptions(bin, runscRoot, Options{
+		ExtraArgs:            cfg.RuntimeConfig.Runsc.ExtraArgs,
+		Platform:             platform,
+		FilestoreDir:         filestoreDir,
+		OverlayTmpfsSize:     cfg.RuntimeConfig.OverlayTmpfsSize,
+		DebugLogPath:         runscLogPath,
+		IgnoreCgroups:        cfg.DisableCgroup,
+		CheckpointDirectIO:   cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+		BackgroundRestore:    cfg.RuntimeConfig.Runsc.BackgroundRestore,
+		AutomaticCheckpoints: automatic,
+		views:                store,
+		LazyDemandOnly:       rc.LazyDemandOnly,
+		RestoreMapUnit:       rc.RestoreMapUnit,
+	})
 	return &Handler{
-		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:            cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:             platform,
-			FilestoreDir:         filestoreDir,
-			OverlayTmpfsSize:     cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:         runscLogPath,
-			IgnoreCgroups:        cfg.DisableCgroup,
-			CheckpointDirectIO:   cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:    cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			AutomaticCheckpoints: automatic,
-			views:                store,
-			LazyDemandOnly:       rc.LazyDemandOnly,
-			RestoreMapUnit:       rc.RestoreMapUnit,
-		}),
+		runsc:                  client,
+		filesystemCheckpoint:   client.supportsFilesystemCheckpoint(),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
 		filestoreDir:           filestoreDir,
@@ -167,6 +170,7 @@ func (r *Handler) CheckpointRestoreCapabilities() runtimecore.CheckpointRestoreC
 		InputPolicy:           policy,
 		CheckpointHandoffPath: checkpointHandoffPath,
 		RestoreEnvPath:        restoreEnvPath,
+		FilesystemCheckpoint:  r.supportsFilesystemCheckpoint(),
 	}
 }
 
@@ -174,6 +178,11 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 	traceID, _ := trace.GetContextID(ctx)
 	if config.Network == nil {
 		return fmt.Errorf("network is required")
+	}
+	if config.FilesystemDir != "" {
+		if err := r.validateFilesystemStart(config); err != nil {
+			return err
+		}
 	}
 	config, managedFilestores, err := r.prepareFileBackedTmpfs(config)
 	if err != nil {
@@ -200,6 +209,11 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 			retErr = errors.Join(retErr, removeManagedHostsFiles(bundlePath), cleanupHostsMetadataMount(bundlePath))
 		}
 	}()
+	if config.FilesystemDir != "" {
+		if err := validateFilesystemRoot(ociSpec); err != nil {
+			return err
+		}
+	}
 	managedHosts, err := r.prepareFreshManagedHosts(bundlePath, ociSpec, config)
 	if err != nil {
 		return fmt.Errorf("prepare managed hosts: %w", err)
@@ -212,6 +226,9 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 		config.SpecUpdates.RequiresHostWritableRootfs
 	var cleanupNVProxyRootfs func() error
 	if requiresHostWritableRootfs || !mountTargetsReady {
+		if config.FilesystemDir != "" {
+			return fmt.Errorf("filesystem restore requires the direct runsc EROFS root")
+		}
 		cleanupNVProxyRootfs, err = prepareRunscPrivateRootfsWithMounter(
 			bundlePath,
 			ociSpec,
@@ -237,6 +254,7 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 		UserStdout:        config.Stdout,
 		UserStderr:        config.Stderr,
 		RootOverlay:       rootOverlay,
+		FilesystemDir:     config.FilesystemDir,
 		SeededRootfs:      privateManagedHosts(managedHosts),
 		Network: NetworkConfig{
 			Interface:   config.Network.Interface,
@@ -248,12 +266,18 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 	}
 	start := time.Now()
 	if err := r.runsc.Create(ctx, startArgs); err != nil {
+		if config.FilesystemDir != "" {
+			return errors.Join(err, r.cleanupFailedRestore(ctx, config.ID))
+		}
 		if cleanupNVProxyRootfs != nil {
 			return errors.Join(err, cleanupNVProxyRootfs())
 		}
 		return err
 	}
 	if err := r.runsc.Start(ctx, startArgs); err != nil {
+		if config.FilesystemDir != "" {
+			return errors.Join(err, r.cleanupFailedRestore(ctx, config.ID))
+		}
 		r.cleanupOnFailure(ctx, traceID.String(), config.ID, "runsc start failed")
 		if cleanupNVProxyRootfs != nil {
 			return errors.Join(err, cleanupNVProxyRootfs())
@@ -265,6 +289,9 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 }
 
 func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointConfig) error {
+	if config.Filesystem {
+		return r.checkpointFilesystem(ctx, config)
+	}
 	bundle, err := util.JoinWithinRoot(r.sandboxRoot, config.ID)
 	if err != nil {
 		return err
@@ -407,12 +434,7 @@ func (r *Handler) Restore(
 		}
 	}
 	cleanupFailure := func() error {
-		cleanupCtx, cancel := context.WithTimeout(
-			context.Background(),
-			runscRestoreCleanupTimeout,
-		)
-		defer cancel()
-		cleanupErr := r.runsc.Delete(cleanupCtx, config.ID, true)
+		cleanupErr := r.cleanupFailedRestore(ctx, config.ID)
 		if cleanupNVProxyRootfs != nil {
 			cleanupErr = errors.Join(cleanupErr, cleanupNVProxyRootfs())
 		}
@@ -556,4 +578,10 @@ func (r *Handler) cleanupOnFailure(ctx context.Context, traceID, sandboxID, msg 
 			"cleanup runsc sandbox %s after failure: %v", sandboxID, err,
 		)
 	}
+}
+
+func (r *Handler) cleanupFailedRestore(ctx context.Context, id string) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runscRestoreCleanupTimeout)
+	defer cancel()
+	return r.runsc.Delete(cleanupCtx, id, true)
 }
