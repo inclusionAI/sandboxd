@@ -17,15 +17,23 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+func readHostBootID() (string, error) {
+	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", fmt.Errorf("read host boot identity: %w", err)
+	}
+	return strings.TrimSpace(string(bootID)), nil
+}
+
 // reconcileHostBoot keeps process restarts recoverable while retiring leases
 // that cannot survive a kernel reboot. A Pod can retain its hostname when its
 // worker reboots, so the existing Pod identity stamp cannot detect this case.
 func reconcileHostBoot(storeDir string) error {
-	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	bootID, err := readHostBootID()
 	if err != nil {
-		return fmt.Errorf("read host boot identity: %w", err)
+		return err
 	}
-	return reconcileHostBootID(storeDir, strings.TrimSpace(string(bootID)))
+	return reconcileHostBootID(storeDir, bootID)
 }
 
 func reconcileHostBootID(storeDir, current string) error {

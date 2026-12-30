@@ -1,10 +1,6 @@
 # sandboxd E2E
 
-The privileged E2E flows validate the public runsc, runc, Kata Containers, and
-Firecracker adapters without an AKernel node image. CI compiles the
-project-owned binaries once and passes them to eight matrix jobs. Each job
-downloads its checksum-pinned runtime payload, builds a targeted image, and
-runs runsc-systrap, runsc-kvm, Kata, Firecracker (full, incremental, and virtio-fs), or runc independently.
+The privileged E2E flows validate the public runsc, runc, Kata Containers, and Firecracker adapters without an AKernel node image. CI builds the project-owned binaries once. Each matrix job downloads its checksum-pinned runtime and builds a targeted image.
 
 ## Coverage
 
@@ -22,8 +18,8 @@ The flow:
    recovery, idempotent cleanup, and cached-resource reuse;
 7. restarts sandboxd and verifies active sandbox, network endpoint, runtime
    process, and policy recovery;
-8. verifies runsc in cgroup-disabled mode with `/sys/fs/cgroup` read-only, including rolling checkpoints and independent restores when filestore reflinks are enabled;
-9. verifies runc's ephemeral netns/veth lifecycle, optional KVM injection, and resolver queries against a test-only local DNS fixture before and after sandboxd restart;
+8. verifies runsc in cgroup-disabled mode with `/sys/fs/cgroup` read-only, including rolling checkpoints and independent restores with an explicit checkpoint policy;
+9. verifies runc's ephemeral netns/veth lifecycle, optional KVM injection, dynamic ACL replacement and clearing, and resolver queries against a test-only local DNS fixture before and after sandboxd restart;
 10. verifies Kata consumes the shared TAP cache without creating a private
     `ktap` lifecycle;
 11. checkpoints the same runsc or Firecracker sandbox ten consecutive times,
@@ -87,9 +83,12 @@ The alternate manifest must define every runtime artifact, not only gVisor.
 The complete suite requires KVM even though its first case uses systrap.
 The privileged fixture uses a host cgroup root named after `SANDBOXD_E2E_CONTAINER` (default `sandboxd-e2e`). Select a unique container name for each local task; `E2E_CGROUP_ROOT` can explicitly select its cgroup root. Container names, networks, image tags and disk fixture directories must also be isolated when sharing a host.
 Hosted CI runners must provide the required kernel features. The workflow installs the userspace KVM checker and the matching `linux-modules-extra-$(uname -r)` package when APT publishes it, then explicitly loads and probes the network, filesystem, TUN and per-case KVM prerequisites. Some Azure kernels provide the required modules without a separately published extras package. A missing module or unusable device still fails the corresponding prerequisite step; preparing a host never substitutes for running the runtime case.
-The `runsc-reflink` case also requires live filestores and checkpoints on the same reflink-capable filesystem. Use `E2E_HOME_FIXTURE_PARENT` to select an XFS directory with reflink enabled. The runtime's mount namespaces must permit FICLONE between its backing-file and snapshot descriptors; some older kernels return `EXDEV` even for the same underlying filesystem. CI runs this case on Ubuntu 24.04 with a dedicated XFS fixture and fails on unsupported clones rather than skipping the test.
+The `runsc-full` and `runsc-incremental` cases exercise repeated online saves, independent restores, private writes, checkpoint immutability, another save after restore and deletion of the source. The default policy remains full. The incremental case requires `filestores-v2` in `runsc --checkpoint-mode=incremental flags` and checks both the root filestore and a separate writable mount. Both cases use an XFS fixture.
 
-`runsc-reflink` repeats running checkpoints, restores the saved writable state and process, restores an independent second target from the same artifact, verifies writes do not leak between targets or modify the saved filestores, checkpoints a restored target, and checks that a restored target survives deletion of its checkpoint directory. Ordinary runsc cases keep testing the default full serialization path.
+For incremental runtime qualification, run `go test -count=1 -v ./internal/server -run '^TestRunscPublication$'` as root inside disposable network and mount namespaces. Set `INCREMENTAL_RUNSC` to the matching binary, `INCREMENTAL_XFS` to a writable local directory, and `INCREMENTAL_RW` and `INCREMENTAL_RO` to independent clients of the same disposable storage prefix. Provide a static C toolchain, TAP and iproute2. The `layers` and `retained-layers` cases exercise real file-backed mounts, inherited and newly written bytes, private sibling writes, deletion of older generations and independent restore. The `retained` case injects a stopping sync failure and replays it after restarting the service.
+
+These storage cases do not run a Docker daemon. Before releasing a DinD-capable build, also use the [on-demand Docker flow](../../doc/checkpoint-restore.md#on-demand-docker-image-access) to save a running container with distinct root and Docker upper data. Change each layer separately and then together, verify inherited and written bytes on each mount, retire older images after the final reader exits, and restore on another node. Check process continuity, both payloads, private sibling writes and a subsequent save. Confirm that restore and private writes do not mutate the shared namespace or upload objects. Repeat with local storage and a dual-view store. A successful full-mode checkpoint does not qualify incremental mode.
+
 Targeted images download only the runtime payload selected by each case.
 
 Build the project-owned artifacts or run one matrix-equivalent case with:
@@ -99,6 +98,8 @@ make e2e-runtime-binaries
 
 E2E_CASE=runsc-systrap make e2e-runtime-case
 E2E_CASE=runsc-kvm make e2e-runtime-case
+E2E_HOME_FIXTURE_PARENT=/path/on/reflink-capable-xfs E2E_CASE=runsc-full make e2e-runtime-case
+E2E_HOME_FIXTURE_PARENT=/path/on/reflink-capable-xfs E2E_CASE=runsc-incremental make e2e-runtime-case
 E2E_CASE=kata make e2e-runtime-case
 E2E_CASE=firecracker make e2e-runtime-case
 E2E_CASE=firecracker-incremental make e2e-runtime-case
@@ -206,7 +207,7 @@ artifacts. This avoids both tmpfs-only checkpoint behavior and nested private
 overlays in Docker's writable layer. The harness rejects a tmpfs-backed source
 and verifies the mount again inside the container.
 
-GitHub Actions builds the project-owned E2E binaries once and uploads them as a short-lived artifact. Eight dependent matrix jobs build targeted images for runsc with systrap, runsc with KVM, runsc with filestore reflinks, Kata, Firecracker (full, incremental, and virtio-fs), and runc. KVM-dependent jobs fail immediately when nested KVM is unavailable. The reflink job runs on Ubuntu 24.04 with XFS; other runtime jobs retain their existing runners. Each case has its own runner VM, so cgroups, loop devices, TAPs, and network state cannot leak between runtimes.
+GitHub Actions builds the project-owned E2E binaries once and uploads them as a short-lived artifact. Nine dependent jobs cover runsc (systrap, KVM, full and incremental checkpoints), Kata, Firecracker (full, incremental and virtio-fs), and runc. KVM-dependent jobs fail immediately when nested KVM is unavailable. Both runsc checkpoint policy jobs use Ubuntu 24.04 with XFS. Each case has its own runner VM, so cgroups, loop devices, TAPs, and network state cannot leak between runtimes.
 
 ## GPU debug image
 

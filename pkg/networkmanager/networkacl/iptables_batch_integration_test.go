@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -234,4 +235,88 @@ awk '/^COMMIT$/{print "-A missing-acl-chain -j DROP"} {print}' | "$ACL_TEST_REAL
 	}
 	require.NoError(t, m.Register(replacement, policy), "cleaned endpoint must be reusable")
 	require.Equal(t, []string{replacement.SandboxID}, m.OwnerIDs())
+}
+
+// Reject every guard removal, including retries. Installing the barrier
+// must remove both sets of guards even when -D remains unavailable.
+func TestIntegrationIPTablesDNSBatchRecovery(t *testing.T) {
+	b, err := newIPTablesBackend(net.ParseIP("10.88.0.1"))
+	require.NoError(t, err)
+	defer b.close()
+	require.NotNil(t, b.batch)
+	entry := persistedEntry{
+		IP: "10.88.0.214", HostVeth: "aclbatch214", Generation: 1,
+		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
+			IngressDefaultAction: actionAllow, EgressDefaultAction: actionAllow,
+			Rules: []TrafficRule{{
+				Action: actionDeny, Directions: []uint8{directionEgress},
+				Protocol: 6, PeerDomain: "blocked.example", Priority: 200,
+			}},
+		}},
+	}
+	require.NoError(t, b.apply(persistedEntry{}, entry))
+	defer b.cleanup(entry)
+	ip := net.ParseIP(entry.IP)
+	se, si, ge, gi := iptablesChainNames(ip, entry.Generation)
+	next := entry
+	next.DomainGrants = []persistedDomainGrant{{
+		Question: "blocked.example", IP: "192.0.2.10", ExpiresAt: time.Now().Add(time.Minute).UnixNano(),
+	}}
+	tmp := t.TempDir()
+	restore := b.batch.v4.restore
+	t.Setenv("ACL_TEST_REAL_RESTORE", restore)
+	t.Setenv("ACL_TEST_TRACE", filepath.Join(tmp, "trace"))
+	b.batch.v4.restore = filepath.Join(tmp, "restore")
+	require.NoError(t, os.WriteFile(b.batch.v4.restore, []byte(`#!/bin/sh
+tee -a "$ACL_TEST_TRACE" | awk '/^-D SD-A-/{print "-A missing-acl-chain -j DROP"} {print}' | "$ACL_TEST_REAL_RESTORE" "$@"
+`), 0700))
+	require.Error(t, b.applyDomainGrants(entry, next))
+	check := func(chain, target string) {
+		t.Helper()
+		ok, err := b.stableIsCanonical(chain, target)
+		require.NoError(t, err)
+		require.True(t, ok, "%s -> %s", chain, target)
+	}
+	check(se, dropBarrierChain)
+	check(si, dropBarrierChain)
+	require.NoError(t, b.applyDomainGrants(next, entry))
+	check(se, ge)
+	check(si, gi)
+	b.batch.v4.restore = restore
+	trace, err := os.ReadFile(os.Getenv("ACL_TEST_TRACE"))
+	require.NoError(t, err)
+	// Insert, rejected removal, barrier, repair barrier and activation.
+	require.Equal(t, 5, strings.Count(string(trace), "COMMIT\n"))
+	require.Equal(t, 6, strings.Count(string(trace), "-I SD-A-"))
+	require.Equal(t, 6, strings.Count(string(trace), "-D SD-A-"))
+}
+
+// Exercise the individual command path. Reversing the update uses a real
+// conntrack dump, so this regression belongs in the private network suite.
+func TestIntegrationIPTablesIndividualGuardRecovery(t *testing.T) {
+	b, client, previous, next := failingDomainUpdate(t, actionAllow)
+	se, si, ge, gi := iptablesChainNames(net.ParseIP(previous.IP), previous.Generation)
+	out, in := cloneRules(client.chains[ge]), cloneRules(client.chains[gi])
+	client.failOne = func(op, chain string, rule []string) bool {
+		return op == "delete" && chain == ge &&
+			equalStringSlice(rule, []string{"-d", previous.DomainGrants[0].IP, "-j", dropBarrierChain})
+	}
+	require.ErrorContains(t, b.applyDomainGrants(previous, next), "injected iptables failure")
+	require.Equal(t, dropBarrierChain, client.target(t, se))
+	require.Equal(t, dropBarrierChain, client.target(t, si))
+	require.NotEqual(t, out, client.chains[ge])
+	check := func() {
+		t.Helper()
+		require.Equal(t, ge, client.target(t, se))
+		require.Equal(t, gi, client.target(t, si))
+		require.Equal(t, out, client.chains[ge])
+		require.Equal(t, in, client.chains[gi])
+	}
+	require.NoError(t, b.applyDomainGrants(next, previous))
+	check()
+	renewed := previous
+	renewed.DomainGrants = append([]persistedDomainGrant(nil), previous.DomainGrants...)
+	renewed.DomainGrants[0].ExpiresAt += int64(time.Minute)
+	require.NoError(t, b.applyDomainGrants(previous, renewed))
+	check()
 }

@@ -200,6 +200,10 @@ func (s *recordingIPSet) Run(args ...string) error {
 	return nil
 }
 
+func (s *recordingIPSet) Restore(input string) error {
+	return s.Run("restore", input)
+}
+
 func (s *recordingIPSet) Output(args ...string) (string, error) {
 	s.commands = append(s.commands, append([]string(nil), args...))
 	return "", nil
@@ -474,30 +478,7 @@ func TestChangedIPSetPeersDetectsOneRuleRemovedForSharedAddress(t *testing.T) {
 		{IP: "192.0.2.10", RuleIndex: 2, ExpiresAt: 200},
 	}}
 
-	assert.Equal(t, map[string]struct{}{"192.0.2.10": {}}, changedIPSetPeers(ipsetDeadlines(previous), ipsetDeadlines(next)))
-}
-
-func TestIPTablesLiveRenewal(t *testing.T) {
-	ip := net.ParseIP("10.88.0.2")
-	a, b := grantKey{"192.0.2.10", 1}, grantKey{"192.0.2.10", 2}
-	exp := time.Now().Add(time.Minute).UnixNano()
-	later := exp + int64(time.Minute)
-	old := map[grantKey]int64{a: exp, b: exp}
-	recorder := &recordingIPSet{}
-	backend := &iptablesBackend{ipset: recorder}
-	for _, next := range []map[grantKey]int64{
-		{a: later}, {a: later, b: exp - 1}, {a: later, {"192.0.2.11", 2}: exp},
-	} {
-		require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
-	}
-	require.False(t, backend.renewIPSetGrants(ip, 1, map[grantKey]int64{a: 1, b: exp}, old))
-	require.Empty(t, recorder.commands)
-	next := map[grantKey]int64{a: later, b: exp}
-	require.True(t, backend.renewIPSetGrants(ip, 1, old, next))
-	require.Len(t, recorder.commands, 1)
-	require.Equal(t, []string{"add", domainSetName(ip, 1, 1, false), a.peer, "timeout"}, recorder.commands[0][:4])
-	recorder.failOne = func([]string) bool { return true }
-	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	assert.Equal(t, map[string]struct{}{"192.0.2.10": {}}, changedIPSetPeers(previous, next))
 }
 
 func TestConntrackFiltersMatchNATRewrittenSandboxFlows(t *testing.T) {
@@ -544,49 +525,18 @@ func TestIPTablesStagesCompleteDomainSetBeforeActivation(t *testing.T) {
 	}, recorder.commands[0])
 	assert.Equal(t, []string{"destroy", temporary}, recorder.commands[1])
 	assert.Equal(t, "create", recorder.commands[2][0])
-	assert.Equal(t, []string{"add", temporary, "192.0.2.10"}, recorder.commands[3][:3])
+	assert.Equal(t, "restore", recorder.commands[3][0])
+	assert.Regexp(t, "^add "+temporary+" 192[.]0[.]2[.]10 timeout [1-9][0-9]*\n$", recorder.commands[3][1])
 	assert.Equal(t, []string{"swap", temporary, stable}, recorder.commands[4])
 	assert.Equal(t, []string{"destroy", temporary}, recorder.commands[5])
 }
 
 func TestIPTablesDomainPreparationFailureInstallsBarrierFirst(t *testing.T) {
-	client := newMemoryIPTables()
-	recorder := &recordingIPSet{}
-	backend := &iptablesBackend{
-		client: client, ipv6Client: newMemoryIPTables(),
-		bridgeIP: net.ParseIP("10.88.0.1"), ipset: recorder,
-		deleteConntrackForIP: func(net.IP) error { return nil },
-	}
-	require.NoError(t, backend.ensureDropBarrier())
-
-	previous := persistedEntry{
-		IP: "10.88.0.2", HostVeth: "pv.0a580002", Generation: 1,
-		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
-			IngressDefaultAction: actionAllow,
-			EgressDefaultAction:  actionAllow,
-			Rules: []TrafficRule{{
-				Action: actionDeny, Directions: []uint8{directionEgress},
-				Protocol: 6, PeerDomain: "blocked.example", Priority: 200,
-			}},
-		}},
-		DomainGrants: []persistedDomainGrant{{
-			Question: "blocked.example", IP: "192.0.2.10",
-			ExpiresAt: time.Now().Add(time.Minute).UnixNano(), RuleIndex: 0,
-		}},
-	}
-	require.NoError(t, backend.apply(persistedEntry{}, previous))
+	backend, client, previous, next := failingDomainUpdate(t, actionDeny)
 	stableEgress, stableIngress, _, _ := iptablesChainNames(
 		net.ParseIP(previous.IP), previous.Generation,
 	)
 
-	next := previous
-	next.DomainGrants = []persistedDomainGrant{{
-		Question: "blocked.example", IP: "192.0.2.11",
-		ExpiresAt: time.Now().Add(time.Minute).UnixNano(), RuleIndex: 0,
-	}}
-	recorder.failOne = func(args []string) bool {
-		return len(args) >= 2 && args[0] == "create" && strings.HasPrefix(args[1], "T")
-	}
 	require.Error(t, backend.applyDomainGrants(previous, next))
 	assert.Equal(t, dropBarrierChain, client.target(t, stableEgress))
 	assert.Equal(t, dropBarrierChain, client.target(t, stableIngress))
@@ -797,4 +747,83 @@ func cloneRules(input [][]string) [][]string {
 		output[index] = append([]string(nil), rule...)
 	}
 	return output
+}
+
+func TestIPTablesLiveRenewal(t *testing.T) {
+	ip := net.ParseIP("10.88.0.2")
+	a, b := grantKey{"192.0.2.10", 1}, grantKey{"192.0.2.10", 2}
+	exp := time.Now().Add(time.Minute).UnixNano()
+	later := exp + int64(time.Minute)
+	old := map[grantKey]int64{a: exp, b: exp}
+	recorder := &recordingIPSet{}
+	backend := &iptablesBackend{ipset: recorder}
+	for _, next := range []map[grantKey]int64{
+		{a: later}, {a: later, b: exp - 1}, {a: later, {"192.0.2.11", 2}: exp},
+	} {
+		require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	}
+	require.False(t, backend.renewIPSetGrants(ip, 1, map[grantKey]int64{a: 1, b: exp}, old))
+	require.Empty(t, recorder.commands)
+	next := map[grantKey]int64{a: later, b: exp}
+	require.True(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Len(t, recorder.commands, 1)
+	require.Equal(t, "restore", recorder.commands[0][0])
+	require.Regexp(t, "^add "+domainSetName(ip, 1, 1, false)+" 192[.]0[.]2[.]10 timeout [1-9][0-9]* -exist\n$", recorder.commands[0][1])
+	// Delivery-only history never becomes an ipset timeout 0 ACL grant.
+	history := grantKey{a.peer, 3}
+	old[history] = 0
+	next[b], next[history] = later, 0
+	require.True(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Len(t, recorder.commands, 2)
+	batch := recorder.commands[1][1]
+	require.Equal(t, 2, strings.Count(batch, " -exist\n"))
+	require.Contains(t, batch, domainSetName(ip, 1, 1, false))
+	require.Contains(t, batch, domainSetName(ip, 1, 2, false))
+	require.NotContains(t, batch, domainSetName(ip, 1, 3, false))
+	recorder.failOne = func([]string) bool { return true }
+	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	next[history] = later
+	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	delete(next, history)
+	next[grantKey{a.peer, 4}] = 0
+	require.False(t, backend.renewIPSetGrants(ip, 1, old, next))
+	require.Len(t, recorder.commands, 3)
+}
+
+func failingDomainUpdate(t *testing.T, action uint8) (*iptablesBackend, *memoryIPTables, persistedEntry, persistedEntry) {
+	t.Helper()
+	client := newMemoryIPTables()
+	recorder := &recordingIPSet{}
+	backend := &iptablesBackend{
+		client: client, ipv6Client: newMemoryIPTables(),
+		bridgeIP: net.ParseIP("10.88.0.1"), ipset: recorder,
+		deleteConntrackForIP: func(net.IP) error { return nil },
+	}
+	require.NoError(t, backend.ensureDropBarrier())
+
+	previous := persistedEntry{
+		IP: "10.88.0.2", HostVeth: "pv.0a580002", Generation: 1,
+		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
+			IngressDefaultAction: actionAllow,
+			EgressDefaultAction:  actionAllow,
+			Rules: []TrafficRule{{
+				Action: action, Directions: []uint8{directionEgress},
+				Protocol: 6, PeerDomain: "blocked.example", Priority: 200,
+			}},
+		}},
+		DomainGrants: []persistedDomainGrant{{
+			Question: "blocked.example", IP: "192.0.2.10",
+			ExpiresAt: time.Now().Add(time.Minute).UnixNano(), RuleIndex: 0,
+		}},
+	}
+	require.NoError(t, backend.apply(persistedEntry{}, previous))
+	next := previous
+	next.DomainGrants = []persistedDomainGrant{{
+		Question: "blocked.example", IP: "192.0.2.11",
+		ExpiresAt: time.Now().Add(time.Minute).UnixNano(), RuleIndex: 0,
+	}}
+	recorder.failOne = func(args []string) bool {
+		return len(args) >= 2 && args[0] == "create" && strings.HasPrefix(args[1], "T")
+	}
+	return backend, client, previous, next
 }

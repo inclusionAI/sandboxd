@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/client-go/util/workqueue"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/conversion"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/distillfs"
@@ -85,7 +86,7 @@ func NewHttpWorker(cfg *HttpWorkerConfig) (*HttpWorker, error) {
 			return nil, fmt.Errorf("failed to open mount store: %w", err)
 		}
 	}
-	return &HttpWorker{
+	w := &HttpWorker{
 		ctx:         context.Background(),
 		mgr:         cfg.Manager,
 		ociMgr:      cfg.OCIManager,
@@ -94,10 +95,17 @@ func NewHttpWorker(cfg *HttpWorkerConfig) (*HttpWorker, error) {
 		conversion:  queue,
 		nydusCache:  NewNydusImageCache(),
 		mountStore:  mountStore,
-	}, nil
+		releases:    workqueue.NewTyped[string](),
+
+		referrerRepositories: cfg.Conversion.DigestReferrerRepositories,
+	}
+	w.reaper.Go(w.reapNydus)
+	return w, nil
 }
 
 type HttpWorker struct {
+	releases    workqueue.TypedInterface[string]
+	reaper      sync.WaitGroup
 	conversion  *conversion.Queue
 	ctx         context.Context
 	mgr         distillfs.Manager
@@ -107,10 +115,11 @@ type HttpWorker struct {
 	nydusCache  *NydusImageCache
 	mountStore  *MountStore
 
-	dindOperations  keyedlock.Locks
-	nydusOperations keyedlock.Locks
-	imageOperations keyedlock.Locks
-	imageRefs       sync.Map // requested URL -> imageRef, serialized by imageOperations
+	referrerRepositories []string
+	dindOperations       keyedlock.Locks
+	nydusOperations      keyedlock.Locks
+	imageOperations      keyedlock.Locks
+	imageRefs            sync.Map // requested URL -> imageRef, serialized by imageOperations
 }
 
 // Keep the selected provider until the last release. A Nydus URL may
@@ -122,6 +131,8 @@ type imageRef struct {
 
 // Close releases resources held by the HttpWorker (e.g., mount store DB).
 func (w *HttpWorker) Close() {
+	w.releases.ShutDown()
+	w.reaper.Wait()
 	w.conversion.Close()
 	if w.mountStore != nil {
 		w.mountStore.Close()
@@ -564,10 +575,10 @@ func (w *HttpWorker) MountOCI(ctx context.Context, req *OCIMountRequest) (*OCIMo
 	}
 	defer unlock()
 
-	// Only a failed OCI detach leaves an entry with zero references.
+	// A queued Nydus mount can be reacquired until the reaper starts.
 	value, found := w.imageRefs.Load(req.ImageURL)
 	ref, _ := value.(imageRef)
-	if found && ref.refs == 0 {
+	if found && ref.refs == 0 && ref.nydusURL == "" {
 		if err := w.detachOCI(req.ImageURL); err != nil {
 			return nil, err
 		}
@@ -697,7 +708,9 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 			return nil
 		}
 		if ref.nydusURL != "" {
-			w.releaseNydus(req.ImageURL, ref.nydusURL)
+			ref.refs = 0
+			w.imageRefs.Store(req.ImageURL, ref)
+			w.releases.Add(req.ImageURL)
 			return nil
 		}
 		if err := w.detachOCI(req.ImageURL); err != nil {
@@ -733,6 +746,26 @@ func (w *HttpWorker) UnmountOCI(req *OCIUmountRequest) error {
 
 	// Legacy fallback: no record found, use daemon lookup
 	return w.unmountOCILegacy(req)
+}
+
+// One worker drains last references. Keep the mount record until cleanup
+// so a restart can still reconcile a daemon waiting in the queue.
+func (w *HttpWorker) reapNydus() {
+	for {
+		image, shutdown := w.releases.Get()
+		if shutdown {
+			return
+		}
+		unlock, _ := w.imageOperations.Acquire(context.Background(), image)
+		if v, ok := w.imageRefs.Load(image); ok {
+			ref := v.(imageRef)
+			if ref.refs == 0 && ref.nydusURL != "" {
+				w.releaseNydus(image, ref.nydusURL)
+			}
+		}
+		unlock()
+		w.releases.Done(image)
+	}
 }
 
 // A fallback tag and an explicit suffixed tag can share one daemon.

@@ -290,3 +290,93 @@ func TestQuarantinedRunscPolicyUpdatesWaitForACLRecovery(t *testing.T) {
 	_, err = s.SetNetworkPolicy(context.Background(), &runtime.SetNetworkPolicyRequest{SandboxID: id})
 	require.Equal(t, codes.NotFound, status.Code(err), "after recovery the normal ACL manager path must resume")
 }
+
+func TestACLRecoveryUsesRuncHostVeth(t *testing.T) {
+	s := newTestService(t, map[string]svc.Handler{"runc": svc.NewFakeRuntimeHandler()})
+	defer s.sandboxManager.Stop()
+	const id = "runc-acl"
+	root := filepath.Join(s.config.RootDir, "containers", id)
+	require.NoError(t, os.MkdirAll(root, 0755))
+	endpoint := networkmanager.NetResource{
+		Interface: &net.Interface{Name: "pv.0a580114", Index: 20}, Ip: net.ParseIP("10.88.1.20"),
+		Lifecycle: networkmanager.InterfaceLifecycleEphemeral, EndpointType: networkmanager.EndpointTypeVeth,
+	}
+	data, err := json.Marshal(map[string]any{"linux": map[string]any{"cgroupsPath": ""}, "annotations": map[string]string{config.ResourceAnnotationKeyPrefix + config.ResourceNameInterface: endpoint.ToString()}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(root, config.SandboxSpecFile), data, 0600))
+	require.NoError(t, s.sandboxManager.StoreMetadata(id, &runtime.SandboxMetadata{ID: id, RuntimeHandler: config.RuntimeNameRunc}))
+	active, err := s.activeACLBindings()
+	require.NoError(t, err)
+	require.Equal(t, "hv.0a580114", active[id].HostVeth)
+	s.aclMgr = &networkacl.Manager{}
+	name := filepath.Join(root, "sandbox-files", "resolv.conf")
+	require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+	require.NoError(t, os.WriteFile(name, []byte("nameserver 10.88.1.1\n"), 0644))
+	s.config.DirectResolvConfPath = filepath.Join(root, "direct")
+	require.NoError(t, os.WriteFile(s.config.DirectResolvConfPath, []byte("nameserver 192.0.2.53\n"), 0644))
+	failed := errors.New("restore failed")
+	for _, restoreErr := range []error{failed, nil} {
+		err := s.restoreACLState(func(_ context.Context, bindings map[string]networkacl.Binding, _ map[string]bool) error {
+			require.Contains(t, bindings, id)
+			return restoreErr
+		}, []string{id})
+		require.ErrorIs(t, err, restoreErr)
+		data, err := os.ReadFile(name)
+		require.NoError(t, err)
+		want := "nameserver 10.88.1.1\n"
+		if restoreErr == nil {
+			want = "nameserver 192.0.2.53\n"
+		}
+		require.Equal(t, want, string(data))
+	}
+	require.NoError(t, s.restoreACLState(func(_ context.Context, bindings map[string]networkacl.Binding, _ map[string]bool) error {
+		require.NotContains(t, bindings, id)
+		return nil
+	}, nil))
+	endpoint.Interface.Name = "pv.0a580115"
+	_, err = networkBinding(id, &endpoint)
+	require.ErrorContains(t, err, "inconsistent veth")
+	active, retained, err := s.collectACLBindings(nil, false, true)
+	require.NoError(t, err)
+	require.Empty(t, active)
+	require.True(t, retained[id])
+}
+
+func TestRuncResolverConcurrentReaders(t *testing.T) {
+	s := &sandboxService{interfaceMgr: &networkmanager.InterfaceManager{BridgeIp: net.ParseIP("10.88.1.1")}}
+	s.config.RootDir = t.TempDir()
+	name := filepath.Join(s.config.RootDir, "containers", "reader", "sandbox-files", "resolv.conf")
+	require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+	direct := "nameserver 192.0.2.200"
+	managed := "nameserver 10.88.1.1"
+	s.config.ResolvConfPath = filepath.Join(s.config.RootDir, "direct")
+	for _, p := range []string{name, s.config.ResolvConfPath} {
+		require.NoError(t, os.WriteFile(p, []byte(direct+"\n"), 0644))
+	}
+	done := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-done:
+				result <- nil
+				return
+			default:
+			}
+			data, err := os.ReadFile(name)
+			if err != nil {
+				result <- err
+				return
+			}
+			if got := strings.TrimSpace(string(data)); got != direct && got != managed {
+				result <- errors.New("reader observed incomplete resolver: " + got)
+				return
+			}
+		}
+	}()
+	defer func() { close(done); require.NoError(t, <-result) }()
+	for i := 0; i < 500; i++ {
+		err := s.syncRuncResolver("reader", i%2 == 0, nil)
+		require.NoError(t, err)
+	}
+}

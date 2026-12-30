@@ -368,11 +368,12 @@ func TestListAvailableRuntimes(t *testing.T) {
 	assert.Equal(t, []*runtime.RuntimeInfo{
 		{
 			RuntimeClass:              "firecracker",
+			SupportsHostPathCreation:  true,
 			SupportsCheckpointRestore: true,
 			CheckpointHandoffPath:     firecrackerproto.CheckpointHandoffPath,
 			RestoreEnvPath:            firecrackerproto.RestoreEnvPath,
 		},
-		{RuntimeClass: "other"},
+		{RuntimeClass: "other", SupportsHostPathCreation: true},
 	}, resp.Runtimes)
 }
 
@@ -949,16 +950,21 @@ func TestDeleteTimeoutRetainsMetadataAndAllowsRetry(t *testing.T) {
 	go func() { _, err := s.Delete(context.Background(), &runtime.DeleteRequest{ID: id}); done <- err }()
 	select {
 	case err := <-done:
-		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	case <-time.After(time.Second):
 		close(handler.release)
 		t.Fatal("shared cleanup never completed after runtime timeout")
 	}
 	_, err := s.sandboxManager.Get(id)
-	assert.NoError(t, err, "failed deletion must preserve metadata/resources")
+	require.NoError(t, err, "failed deletion must preserve metadata/resources")
+
+	// Only the blocked attempt needs a short timeout. The retry includes host cleanup.
+	s.runtimeDeleteTimeout = 0
 	close(handler.release)
 	_, err = s.Delete(context.Background(), &runtime.DeleteRequest{ID: id})
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	_, err = s.sandboxManager.Get(id)
+	assert.ErrorIs(t, err, errord.ErrNotFound)
 	assert.Equal(t, int32(2), handler.calls.Load(), "retry must not join a permanently stuck singleflight")
 }
 
@@ -1058,19 +1064,36 @@ func TestShutdownCompletesAfterSuccessfulDelete(t *testing.T) {
 	assert.False(t, s.Ready())
 }
 
-func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
-	if os.Getenv("SANDBOXD_RUN_CGROUP_INTEGRATION") != "1" {
-		t.Skip("set SANDBOXD_RUN_CGROUP_INTEGRATION=1 in an isolated cgroup v2 test environment")
-	}
+func newTestCgroupRoot(t *testing.T) string {
+	t.Helper()
 	const mountpoint = "/sys/fs/cgroup"
 	controls, err := os.ReadFile(filepath.Join(mountpoint, "cgroup.subtree_control"))
 	require.NoError(t, err)
 	for _, controller := range []string{"cpu", "memory"} {
 		require.Contains(t, strings.Fields(string(controls)), controller, "fixture requires pre-delegated controllers")
 	}
-	rootName := fmt.Sprintf("/sandboxd-shutdown-test-%d-%x", os.Getpid(), time.Now().UnixNano())
+	rootName := fmt.Sprintf("/sandboxd-cgroup-test-%d-%x", os.Getpid(), time.Now().UnixNano())
 	rootPath := filepath.Join(mountpoint, rootName)
 	require.NoError(t, os.Mkdir(rootPath, 0755), "fixture root must be new")
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(rootPath)
+		assert.NoError(t, err)
+		for _, entry := range entries {
+			if entry.IsDir() {
+				assert.NoError(t, os.Remove(filepath.Join(rootPath, entry.Name())))
+			}
+		}
+		assert.NoError(t, os.Remove(rootPath))
+	})
+
+	return rootName
+}
+
+func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
+	if os.Getenv("SANDBOXD_RUN_CGROUP_INTEGRATION") != "1" {
+		t.Skip("set SANDBOXD_RUN_CGROUP_INTEGRATION=1 in an isolated cgroup v2 test environment")
+	}
+	rootName := newTestCgroupRoot(t)
 	var manager *cgroupmanager.CgroupManager
 	var child *exec.Cmd
 	defer func() {
@@ -1081,20 +1104,11 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 		if manager != nil {
 			assert.NoError(t, manager.ShutDown())
 		}
-		entries, err := os.ReadDir(rootPath)
-		assert.NoError(t, err)
-		for _, entry := range entries {
-			if entry.IsDir() {
-				assert.NoError(t, os.Remove(filepath.Join(rootPath, entry.Name())))
-			}
-		}
-		assert.NoError(t, os.Remove(rootPath))
 	}()
-
 	db := store.NewStoreImp(filepath.Join(t.TempDir(), "leases.db"))
 	cfg := config.ResourceConfig{CgroupRootName: rootName, CgroupCacheSize: 1}
 	started := time.Now()
-	manager, err = cgroupmanager.NewCgroupManager(db, cfg, 1)
+	manager, err := cgroupmanager.NewCgroupManager(db, cfg, 1)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		_, idle := manager.Status()
@@ -1102,7 +1116,7 @@ func TestShutdownRetainsLiveCgroupLeaseIntegration(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	lease, err := manager.Allocate()
 	require.NoError(t, err)
-	leasePath := filepath.Join(mountpoint, lease)
+	leasePath := filepath.Join("/sys/fs/cgroup", lease)
 	fd, err := os.Open(leasePath)
 	require.NoError(t, err)
 	child = exec.Command("sleep", "30")
@@ -1228,7 +1242,7 @@ func TestFailedXPUStartRetainsBundleForDeleteRetry(t *testing.T) {
 	require.NoError(t, os.WriteFile(spec, []byte(`{"linux":{},"annotations":{"sandbox.akernel.dev/xpu-allocation":"retained"}}`), 0600))
 
 	s.beginACLStart(id)
-	require.ErrorContains(t, s.rollbackXPUStart(id, metadata, sandbox.OccupiedResource{}), "runtime still live")
+	require.ErrorContains(t, s.rollbackXPUStart(id, metadata, sandbox.OccupiedResource{}, nil), "runtime still live")
 	require.FileExists(t, spec, "the persisted lease must survive an incomplete rollback")
 	_, err = s.sandboxManager.Get(id)
 	require.NoError(t, err, "normal deletion must be able to find the failed start")

@@ -66,7 +66,7 @@ func measureUpdate(t *testing.T, f *aclConformanceFixture, update func() error) 
 		case <-tick.C:
 			var active policyV3Value
 			require.NoError(t, f.manager.objects.Policies.Lookup(uint32(link.Index), &active))
-			if active.UpdateBarrier != 0 {
+			if active.UpdateBarrier == barrierAll {
 				blocked += time.Millisecond
 			}
 		}
@@ -181,6 +181,7 @@ func runIPTablesLoadedDNS(t *testing.T) {
 	require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0))
 	topo := newACLConformanceTopology(t)
 	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18081")
+	startACLHelperServer(t, topo.remoteNamespace, "tcp-server", ":18080")
 	resolver := t.TempDir() + "/resolv.conf"
 	require.NoError(t, os.WriteFile(resolver, []byte("nameserver 127.0.0.1\n"), 0600))
 	cfg := Config{Backend: aclBackendIPTables, BridgeName: topo.sandboxBridge, BridgeIP: topo.gatewayIP, ResolverPath: resolver, Store: store.NewMockStore()}
@@ -220,7 +221,12 @@ func runIPTablesLoadedDNS(t *testing.T) {
 
 func checkIPTablesDNSChanges(t *testing.T, f *aclConformanceFixture, query func(net.IP, uint32) error) {
 	peer := f.topology.remoteAliasIP
-	other := net.IPv4(192, 0, 2, 88).To4()
+	other := append(net.IP(nil), peer...)
+	other[3]++
+	runACLCommand(t, "ip", "-n", f.topology.remoteNamespace, "addr", "add", other.String()+"/32", "dev", "lo")
+	t.Cleanup(func() {
+		_ = runACLCommandError("ip", "-n", f.topology.remoteNamespace, "addr", "del", other.String()+"/32", "dev", "lo")
+	})
 	granted := func() bool {
 		f.manager.mu.RLock()
 		defer f.manager.mu.RUnlock()
@@ -236,18 +242,25 @@ func checkIPTablesDNSChanges(t *testing.T, f *aclConformanceFixture, query func(
 	t.Run("first", func(t *testing.T) {
 		probeLoadedTraffic(t, f, 120, renew)
 		require.True(t, granted())
+		f.assertTCP(t, peer, 18080, true)
 	})
-	t.Run("renew", func(t *testing.T) { probeLoadedTraffic(t, f, 120, renew) })
+	t.Run("renew", func(t *testing.T) {
+		probeLoadedTraffic(t, f, 120, renew)
+		f.assertTCP(t, peer, 18080, true)
+	})
 	t.Run("rotate", func(t *testing.T) {
 		f.assertUDP(t, peer, 18080, 4096, true)
 		probeLoadedTraffic(t, f, 120, func() error { return query(other, 60) })
 		require.False(t, granted())
+		f.assertTCP(t, other, 18080, true)
+		f.assertTCP(t, peer, 18080, false)
 	})
 	t.Run("shorten", func(t *testing.T) {
 		probeLoadedTraffic(t, f, 120, func() error { return query(other, 30) })
 	})
 	t.Run("expire", func(t *testing.T) {
 		require.NoError(t, query(peer, 1))
+		f.assertTCP(t, peer, 18080, true)
 		f.assertUDP(t, peer, 18080, 4096, true)
 		require.True(t, granted())
 		probeLoadedTraffic(t, f, 450, func() error {
@@ -260,6 +273,7 @@ func checkIPTablesDNSChanges(t *testing.T, f *aclConformanceFixture, query func(
 			}
 			return fmt.Errorf("expired grant still present")
 		})
+		f.assertTCP(t, peer, 18080, false)
 	})
 }
 
@@ -270,7 +284,21 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	defer upstream.Close()
 	startACLHelperServer(t, topo.remoteNamespace, "udp-server", topo.remoteAliasIP.String()+":18080")
 	rule := TrafficRule{Action: actionAllow, Directions: []uint8{directionEgress}, Protocol: unix.IPPROTO_TCP, PeerDomain: "api.test", PeerPortFirst: 18080, PeerPortLast: 18080, Proxy: selective}
-	f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny, Rules: []TrafficRule{rule}}})
+	traffic := &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny, Rules: []TrafficRule{rule}}
+	if f.manager.iptables != nil {
+		// Only the DNS grant can open TCP/18080. Keep unrelated probes
+		// and the pre-existing UDP flow explicitly allowed.
+		traffic.EgressDefaultAction = actionDeny
+		for _, allow := range []TrafficRule{
+			peerRule(actionAllow, directionEgress, unix.IPPROTO_TCP, topo.remoteIP, 18081, 0),
+			peerRule(actionAllow, directionEgress, unix.IPPROTO_ICMP, topo.remoteIP, 0, 0),
+			peerRule(actionAllow, directionEgress, unix.IPPROTO_UDP, topo.remoteAliasIP, 18080, 0),
+		} {
+			allow.PeerPrefix = 32
+			traffic.Rules = append(traffic.Rules, allow)
+		}
+	}
+	f.setPolicy(t, Policy{SchemaVersion: networkPolicySchemaV2, Traffic: traffic})
 	link, err := net.InterfaceByName(f.binding.HostVeth)
 	require.NoError(t, err)
 	index := uint32(link.Index)
@@ -322,7 +350,7 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	query := func(ip net.IP) error { return resolve(ip, 60) }
 	peer := topo.remoteAliasIP
 	renew := func() error { return query(peer) }
-	require.NoError(t, renew())
+	runLoadedTraffic(t, f, renew)
 	active := func() policyV3Value {
 		var v policyV3Value
 		require.NoError(t, f.manager.objects.Policies.Lookup(index, &v))
@@ -341,48 +369,18 @@ func checkLoadedDNS(t *testing.T, f *aclConformanceFixture, selective bool) {
 	for range 16 {
 		f.assertUDP(t, peer, 18080, 4096, true)
 	}
-	state := func() (int, int) {
-		var k connectionKey
-		var v connectionValue
-		it := f.manager.objects.Connections.Iterate()
-		count := 0
-		for it.Next(&k, &v) {
-			if k.IfIndex == index && k.PeerIP == key.PeerIP && k.Protocol == unix.IPPROTO_UDP {
-				count++
-			}
-		}
-		require.NoError(t, it.Err())
-		t.Logf("UDP entries for prior address: %d", count)
-		var fk fragmentKey
-		var fv fragmentValue
-		it = f.manager.objects.Fragments.Iterate()
-		fragments := 0
-		for it.Next(&fk, &fv) {
-			if fk.IfIndex == index && fk.DestinationIP == key.PeerIP && fk.Protocol == unix.IPPROTO_UDP {
-				fragments++
-			}
-		}
-		require.NoError(t, it.Err())
-		return count, fragments
-	}
-	conns, frags := state()
-	require.Positive(t, conns)
-	require.Positive(t, frags)
-	for _, ip := range []net.IP{peer, topo.remoteIP} {
-		err := query(ip)
-		active()
-		require.NoError(t, err)
-		if !ip.Equal(peer) {
-			conns, frags = 0, 0
-		}
-		gotConns, gotFrags := state()
-		require.Equal(t, conns, gotConns)
-		require.Equal(t, frags, gotFrags)
-		out, err := exec.Command("ip", "netns", "exec", topo.sandboxNamespace, "ping", "-n", "-c", "2", "-i", "0.05", "-W", "1", topo.remoteIP.String()).CombinedOutput()
-		require.NoError(t, err, "%s", out)
-		require.Contains(t, string(out), "2 received")
-		t.Logf("answer=%s barrier=0 UDP=%d fragments=%d ping=2/2", ip, gotConns, gotFrags)
-	}
+	var epoch, renewed uint64
+	require.NoError(t, f.manager.objects.PeerEpochs.Lookup(key, &epoch))
+	require.NoError(t, renew())
+	require.NoError(t, f.manager.objects.PeerEpochs.Lookup(key, &renewed))
+	require.Equal(t, epoch, renewed)
+
+	// Rotate between two addresses distinct from the live TCP and ICMP peer.
+	rotated := append(net.IP(nil), peer...)
+	rotated[3]++
+	runLoadedTraffic(t, f, func() error { return query(rotated) })
+	active()
+	require.ErrorIs(t, f.manager.objects.PeerEpochs.Lookup(key, &renewed), ebpf.ErrKeyNotExist)
 }
 
 func runLoadedTraffic(t *testing.T, f *aclConformanceFixture, update func() error) {
@@ -419,4 +417,24 @@ func probeLoadedTraffic(t *testing.T, f *aclConformanceFixture, samples int, upd
 	t.Logf("max TCP RTT=%v, ICMP: %s", worst, result.String())
 	assert.Contains(t, result.String(), strconv.Itoa(samples)+" received")
 	assert.Less(t, worst, 150*time.Millisecond)
+}
+
+func BenchmarkRetireGenerationWithPeerEpochs(b *testing.B) {
+	require.NoError(b, ensureBPFFS())
+	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1)}
+	require.NoError(b, m.loadBPF())
+	defer m.objects.close()
+	for _, n := range []int{0, 100_000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			for i := 1; i <= n; i++ {
+				key := domainPolicyKey{IfIndex: 42, Generation: 9, PeerIP: uint32(i)}
+				require.NoError(b, m.objects.PeerEpochs.Put(key, uint64(i)))
+			}
+			for b.Loop() {
+				if err := m.deleteDynamicStateLocked(99, 81, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

@@ -17,6 +17,7 @@ package networkacl
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -117,4 +118,70 @@ type countingIPTables struct {
 func (c *countingIPTables) ChainExists(table, chain string) (bool, error) {
 	c.checks++
 	return c.iptablesClient.ChainExists(table, chain)
+}
+
+func TestDeliveryRevalidationUsesOriginalRoleAndPath(t *testing.T) {
+	ip, peer := net.IPv4(10, 88, 0, 2), net.IPv4(192, 0, 2, 3)
+	flow := &netlink.ConntrackFlow{Mark: aclConnectionMark | aclConnectionSourceBit}
+	flow.Forward.Protocol = 6
+	flow.Forward.SrcIP, flow.Forward.DstIP = ip, peer
+	flow.Forward.SrcPort, flow.Forward.DstPort = 31000, 443
+	target := TrafficRule{
+		Directions: []uint8{directionEgress}, Protocol: 6, Action: actionAllow, Priority: 1,
+		PeerDomain: "api.test", PeerPortFirst: 443, PeerPortLast: 443, Proxy: true,
+	}
+	direct := TrafficRule{
+		Directions: []uint8{directionEgress}, Action: actionAllow, Priority: 200,
+		PeerIP: [4]byte{192, 0, 2, 0}, PeerPrefix: 24,
+	}
+	f := deliveryConntrackFilter{
+		endpointConntrackFilter: endpointConntrackFilter{ip: ip},
+		selective:               true,
+		tcpUpdate:               tcpUpdate{next: &TrafficPolicy{DefaultAction: actionDeny, Rules: []TrafficRule{target, direct}}},
+	}
+	require.False(t, f.MatchConntrackFlow(flow), "CIDR still allows DIRECT")
+	f.restoring = true
+	require.True(t, f.MatchConntrackFlow(flow), "retire application tuples on restart")
+	f.trusted = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.3:443")}
+	require.False(t, f.MatchConntrackFlow(flow), "revalidate a trusted control stream")
+	f.next.Rules = nil
+	require.True(t, f.MatchConntrackFlow(flow), "trust cannot override the ACL")
+	f.next.Rules = []TrafficRule{target, direct}
+	f.restoring = false
+	f.grants = map[int]map[string]int64{0: {peer.String(): time.Now().Add(time.Minute).UnixNano()}}
+	require.True(t, f.MatchConntrackFlow(flow), "DIRECT cannot migrate to PROXY")
+	flow.Mark |= proxyBit
+	require.False(t, f.MatchConntrackFlow(flow), "shared endpoint keeps the proxy path")
+	deny := direct
+	deny.Action = actionDeny
+	f.next.Rules = append(f.next.Rules, deny)
+	require.True(t, f.MatchConntrackFlow(flow), "explicit DENY wins the tie")
+
+	// For inbound DNAT the peer is the reply destination and the sandbox
+	// receives traffic at the translated port, not the published host port.
+	flow.Forward.SrcIP, flow.Forward.DstIP = peer, net.IPv4(192, 0, 2, 1)
+	flow.Reverse.SrcIP, flow.Reverse.DstIP = ip, peer
+	flow.Reverse.SrcPort, flow.Reverse.DstPort = 8443, 31000
+	direct.Directions = []uint8{directionIngress}
+	direct.Protocol = 6
+	direct.SandboxPortFirst, direct.SandboxPortLast = 8443, 8443
+	f.next.Rules = []TrafficRule{target, direct}
+	require.True(t, f.MatchConntrackFlow(flow), "source cannot lend its ACL role")
+	flow.Mark = aclConnectionMark | aclConnectionDestinationBit
+	require.False(t, f.MatchConntrackFlow(flow))
+	flow.Reverse.SrcPort++
+	require.True(t, f.MatchConntrackFlow(flow))
+}
+
+func TestDNSCleanupPreservesOnlySelectiveTCP(t *testing.T) {
+	ip, peer := net.IPv4(10, 88, 0, 2), net.IPv4(192, 0, 2, 4)
+	f := domainPeerConntrackFilter{sandboxIP: ip, peers: map[string]struct{}{peer.String(): {}}}
+	flow := &netlink.ConntrackFlow{}
+	flow.Forward.SrcIP, flow.Forward.DstIP = ip, peer
+	flow.Forward.Protocol = 6
+	require.True(t, f.MatchConntrackFlow(flow))
+	f.keepTCP = true
+	require.False(t, f.MatchConntrackFlow(flow))
+	flow.Forward.Protocol = 17
+	require.True(t, f.MatchConntrackFlow(flow))
 }

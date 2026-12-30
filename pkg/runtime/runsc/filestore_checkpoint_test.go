@@ -113,19 +113,20 @@ func TestFilestoreRestoreRejectsPartialAndSymlinkedArtifacts(t *testing.T) {
 	}
 }
 
-func TestReflinkCheckpointRequiresManifest(t *testing.T) {
+func TestFilestoreSidecarRequiresManifest(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "runsc")
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	c := NewClientWithOptions(binary, dir, Options{ReflinkFilestores: true})
+	c := NewClientWithOptions(binary, dir, Options{})
+	markManagedFilestores(t, c)
 	if err := c.Checkpoint(context.Background(), "source", dir, false, true); err == nil || !strings.Contains(err.Error(), "manifest") {
 		t.Fatalf("checkpoint error = %v", err)
 	}
 }
 
-func TestReflinkCheckpointArguments(t *testing.T) {
+func TestFilestoreSidecarArguments(t *testing.T) {
 	root := t.TempDir()
 	binary, argsPath := filepath.Join(root, "runsc"), filepath.Join(root, "args")
 	t.Setenv("RUNSC_TEST_ARGS", argsPath)
@@ -145,7 +146,8 @@ done
 		t.Fatal(err)
 	}
 	checkpoint := filepath.Join(root, "checkpoint")
-	c := NewClientWithOptions(binary, root, Options{ReflinkFilestores: true})
+	c := NewClientWithOptions(binary, root, Options{})
+	markManagedFilestores(t, c)
 	if err := c.Checkpoint(context.Background(), "source", checkpoint, false, true); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +170,7 @@ func TestCreateAdoptsOnlyForRestore(t *testing.T) {
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RUNSC_TEST_ARGS\"\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	c := NewClientWithOptions(binary, root, Options{FilestoreDir: root, ReflinkFilestores: true})
+	c := NewClientWithOptions(binary, root, Options{FilestoreDir: root})
 	for _, adopt := range []string{filepath.Join(root, "saved", "filestores"), ""} {
 		if err := c.Create(context.Background(), StartArgs{ID: "target", BundleDir: root, FilestoreAdoptDir: adopt}); err != nil {
 			t.Fatal(err)
@@ -179,15 +181,18 @@ func TestCreateAdoptsOnlyForRestore(t *testing.T) {
 		}
 		args := strings.Split(strings.TrimSpace(string(data)), "\n")
 		parent := slices.Index(args, "--filestore-parent-mountns=true")
-		if parent < 0 || parent >= slices.Index(args, "create") {
+		if adopt != "" && (parent < 0 || parent >= slices.Index(args, "create")) {
 			t.Fatalf("source and checkpoint must use the launcher mount: %q", args)
 		}
-		clone := slices.Index(args, "--filestore-clone-on-adopt=true")
+		if slices.Contains(args, "--filestore-clone-on-adopt=true") {
+			t.Fatal("retired adoption flag passed to runsc")
+		}
+		index := slices.Index(args, "--filestore-adopt-dir="+adopt)
 		if adopt == "" {
-			if clone >= 0 {
+			if index >= 0 || parent >= 0 {
 				t.Fatal("adoption leaked into a fresh sandbox")
 			}
-		} else if clone < 0 || clone >= slices.Index(args, "create") || !slices.Contains(args, "--filestore-adopt-dir="+adopt) {
+		} else if index < 0 || index >= slices.Index(args, "create") {
 			t.Fatalf("adoption must precede create: %q", args)
 		}
 	}
@@ -226,19 +231,21 @@ func TestHandlerRestoresFilestoresInFullMode(t *testing.T) {
 	}
 }
 
-func TestHandlerValidatesReflinkMode(t *testing.T) {
-	cfg := config.Config{RootDir: filepath.Join(t.TempDir(), "root")}
-	cfg.RuntimeConfig.FilestoreDir = t.TempDir()
-	cfg.RuntimeConfig.Runsc.CheckpointMode = "reflink"
-	h, err := NewHandler(cfg, "runsc", nil)
-	if err != nil {
+func markManagedFilestores(t *testing.T, c *Client) {
+	t.Helper()
+	data := []byte(`{"spec":{"annotations":{"` + filestoreCheckpointAnnotation + `":"` + filestoreCheckpointFormat + `"}}}`)
+	if err := os.WriteFile(c.stateFilePath("source"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !h.runsc.(*Client).Options.ReflinkFilestores {
-		t.Fatal("reflink mode was not propagated")
-	}
-	cfg.RuntimeConfig.Runsc.CheckpointMode = "incremental"
-	if _, err := NewHandler(cfg, "runsc", nil); err == nil {
-		t.Fatal("accepted unsupported runsc mode")
+}
+
+func TestHandlerRejectsRetiredModes(t *testing.T) {
+	cfg := config.Config{RootDir: filepath.Join(t.TempDir(), "root")}
+	cfg.RuntimeConfig.FilestoreDir = t.TempDir()
+	for _, mode := range []string{"reflink", "auto"} {
+		cfg.RuntimeConfig.Runsc.CheckpointMode = mode
+		if _, err := NewHandler(cfg, "runsc", nil); err == nil || !strings.Contains(err.Error(), "full or incremental") {
+			t.Fatalf("mode %q: %v", mode, err)
+		}
 	}
 }

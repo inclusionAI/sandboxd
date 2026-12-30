@@ -637,6 +637,52 @@ func TestAllocatePersistsPooledLeaseBeforeHandoff(t *testing.T) {
 	assert.True(t, f.manager.usingInterfaces.Has(lease))
 }
 
+func TestRetireTAPBeforeRestore(t *testing.T) {
+	db := &flakyRawStore{MockStore: store.NewMockStore()}
+	m := newTapRecoveryFixture(t, convergedTap(t, 13)).manager
+	m.db = db
+	legacy := activeLeaseWithIfindex(t, 13)
+	// A lease from before allocation IDs is still usable by its owner.
+	m.usingInterfaces.Set(legacy, struct{}{})
+	require.NoError(t, m.store())
+	require.NoError(t, RetireTAPBeforeRestore(db, legacy))
+	ids, err := loadInterfaceIDs(db)
+	require.NoError(t, err)
+	require.Equal(t, []string{legacy}, ids)
+	require.NoError(t, m.Release(legacy))
+
+	first, err := m.Allocate()
+	require.NoError(t, err)
+	require.NoError(t, m.Release(first))
+	second, err := m.Allocate()
+	require.NoError(t, err)
+	require.NotEqual(t, first, second, "reusing the same TAP needs a distinct lease")
+
+	// Model the durable set at startup. An old annotation cannot reclaim
+	// a new allocation. A failed write must leave recovery retryable.
+	other := (&NetResource{
+		Interface:    &net.Interface{Name: "veth-peer"},
+		Ip:           net.ParseIP("10.88.0.8"),
+		EndpointType: EndpointTypeVeth,
+		Lifecycle:    InterfaceLifecycleEphemeral,
+	}).ToString()
+	require.NoError(t, storeInterfaceIDs(db, []string{second, other}))
+	db.rawErr = errors.New("store unavailable")
+	require.NoError(t, RetireTAPBeforeRestore(db, first))
+	require.NoError(t, RetireTAPBeforeRestore(db, other))
+	require.ErrorIs(t, RetireTAPBeforeRestore(db, second), db.rawErr)
+	ids, err = loadInterfaceIDs(db)
+	require.NoError(t, err)
+	require.Equal(t, []string{second, other}, ids)
+
+	db.rawErr = nil
+	require.NoError(t, RetireTAPBeforeRestore(db, second))
+	require.NoError(t, RetireTAPBeforeRestore(db, second))
+	ids, err = loadInterfaceIDs(db)
+	require.NoError(t, err)
+	require.Equal(t, []string{other}, ids)
+}
+
 // TestAllocateFailsClosedWhenLeaseCannotBeDurable is the failure half of the
 // boundary: a StoreRaw failure must prevent allocation from succeeding. No
 // lease is returned, and the TAP is rolled back to a proven-safe idle state

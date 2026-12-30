@@ -160,3 +160,26 @@ func TestStartupRecoveryTimeoutUsesOnePollLane(t *testing.T) {
 	m.collectRuntimeStates(time.Second)
 	require.EqualValues(t, 2, handler.calls.Load(), "completed startup recovery must not repeatedly delete")
 }
+
+type pendingOrphanHandler struct {
+	orphanRecoveryHandler
+}
+
+func (*pendingOrphanHandler) CheckpointPending(string) (bool, error) { return true, nil }
+
+func TestStartupRetainsStoppedPendingOrphan(t *testing.T) {
+	const id = "sbox-pending-orphan"
+	root := t.TempDir()
+	for range 2 {
+		h := &pendingOrphanHandler{}
+		h.states = []*svc.State{{ID: id, Status: svc.SandboxStatusExited, InitProcessPid: -1}}
+		handlers := cmap.New[svc.Handler]()
+		handlers.Set(config.RuntimeNameRunsc, h)
+		m, err := NewManager(root, handlers, make(chan bool), nil, 10)
+		require.NoError(t, err)
+		require.Empty(t, h.deleted)
+		_, err = m.ReserveID(id)
+		require.Error(t, err)
+		m.Stop()
+	}
+}

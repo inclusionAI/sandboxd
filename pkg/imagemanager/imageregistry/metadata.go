@@ -3,6 +3,7 @@ package imageregistry
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	registrytransport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 const MaxMetadataBytes = 16 << 20
@@ -19,15 +21,15 @@ const MaxMetadataBytes = 16 << 20
 // credential/keychain and standard Registry challenge protocol as image pulls.
 // Runtime adapters never receive passwords or implement Bearer token exchange.
 func (c *Client) Metadata(ctx context.Context, reference, kind string, insecure bool) ([]byte, string, error) {
+	if kind != "manifests" && kind != "blobs" {
+		return nil, "", fmt.Errorf("invalid Registry metadata kind")
+	}
 	return c.metadata(ctx, reference, kind, insecure, "")
 }
 
 func (c *Client) metadata(ctx context.Context, reference, kind string, insecure bool, proxy string) ([]byte, string, error) {
 	if c == nil {
 		return nil, "", fmt.Errorf("Registry metadata client is unavailable")
-	}
-	if kind != "manifests" && kind != "blobs" {
-		return nil, "", fmt.Errorf("invalid Registry metadata kind")
 	}
 	opts := []name.Option{}
 	policyScheme, configured := c.RegistryScheme(reference)
@@ -85,7 +87,11 @@ func (c *Client) metadata(ctx context.Context, reference, kind string, insecure 
 	if err != nil {
 		return nil, "", err
 	}
-	request.Header.Set("Accept", "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/octet-stream")
+	if kind == "referrers" {
+		request.Header.Set("Accept", v1.MediaTypeImageIndex)
+	} else {
+		request.Header.Set("Accept", "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/octet-stream")
+	}
 	response, err := (&http.Client{Transport: transport}).Do(request)
 	if err != nil {
 		return nil, "", err
@@ -98,10 +104,37 @@ func (c *Client) metadata(ctx context.Context, reference, kind string, insecure 
 	if err != nil {
 		return nil, "", err
 	}
-	if len(payload) > MaxMetadataBytes || fmt.Sprintf("sha256:%x", sha256.Sum256(payload)) != ref.DigestStr() {
+	if kind == "referrers" {
+		// The URL digest belongs to the subject, not to this mutable index.
+		// A partial listing cannot prove absence or uniqueness.
+		if len(payload) > MaxMetadataBytes || len(response.Header.Values("Link")) > 0 || response.Header.Get("OCI-Filters-Applied") != "" {
+			return nil, "", fmt.Errorf("oversized or paginated referrers index")
+		}
+	} else if len(payload) > MaxMetadataBytes || fmt.Sprintf("sha256:%x", sha256.Sum256(payload)) != ref.DigestStr() {
 		return nil, "", fmt.Errorf("Registry metadata size or digest mismatch")
 	}
 	return payload, strings.Split(response.Header.Get("Content-Type"), ";")[0], nil
+}
+
+// Referrers requires a native, complete OCI 1.1 response. A missing
+// fallback tag or an unsupported endpoint is not evidence of a miss.
+func (c *Client) Referrers(ctx context.Context, source name.Digest) ([]v1.Descriptor, error) {
+	data, media, err := c.metadata(ctx, source.Name(), "referrers", false, "")
+	if err != nil {
+		return nil, err
+	}
+	// Some registries encode an empty descriptor list as null. Distinguish
+	// that explicit answer from a missing manifests property.
+	var index struct {
+		SchemaVersion int             `json:"schemaVersion"`
+		MediaType     string          `json:"mediaType"`
+		Manifests     json.RawMessage `json:"manifests"`
+	}
+	var refs []v1.Descriptor
+	if media != v1.MediaTypeImageIndex || json.Unmarshal(data, &index) != nil || index.SchemaVersion != 2 || index.MediaType != v1.MediaTypeImageIndex || json.Unmarshal(index.Manifests, &refs) != nil {
+		return nil, fmt.Errorf("invalid referrers index for %s", source.Name())
+	}
+	return refs, nil
 }
 
 // ConfigBlob uses the same proxy-first policy as node image pulls.

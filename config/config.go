@@ -19,6 +19,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -47,7 +48,18 @@ type Config struct {
 	StoreDir string `json:"stateDir" toml:"storeDir"`
 }
 
+// HostPathRoot permits recursive directory creation on one exact worker mount.
+type HostPathRoot struct {
+	Path   string `toml:"path" json:"path"`
+	Source string `toml:"source" json:"source"`
+	FSType string `toml:"fs_type" json:"fsType"`
+	// FSRoot is the bind source within the filesystem. Empty means "/".
+	FSRoot string `toml:"fs_root" json:"fsRoot"`
+}
+
 type PluginConfig struct {
+	HostPathRoots []HostPathRoot `toml:"host_path_roots" json:"hostPathRoots,omitempty"`
+
 	NetworkConfig `toml:"network" json:"network"`
 
 	RuntimeConfig `toml:"runtime" json:"runtime"`
@@ -58,13 +70,15 @@ type PluginConfig struct {
 
 	XPUConfig `toml:"xpu" json:"xpu"`
 
-	DinD                 *DinDConfig `toml:"dind" json:"dind,omitempty"`
-	ImageManagerConfig   `toml:"image" json:"image"`
-	ManagedRuntimeConfig `toml:"managed_runtime" json:"managedRuntime"`
+	DinD               *DinDConfig `toml:"dind" json:"dind,omitempty"`
+	ImageManagerConfig `toml:"image" json:"image"`
 }
 
 // DinDConfig grants image access without selecting a sandbox rootfs.
 type DinDConfig struct {
+	Root string `toml:"root" json:"root,omitempty"`
+	// ToolsDir, when set, is a deployment-owned directory mounted read-only at /__dind.
+	ToolsDir                string        `toml:"tools_dir" json:"toolsDir,omitempty"`
 	AllowedTenants          []string      `toml:"allowed_tenants" json:"allowedTenants"`
 	Registry                string        `toml:"registry" json:"registry"`
 	RegistryInsecure        bool          `toml:"registry_insecure" json:"registryInsecure"`
@@ -72,43 +86,39 @@ type DinDConfig struct {
 	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError"`
 }
 
-// ManagedRuntimeConfig is deployment-owned. Guests select a profile name only.
-type ManagedRuntimeConfig struct {
-	ManagedRuntimeRoot     string                           `toml:"root" json:"root"`
-	ManagedRuntimeProfiles map[string]ManagedRuntimeProfile `toml:"profiles" json:"profiles"`
+// DinDStateRoot remains available to recovery when new pulls are disabled.
+func (c *Config) DinDStateRoot() string {
+	if c.DinD != nil && c.DinD.Root != "" {
+		return c.DinD.Root
+	}
+	if c.RootDir == "" {
+		return ""
+	}
+	return filepath.Join(c.RootDir, "dind")
 }
 
-type ManagedRuntimeProfile struct {
-	DinD             bool   `toml:"dind" json:"dind,omitempty"`
-	Image            string `toml:"image" json:"image"`
-	BootstrapRoot    string `toml:"bootstrap_root" json:"bootstrapRoot"`
-	Registry         string `toml:"registry" json:"registry"`
-	RepositoryPrefix string `toml:"repository_prefix" json:"repositoryPrefix"`
-	RegistryAuthFile string `toml:"registry_auth_file" json:"registryAuthFile"`
-	// SourceRegistryAuthFiles maps exact source Registry authorities to dedicated pull credential files.
-	SourceRegistryAuthFiles map[string]string `toml:"source_registry_auth_files" json:"sourceRegistryAuthFiles,omitempty"`
-	RegistryInsecure        bool              `toml:"registry_insecure" json:"registryInsecure"`
-	BuildkitEndpoint        string            `toml:"buildkit_endpoint" json:"buildkitEndpoint"`
-	ProviderURL             string            `toml:"provider_url" json:"providerURL"`
-	AllowedTenants          []string          `toml:"allowed_tenants" json:"allowedTenants"`
-	WritableMB              int               `toml:"writable_mb" json:"writableMB"`
-	MinimumRootMB           int               `toml:"minimum_root_mb" json:"minimumRootMB"`
-	// PullTimeout applies separately to DinD metadata and snapshot requests.
-	PullTimeout             time.Duration `toml:"pull_timeout" default:"10m" json:"pullTimeout,omitempty"`
-	OCIFallbackOnNydusError bool          `toml:"oci_fallback_on_nydus_error" json:"ociFallbackOnNydusError,omitempty"`
+// GuestPullsEnabled controls new guest access independently of collection recovery.
+func (d *DinDConfig) GuestPullsEnabled() bool {
+	if d == nil {
+		return false
+	}
+	for _, tenant := range d.AllowedTenants {
+		if tenant != "" {
+			return true
+		}
+	}
+	return false
 }
 
-// MinimumStorageMB includes the private image upper and a usable root layer.
-// Operators advertise this same floor to the scheduler through node labels.
-func (p ManagedRuntimeProfile) MinimumStorageMB() (uint64, error) {
-	root := p.MinimumRootMB
-	if root == 0 {
-		root = 4096
+func (d *DinDConfig) RegistrySchemes() map[string]string {
+	if d == nil || d.Registry == "" {
+		return nil
 	}
-	if p.WritableMB < 1 || root < 1 || uint64(root) > math.MaxUint64/(1<<20) || uint64(p.WritableMB) > math.MaxUint64/(1<<20)-uint64(root) {
-		return 0, fmt.Errorf("invalid managed runtime storage geometry")
+	scheme := "https"
+	if d.RegistryInsecure {
+		scheme = "http"
 	}
-	return uint64(p.WritableMB) + uint64(root), nil
+	return map[string]string{d.Registry: scheme}
 }
 
 // XPUConfig contains optional vendor accelerator providers.
@@ -129,8 +139,8 @@ type ImageManagerConfig struct {
 
 	// OCIZeroRefTTL controls time-based GC of unreferenced OCI layers and lowerdirs.
 	// Empty uses 30m; zero disables TTL GC without disabling disk-pressure GC.
-	OCIZeroRefTTL     string `toml:"oci_zero_ref_ttl" json:"ociZeroRefTTL"`
-	ManagementSocket  string `toml:"management_socket" json:"managementSocket"`
+	OCIZeroRefTTL string `toml:"oci_zero_ref_ttl" json:"ociZeroRefTTL"`
+
 	ChunkDBSize       string `toml:"chunk_db_size" json:"chunkDbSize"`
 	ImageManagerRoot  string `toml:"root" json:"root"`
 	DistillFsBin      string `toml:"distill_fs_bin" json:"distillFsBin"`
@@ -227,6 +237,12 @@ type RuntimeConfig struct {
 
 // RunscConfig contains options passed to the gVisor runsc adapter.
 type RunscConfig struct {
+	// Dual views require an external owner of immutable execution inputs.
+	CheckpointRWRoot string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
+	CheckpointRORoot string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
+	LazyDemandOnly   bool   `toml:"lazy_demand_only" json:"lazyDemandOnly"`
+	RestoreMapUnit   uint64 `toml:"restore_map_unit" json:"restoreMapUnit"`
+
 	// RestoreConcurrency bounds simultaneous restore Start RPCs, including
 	// filesystem preparation. Omitted or zero disables throttling; valid
 	// positive values are 1..1024.
@@ -236,9 +252,8 @@ type RunscConfig struct {
 	// ExtraArgs supplies operator-owned runsc flags. Nil preserves --net-raw;
 	// an explicitly empty list disables that default.
 	ExtraArgs []string `toml:"extra_args" json:"extraArgs"`
-	// CheckpointMode selects full page serialization (the default) or reflink
-	// snapshots of writable filestores. Reflink requires a matching runsc bundle
-	// and a shared reflink-capable filesystem for live and saved filestores.
+	// CheckpointMode selects full page serialization (default) or automatic
+	// tracking and publication by runsc ("incremental").
 	CheckpointMode string `toml:"checkpoint_mode" json:"checkpointMode"`
 	// CheckpointDirectIO uses direct I/O for uncompressed checkpoint pages.
 	CheckpointDirectIO bool `toml:"checkpoint_direct_io" json:"checkpointDirectIO"`
@@ -395,16 +410,32 @@ func NormalizeRunscPlatform(value string) (string, error) {
 	}
 }
 
+// Node checkpoint policies. Each runtime chooses its own capture algorithm.
+const (
+	CheckpointModeFull        = "full"
+	CheckpointModeIncremental = "incremental"
+)
+
 // NormalizeRunscCheckpointMode validates the node-owned checkpoint policy.
 func NormalizeRunscCheckpointMode(value string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "full":
-		return "full", nil
-	case "reflink":
-		return "reflink", nil
+	case "", CheckpointModeFull:
+		return CheckpointModeFull, nil
+	case CheckpointModeIncremental:
+		return CheckpointModeIncremental, nil
 	default:
-		return "", fmt.Errorf("runsc checkpoint_mode must be full or reflink, got %q", value)
+		return "", fmt.Errorf("runsc checkpoint_mode must be full or incremental, got %q", value)
 	}
+}
+
+// RunscNVProxyBinary returns the runsc binary eligible for GPU discovery.
+// Incremental dirty tracking cannot observe device DMA, even before the
+// first checkpoint. Leave runc discovery independent on mixed nodes.
+func (c *RuntimeConfig) RunscNVProxyBinary() string {
+	if mode, err := NormalizeRunscCheckpointMode(c.Runsc.CheckpointMode); err != nil || mode != CheckpointModeFull {
+		return ""
+	}
+	return c.RuntimeBinary[RuntimeNameRunsc]
 }
 
 // NormalizeCPULimitMode validates the configured CPU control mode. An empty
@@ -456,6 +487,9 @@ type NetworkConfig struct {
 	// proxy. It is disabled by default so existing nodes keep their current
 	// networking and resolver behavior.
 	EnableNetworkACL bool `toml:"enable_network_acl" json:"enableNetworkACL"`
+	// BridgeControlPort restricts runtime control and delivery to the bridge IPv4.
+	BridgeControlPort uint16 `toml:"bridge_control_port" json:"bridgeControlPort"`
+
 	// SelectiveEgressPort opts in to IPv4 TCP TPROXY on the sandbox bridge.
 	// Zero disables node steering. The listener must be owned by trusted Egress.
 	SelectiveEgressPort uint16 `toml:"selective_egress_port" json:"selectiveEgressPort"`

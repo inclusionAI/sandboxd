@@ -37,6 +37,18 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestRestoreObserverEnv(t *testing.T) {
+	cmd := exec.Command("/bin/true")
+	cmd.Env = []string{"XGOMAXPROCS=8", "PATH=/bin"}
+	require.Equal(t, []string{"XGOMAXPROCS=8", "PATH=/bin", "GOMAXPROCS=1"}, restoreObserverEnv(cmd))
+	require.Equal(t, []string{"XGOMAXPROCS=8", "PATH=/bin"}, cmd.Env)
+	cmd.Env = append(cmd.Env, "GOMAXPROCS=4")
+	require.Equal(t, cmd.Env, restoreObserverEnv(cmd))
+	t.Setenv("GOMAXPROCS", "3")
+	cmd.Env = nil
+	require.Contains(t, restoreObserverEnv(cmd), "GOMAXPROCS=3")
+}
+
 func TestObserveRestoreCreate(t *testing.T) {
 	bundle := t.TempDir()
 	state := filepath.Join(bundle, "native.state")

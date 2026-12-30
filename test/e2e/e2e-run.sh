@@ -479,7 +479,7 @@ EOF
     if [ -n "${RUNSC_CHECKPOINT_MODE:-}" ]; then
         e2e_runsc_checkpoint_mode_cfg="$(printf 'checkpoint_mode = "%s"' "${RUNSC_CHECKPOINT_MODE:-}")"
     fi
-    if [ "${RUNSC_CHECKPOINT_MODE:-}" = "reflink" ]; then
+    if [ "${RUNSC_CHECKPOINT_MODE:-}" = "incremental" ]; then
         # Keep live and saved filestores on the same host XFS fixture;
         # the ordinary bounded ext4 filestore is a different filesystem.
         filestore_size_cfg='filestore_dir_size = ""'
@@ -839,13 +839,17 @@ run_network_acl_checks() {
     local runtime_name="$1"
     local log_slug="$2"
 
-    log "testing ${runtime_name} TAP network ACL updates"
+    log "testing ${runtime_name} network ACL updates"
     set_network_policy "${SANDBOX_ID}" deny-all
-    if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -t 1 -qO- \
+    if sbox_cmd exec "${SANDBOX_ID}" /bin/wget -T 2 -O- \
         "http://${GATEWAY_IP}:${HTTP_PORT}/health.txt" \
         >"/tmp/${log_slug}-acl-deny.log" 2>&1; then
         cat "/tmp/${log_slug}-acl-deny.log" >&2
         fail "${runtime_name} deny-all policy allowed gateway HTTP"
+    fi
+    if ! grep -Eiq 'wget: .*timed out' "/tmp/${log_slug}-acl-deny.log"; then
+        cat "/tmp/${log_slug}-acl-deny.log" >&2
+        fail "${runtime_name} expected wget timeout under deny-all"
     fi
 
     set_network_policy "${SANDBOX_ID}" allow-http \
@@ -983,6 +987,10 @@ run_checkpoint_restore_check() {
     local runtime="$1"
     local rootfs="$2"
     local suffix="${runtime}"
+    local compress=true
+    if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+        compress=false
+    fi
     local storage_mb=64
     if [ "${runtime}" = "runsc" ]; then
         suffix="${runtime}-${RUNSC_PLATFORM}"
@@ -1000,6 +1008,12 @@ run_checkpoint_restore_check() {
 	memory_mb="$(checkpoint_memory_mb "${runtime}" "${RUNSC_PLATFORM}")"
 	local extra_config_args=()
 	local checkpoint_mount_args=()
+	if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+		extra_config_args=(
+			--extra-config
+			'{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":16}]}'
+		)
+	fi
 	if [ "${runtime}" = "firecracker" ] || [ "${runtime}" = "firecracker-pvm" ]; then
 		extra_config_args=(
 			--extra-config
@@ -1083,6 +1097,10 @@ run_checkpoint_restore_check() {
         checkpoint_dir="${checkpoint_root}/${checkpoint_index}"
         sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c \
             "printf '%s\\n' '${checkpoint_index}' > /var/checkpoint-generation"
+        if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+            sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c \
+                "echo '${checkpoint_index}' > /var/lib/akernel-image-snapshots/generation"
+        fi
         restore_floor="${before}"
         log "checkpointing ${suffix} source ${checkpoint_index}/${checkpoint_count}"
         checkpoint-restore \
@@ -1092,17 +1110,19 @@ run_checkpoint_restore_check() {
             --request-file "${request_file}" \
             --checkpoint-dir "${checkpoint_dir}" \
             --checkpoint-timeout-seconds 180 \
-            --compress=true \
+            --compress="${compress}" \
             --leave-running=true
         # Accept both the legacy v1 single-file archive and the v2 directory
         # layout (manifest.json + vmstate + memory + overlay.ext4).
-        if [ ! -s "${checkpoint_dir}/checkpoint.img" ] &&
+        if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+            jq -e '.version == 2 and (.generation | length > 0) and
+                   ([.filestores[].file] == ["filestore-0", "filestore-1"]) and
+                   ([.filestores[].resource_path] == ["/", "/var/lib/akernel-image-snapshots"])' \
+                "${checkpoint_dir}/runsc/manifest.json" >/dev/null ||
+                fail "${suffix} invalid automatic checkpoint"
+        elif [ ! -s "${checkpoint_dir}/checkpoint.img" ] &&
             [ ! -s "${checkpoint_dir}/manifest.json" ]; then
             fail "${suffix} checkpoint ${checkpoint_index} artifact is missing or empty"
-        fi
-        if [ "${runtime}" = "runsc" ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = "reflink" ]; then
-            jq -e '.filestores | length > 0' "${checkpoint_dir}/filestores/filestores.json" >/dev/null ||
-                fail "${suffix} checkpoint lacks filestore artifacts"
         fi
         if { [ "${runtime}" = "firecracker" ] || [ "${runtime}" = "firecracker-pvm" ]; } &&
             [ -s "${checkpoint_dir}/manifest.json" ]; then
@@ -1206,6 +1226,10 @@ run_checkpoint_restore_check() {
         /bin/cat /var/checkpoint-generation)"
     assert_eq "${restored_generation}" "${checkpoint_count}" \
         "${suffix} restored the final checkpoint"
+    if [ "${runtime}" = runsc ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = incremental ]; then
+        assert_eq "$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /var/lib/akernel-image-snapshots/generation)" \
+            "${checkpoint_count}" "${suffix} restored managed mount generation"
+    fi
     if ! sbox_cmd exec "${SANDBOX_ID}" \
         /bin/sh -c 'test ! -e /var/checkpoint-restarted'; then
         fail "${suffix} restore re-executed the sandbox entrypoint"
@@ -1246,8 +1270,8 @@ run_checkpoint_restore_check() {
         run_firecracker_post_restore_chain \
             "${suffix}" "${checkpoint_root}" "${advanced}" "${request_file}"
     fi
-    if [ "${runtime}" = "runsc" ] && [ "${RUNSC_CHECKPOINT_MODE:-}" = "reflink" ]; then
-        run_runsc_filestore_clone_check "${checkpoint_dir}" "${request_file}"
+    if [ "${runtime}" = "runsc" ] && [ -n "${RUNSC_CHECKPOINT_MODE:-}" ]; then
+        run_runsc_clone_check "${checkpoint_dir}" "${request_file}"
     fi
 
     if [ "${runtime}" = "runsc" ]; then
@@ -1262,7 +1286,7 @@ run_checkpoint_restore_check() {
             hosts_dir="${checkpoint_root}/hosts-${hosts_state}"
             checkpoint-restore --action checkpoint --socket "${SOCKET}" \
                 --sandbox-id "${SANDBOX_ID}" --checkpoint-dir "${hosts_dir}" \
-                --checkpoint-timeout-seconds 180 --leave-running=true
+                --checkpoint-timeout-seconds 180 --compress="${compress}" --leave-running=true
             sbox_cmd delete "${SANDBOX_ID}"
             SANDBOX_ID="${target_id}-hosts-${hosts_state}"
             restored_hosts_id="$(checkpoint-restore --action restore --socket "${SOCKET}" \
@@ -1412,12 +1436,16 @@ run_firecracker_stopped_checkpoint_check() {
 # Verify immutable reusable artifacts, independent writable clones, and another
 # checkpoint made from a restored sandbox. The caller also deletes all named
 # artifacts and checks that the original restored target still works.
-run_runsc_filestore_clone_check() {
+run_runsc_clone_check() {
     local checkpoint_dir="$1" request_file="$2"
     local clone_id="sbox-e2e-runsc-${RUNSC_PLATFORM}-filestore-clone"
     local restored_point="${checkpoint_dir}-after-restore"
     local before_hash after_hash
-    before_hash="$(sha256sum "${checkpoint_dir}"/filestores/filestore-*)"
+    local -a saved=("${checkpoint_dir}/checkpoint.img")
+    if [ "${RUNSC_CHECKPOINT_MODE}" = incremental ]; then
+        saved=("${checkpoint_dir}"/runsc/*)
+    fi
+    before_hash="$(sha256sum "${saved[@]}")"
     checkpoint-restore --action restore --socket "${SOCKET}" \
         --target-id "${clone_id}" --request-file "${request_file}" \
         --checkpoint-dir "${checkpoint_dir}" >/dev/null
@@ -1426,17 +1454,26 @@ run_runsc_filestore_clone_check() {
     sbox_cmd exec "${clone_id}" /bin/sh -c 'echo clone > /var/filestore-clone-isolation'
     assert_eq "$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /var/filestore-clone-isolation)" \
         "original" "runsc restored clones have private writable state"
-    after_hash="$(sha256sum "${checkpoint_dir}"/filestores/filestore-*)"
+    if [ "${RUNSC_CHECKPOINT_MODE}" = incremental ]; then
+        local marker=/var/lib/akernel-image-snapshots/clone
+        sbox_cmd exec "${SANDBOX_ID}" /bin/sh -c "echo source > ${marker}"
+        sbox_cmd exec "${clone_id}" /bin/sh -c "test ! -e ${marker} && echo clone > ${marker}"
+        assert_eq "$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat "${marker}")" "source" "private managed mount"
+    fi
+    after_hash="$(sha256sum "${saved[@]}")"
     assert_eq "${after_hash}" "${before_hash}" "runsc restore must not mutate filestore artifacts"
     sbox_cmd delete "${clone_id}"
     checkpoint-restore --action checkpoint --socket "${SOCKET}" \
         --sandbox-id "${SANDBOX_ID}" --checkpoint-dir "${restored_point}" \
-        --checkpoint-timeout-seconds 180 --leave-running=true
+        --checkpoint-timeout-seconds 180 --compress=false --leave-running=true
     checkpoint-restore --action restore --socket "${SOCKET}" \
         --target-id "${clone_id}" --request-file "${request_file}" \
         --checkpoint-dir "${restored_point}" >/dev/null
     assert_eq "$(sbox_cmd exec "${clone_id}" /bin/cat /var/filestore-clone-isolation)" \
         "original" "runsc checkpoint after restore preserves writable state"
+    if [ "${RUNSC_CHECKPOINT_MODE}" = incremental ]; then
+        assert_eq "$(sbox_cmd exec "${clone_id}" /bin/cat "${marker}")" "source" "restored managed mount"
+    fi
     sbox_cmd delete "${clone_id}"
 }
 
@@ -2166,7 +2203,7 @@ run_runc_checks() {
         --mount "${HOST_MOUNT}:/mnt/host" \
         --cpu-millicores 200 \
         --memory-mb 128 \
-        /bin/sh -c 'echo "$E2E_MARKER" > /tmp/start-env && sleep 300')"
+        /bin/sh -c 'echo "$E2E_MARKER" > /tmp/start-env && exec sleep 300')"
     [ -n "${SANDBOX_ID}" ] || fail "runc start returned empty sandbox id"
     wait_for_state "${SANDBOX_ID}" "SANDBOX_STATE_RUNNING"
 
@@ -2181,6 +2218,10 @@ run_runc_checks() {
     assert_eq "${got}" "sandboxd-network-ok" "runc sandbox network"
     got="$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /etc/resolv.conf)"
     assert_eq "${got}" "$(cat "${CONFIG_DIR}/direct-resolv.conf")" "direct resolver on an ACL-enabled node"
+    assert_direct_resolver_query
+    run_network_acl_checks runc runc
+    got="$(sbox_cmd exec "${SANDBOX_ID}" /bin/cat /etc/resolv.conf)"
+    assert_eq "${got}" "$(cat "${CONFIG_DIR}/direct-resolv.conf")" "direct resolver after ACL clear"
     assert_direct_resolver_query
     sbox_cmd exec "${SANDBOX_ID}" /bin/test -c /dev/kvm
     local tty_status=0
@@ -3139,7 +3180,7 @@ run_cgroup_disabled_checks() {
     SANDBOX_ID=""
 
     run_storage_quota_check
-    if [ "${RUNSC_CHECKPOINT_MODE}" = "reflink" ]; then
+    if [ -n "${RUNSC_CHECKPOINT_MODE}" ]; then
         run_checkpoint_restore_check runsc "${ROOTFS}"
     fi
 }

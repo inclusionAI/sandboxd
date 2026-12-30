@@ -17,28 +17,16 @@ package runsc
 import (
 	"context"
 	"encoding/json"
-	runtimeapi "github.com/inclusionAI/sandboxd/api/runtime/v1"
-	"github.com/inclusionAI/sandboxd/config"
-	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
-	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-)
 
-func TestManagedProfileFloorLeavesUsableRootStorage(t *testing.T) {
-	profile := config.ManagedRuntimeProfile{WritableMB: 4096}
-	total, err := profile.MinimumStorageMB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := Handler{sandboxRoot: t.TempDir()}
-	got, enabled, err := h.prepareFileBackedTmpfs(runtimecore.StartConfig{ID: "managed-default", WritableLayerLimitBytes: total << 20, ExtraConfig: `{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":4096}]}`})
-	if err != nil || !enabled || got.WritableLayerLimitBytes != 4096<<20 {
-		t.Fatalf("profile floor does not preserve usable root: %d, %v", got.WritableLayerLimitBytes, err)
-	}
-}
+	runtimeapi "github.com/inclusionAI/sandboxd/api/runtime/v1"
+	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
+	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/stretchr/testify/require"
+)
 
 func TestFileBackedTmpfsStorageBudget(t *testing.T) {
 	h := Handler{sandboxRoot: t.TempDir()}
@@ -169,4 +157,38 @@ func TestFilestoreRestoreUsesCheckpointSiblingDirectory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIncrementalFileBackedTmpfs(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "runsc")
+	t.Setenv("RUNSC_TEST_ARGS", filepath.Join(root, "args"))
+	require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+printf '%s\n' "$@" > "$RUNSC_TEST_ARGS"
+`), 0755))
+	client := NewClientWithOptions(bin, root, Options{AutomaticCheckpoints: true, FilestoreDir: t.TempDir()})
+	h := Handler{runsc: client, sandboxRoot: root}
+	start, managed, err := h.prepareFileBackedTmpfs(runtimecore.StartConfig{
+		ID: "a", WritableLayerLimitBytes: 128 << 20,
+		ExtraConfig: `{"fileBackedTmpfsMounts":[{"target":"/var/lib/akernel-image-snapshots","sizeMB":64}]}`,
+		Annotations: map[string]string{filestoreCheckpointAnnotation: filestoreCheckpointFormat},
+	})
+	require.NoError(t, err)
+	require.True(t, managed)
+	require.Equal(t, uint64(64<<20), start.WritableLayerLimitBytes)
+	require.NotContains(t, start.Annotations, filestoreCheckpointAnnotation)
+	require.Equal(t, "anonymous", start.Annotations["dev.gvisor.spec.mount.akernel-filestore-0.filestore"])
+	args := StartArgs{ID: start.ID, BundleDir: filepath.Join(root, start.ID), ManagedFilestores: managed}
+	require.NoError(t, client.Create(t.Context(), args))
+	create, err := os.ReadFile(os.Getenv("RUNSC_TEST_ARGS"))
+	require.NoError(t, err)
+	require.Contains(t, string(create), "--checkpoint-mode=incremental")
+	require.Contains(t, string(create), "--filestore-parent-mountns=true")
+	require.NoError(t, client.Checkpoint(t.Context(), start.ID, t.TempDir(), false, true))
+	save, err := os.ReadFile(os.Getenv("RUNSC_TEST_ARGS"))
+	require.NoError(t, err)
+	require.NotContains(t, string(save), "--skip-filestore-pages")
+	require.NotContains(t, string(save), "--filestore-snapshot-dir")
+	args.FilestoreAdoptDir = t.TempDir()
+	require.ErrorContains(t, client.Create(t.Context(), args), "cannot adopt full-mode")
 }

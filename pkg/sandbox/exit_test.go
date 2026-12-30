@@ -6,6 +6,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/inclusionAI/sandboxd/pkg/runtime/runsc"
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -152,6 +154,41 @@ func TestNewWaitBlocksAfterRuntimeReconnects(t *testing.T) {
 	got, err := m.WaitForExit(ctx, id)
 	require.NoError(t, err)
 	require.EqualValues(t, 42, got.ExitCode)
+}
+
+func TestWaitPersistsRunscStopAfterControlLoss(t *testing.T) {
+	const id = "sbox-sentry-gone"
+	cfg := config.Config{RootDir: filepath.Join(t.TempDir(), "sandboxd", "root")}
+	cfg.RuntimeConfig.FilestoreDir = t.TempDir()
+	h, err := runsc.NewHandler(cfg, "/bin/false", nil)
+	require.NoError(t, err)
+	handlers := cmap.New[svc.Handler]()
+	handlers.Set(config.RuntimeNameRunsc, h)
+	m, err := NewManager(cfg.RootDir, handlers, make(chan bool, 1), nil, 10)
+	require.NoError(t, err)
+	t.Cleanup(m.Stop)
+	meta := &api.SandboxMetadata{ID: id, RuntimeHandler: config.RuntimeNameRunsc}
+	require.NoError(t, m.StoreMetadata(id, meta))
+
+	// No control socket or observer remains, but runsc still identifies the
+	// original root sentry. Use a PID beyond the Linux PID allocation range.
+	path := filepath.Join(cfg.RootDir, config.RuntimeNameRunsc, id+"_sandbox:"+id+".state")
+	state := fmt.Sprintf(`{"id":%q,"status":"running","sandbox":{"id":%q,"pid":%d,"controlSocketPath":%q}}`, id, id, 1<<30, filepath.Join(t.TempDir(), "gone.sock"))
+	require.NoError(t, os.WriteFile(path, []byte(state), 0600))
+	m.ReceiveEvent(Event{Type: EventTypeCreate, SandboxID: id, MetaData: meta})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := m.WaitForExit(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, api.SandboxState_SANDBOX_STATE_EXITED, got.State())
+	require.Equal(t, api.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED, got.ExitReason())
+	require.EqualValues(t, 255, got.ExitCode)
+	rows := m.List(ListFilterById(id))
+	require.Len(t, rows, 1)
+	require.Equal(t, got, rows[0].Status.Get())
+	reloaded, err := LoadStatus(filepath.Join(cfg.RootDir, "containers", id))
+	require.NoError(t, err)
+	require.Equal(t, got, reloaded.Get())
 }
 
 func TestWaitUsesExitEvidenceAcrossInventoryAndRecovery(t *testing.T) {

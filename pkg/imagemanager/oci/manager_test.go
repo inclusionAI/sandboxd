@@ -358,6 +358,25 @@ func TestExtractLayerTar_PreservesModeRegardlessOfUmask(t *testing.T) {
 	}
 }
 
+func TestExtractLayerTar_RejectsAbsoluteSymlinkInHardlinkSource(t *testing.T) {
+	dst, err := filepath.Abs(t.TempDir())
+	require.NoError(t, err)
+	// Keep the fixture inside dst. A rooted lookup must reject an absolute
+	// symlink even when an unrestricted lookup would find the same file.
+	require.NoError(t, os.WriteFile(filepath.Join(dst, "config"), nil, 0600))
+	require.NoError(t, os.Symlink(dst, filepath.Join(dst, "absolute")))
+
+	layer := archiveLayer(t, tar.Header{Name: "alias", Typeflag: tar.TypeLink, Linkname: "absolute/config"})
+	r, err := layer.Uncompressed()
+	require.NoError(t, err)
+	defer r.Close()
+
+	_, err = extractLayerTar(r, dst)
+	require.ErrorContains(t, err, "failed to create hardlink")
+	_, err = os.Lstat(filepath.Join(dst, "alias"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestOCILowerDirPreservesArchiveModesAndLinks(t *testing.T) {
 	var archive bytes.Buffer
 	writer := tar.NewWriter(&archive)

@@ -204,6 +204,42 @@ func TestDeleteDeadlineWithInheritedOutputPipe(t *testing.T) {
 	}
 }
 
+func TestCheckpointAndCreateDeadlineWithInheritedOutputPipe(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nsleep 4 &\nwait\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClientWithOptions(binary, dir, Options{FilestoreDir: filepath.Join(dir, "filestore")})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := client.Checkpoint(ctx, "sbox-hung-checkpoint", filepath.Join(dir, "ckpt"), false, false)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Checkpoint error=%v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Checkpoint blocked on inherited pipe for %s", elapsed)
+	}
+
+	createCtx, cancelCreate := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelCreate()
+	start = time.Now()
+	err = client.Create(createCtx, StartArgs{
+		ID:         "sbox-hung-create",
+		BundleDir:  filepath.Join(dir, "bundle"),
+		UserStdout: filepath.Join(dir, "stdout"),
+		UserStderr: filepath.Join(dir, "stderr"),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Create error=%v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Create blocked on inherited pipe for %s", elapsed)
+	}
+}
+
 func TestExtraArgs(t *testing.T) {
 	for _, args := range [][]string{nil, {}, {"--net-raw=false", "--allow-packet-socket-write=true"}} {
 		if err := validateExtraArgs(args); err != nil {

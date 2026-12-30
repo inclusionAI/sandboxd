@@ -27,9 +27,9 @@ func TestDinDMountLifetime(t *testing.T) {
 	w := &HttpWorker{mountStore: store}
 	chain := digest.FromString("root").String()
 	source := "example.org/team/app@" + digest.FromString("manifest").String()
-	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, "example.org/team/app:v1"))
+	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, "example.org/team/app:v1", false))
 	base := digest.FromString("base").String()
-	require.NoError(t, w.RegisterDinD(t.Context(), "owner", base, source, "example.org/team/app:base"))
+	require.NoError(t, w.RegisterDinD(t.Context(), "owner", base, source, "example.org/team/app:base", false))
 	bindErr := errors.New("bind failed")
 	require.ErrorIs(t, w.PrepareDinD(context.Background(), "owner", chain, false, func(string) error { return bindErr }), bindErr)
 	// The bind succeeded but the final database write failed.
@@ -127,7 +127,7 @@ func TestDinDProbeFailure(t *testing.T) {
 			return nil
 		}))
 	}
-	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, repo+":v1"))
+	require.NoError(t, w.RegisterDinD(t.Context(), "owner", chain, source, repo+":v1", false))
 	var bound string
 	bind := func(ref string) error { bound = ref; return nil }
 	require.ErrorIs(t, w.PrepareDinD(ctx, "owner", chain, true, bind), context.Canceled)

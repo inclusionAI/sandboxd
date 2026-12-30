@@ -122,6 +122,7 @@ type aclStartFixture struct {
 	ctx      context.Context
 	wg       sync.WaitGroup
 	restored chan map[string]bool
+	policy   *runtime.NetworkPolicy
 }
 
 func newACLStartFixture(t *testing.T, backend string) *aclStartFixture {
@@ -133,14 +134,14 @@ func newACLStartFixtureWithStore(t *testing.T, backend string, wrap func(*store.
 	t.Helper()
 	// The runtime handlers are controlled test doubles. Keep real interface,
 	// ACL and metadata operations, without creating host cgroups for fake VMs.
-	for _, name := range []string{config.RuntimeNameKata, config.RuntimeNameFirecracker} {
+	for _, name := range []string{config.RuntimeNameKata, config.RuntimeNameFirecracker, config.RuntimeNameRunc} {
 		original := config.RuntimeResources[name]
 		config.RuntimeResources[name] = []string{config.ResourceNameInterface}
 		t.Cleanup(func() { config.RuntimeResources[name] = original })
 	}
 	runsc := &aclRecoveryHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler(), err: errors.New("inventory unavailable")}
 	handler := &aclStartHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler(), started: make(chan aclStartCall, 16)}
-	s := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: runsc, config.RuntimeNameKata: handler, config.RuntimeNameFirecracker: handler})
+	s := newTestService(t, map[string]svc.Handler{config.RuntimeNameRunsc: runsc, config.RuntimeNameKata: handler, config.RuntimeNameFirecracker: handler, config.RuntimeNameRunc: handler})
 	t.Cleanup(s.sandboxManager.Stop)
 	handler.root = s.config.RootDir
 	s.config.EnableNetworkACL = true
@@ -185,6 +186,9 @@ func (f *aclStartFixture) launch(t *testing.T, id, runtimeName string) <-chan er
 		SandboxID: id, Runtime: runtimeName,
 		Rootfs:        &runtime.RootfsConfig{Type: runtime.RootfsSrcType_LOCAL, Source: &runtime.RootfsConfig_Path{Path: t.TempDir()}},
 		NetworkPolicy: &runtime.NetworkPolicy{Traffic: &runtime.TrafficPolicy{DefaultAction: runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_DENY}},
+	}
+	if f.policy != nil {
+		request.NetworkPolicy = f.policy
 	}
 	done := make(chan error, 1)
 	f.wg.Add(1)

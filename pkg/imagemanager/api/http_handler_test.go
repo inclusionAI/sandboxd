@@ -144,6 +144,7 @@ func (m *mockManager) ListDaemons() []distillfs.DaemonInfo {
 	return []distillfs.DaemonInfo{}
 }
 
+func (m *mockManager) StopMaintenance()                 {}
 func (m *mockManager) SetDaemonReferenced(string, bool) {}
 func (m *mockManager) ReconcileRecoveredDaemons() error {
 	return nil

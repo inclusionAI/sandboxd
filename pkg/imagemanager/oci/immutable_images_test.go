@@ -4,6 +4,7 @@
 package oci
 
 import (
+	"archive/tar"
 	"context"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/moby/sys/mountinfo"
+	"github.com/stretchr/testify/require"
 
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 )
@@ -156,6 +158,64 @@ func TestLegacyImageCacheKeepsMountsWithoutReusingOldLayers(t *testing.T) {
 	}
 }
 
+func TestV7LayerUpgradePreservesMountAndRebuildsAfterRelease(t *testing.T) {
+	m := newTestManager(t)
+	defer m.store.close()
+	image := "registry.example/base@sha256:" + strings.Repeat("1", 64)
+	layer := archiveLayer(t,
+		tar.Header{Name: "config", Mode: 0644},
+		tar.Header{Name: "alias", Typeflag: tar.TypeLink, Linkname: "config"},
+	)
+	digest, err := layer.Digest()
+	require.NoError(t, err)
+	diffID, err := layer.DiffID()
+	require.NoError(t, err)
+	id := layerDigest(digest.String())
+	oldKey := "v7:" + string(id)
+	dir, err := m.store.getOrCreateLayerDir(oldKey)
+	require.NoError(t, err)
+	oldPath := filepath.Join(m.layersDir, dir, "fs")
+	target := filepath.Join(m.mountsDir, generateContainerID(image), "merged")
+	require.NoError(t, os.MkdirAll(oldPath, 0755))
+	require.NoError(t, os.MkdirAll(target, 0755))
+	// A missing directory index would force a cache miss even without a version bump.
+	require.NoError(t, newDirectoryIndex().save(filepath.Dir(oldPath)))
+	require.NoError(t, m.store.putLayer(&LayerRecord{Digest: oldKey, Path: oldPath, RefCount: 1}))
+	require.NoError(t, m.store.putImmutableImage(&immutableImageRecord{
+		ImageURL: image, LayerDigests: []layerDigest{id}, ChainIDs: []chainID{chainID(diffID.String())},
+		ImageProcess: &imageconfig.Process{Cmd: []string{"serve"}},
+	}))
+	require.NoError(t, m.store.putMount(&OciMountRecord{
+		ImageURL: image, MountPath: target, LayerDigests: []string{oldKey}, LowerDirs: []string{oldPath},
+	}))
+	m.readMnts = func() (map[string]*mountinfo.Info, bool, error) {
+		return map[string]*mountinfo.Info{target: {Options: "ro"}}, true, nil
+	}
+
+	require.NoError(t, m.reconcileState())
+	path, _, err := m.MountImage(image)
+	require.NoError(t, err)
+	require.Equal(t, target, path)
+	require.Equal(t, []string{oldKey}, m.getContainer(image).LayerDigests)
+	require.NoError(t, m.UnmountImage(image))
+	old, err := m.store.getLayer(oldKey)
+	require.NoError(t, err)
+	require.NotNil(t, old)
+	require.Zero(t, old.RefCount)
+	require.True(t, layerReady(oldPath))
+
+	// Neither the digest-pinned lookup nor the per-layer lookup may reuse v7.
+	cached, err := m.reserveCachedImage(t.Context(), image)
+	require.NoError(t, err)
+	require.Nil(t, cached)
+	fresh, err := m.ensureLayerExtracted(layer)
+	require.NoError(t, err)
+	defer m.rollbackReservedLayerRefs([]string{fresh.Digest})
+	require.Equal(t, id.key(), fresh.Digest)
+	require.NotEqual(t, oldPath, fresh.Path)
+	require.FileExists(t, filepath.Join(fresh.Path, "alias"))
+}
+
 func TestMountedIdentifiersOfEarlierLayouts(t *testing.T) {
 	m := newTestManager(t)
 	defer m.store.close()
@@ -181,7 +241,7 @@ func TestMountedIdentifiersOfEarlierLayouts(t *testing.T) {
 		}
 		return details[0].LayerDigests, details[0].ChainIDs
 	}
-	for _, prefix := range []string{"", "v2:", "v3:", "v4:", "v5:", "v6:", materializedCachePrefix} {
+	for _, prefix := range []string{"", "v2:", "v3:", "v4:", "v5:", "v6:", "v7:", materializedCachePrefix} {
 		rec := &OciMountRecord{ImageURL: image, LayerDigests: []string{prefix + digest}, ChainIDs: []string{prefix + chain}}
 		direct := prefix != "" && prefix != "v2:"
 		if direct {

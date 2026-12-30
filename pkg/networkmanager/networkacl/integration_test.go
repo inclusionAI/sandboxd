@@ -508,7 +508,6 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 		TrafficEnabled: 1, IngressDefaultAction: actionAllow, EgressDefaultAction: actionAllow,
 	}
 	require.NoError(t, manager.objects.Policies.Update(&ifindex, &active, ebpf.UpdateAny))
-	require.NoError(t, manager.objects.DomainPolicies.Close())
 	entry := persistedEntry{
 		IP: "10.88.0.2", IfIndex: int(ifindex), Generation: 1,
 		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
@@ -526,13 +525,80 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 	}
 	empty := entry
 	empty.DomainGrants = nil
+	require.NoError(t, manager.applyDomainGrantsLocked(empty, entry))
+	require.NoError(t, manager.applyDomainGrantsLocked(entry, empty))
+
+	// Fail the rollback that should restore a still-valid DENY.
+	domains, err := manager.objects.DomainPolicies.Clone()
+	require.NoError(t, err)
+	require.NoError(t, manager.objects.DomainPolicies.Close())
 	require.Error(t, manager.applyDomainGrantsLocked(empty, entry))
+	manager.objects.DomainPolicies = domains
 
 	var retained policyV3Value
 	require.NoError(t, manager.objects.Policies.Lookup(&ifindex, &retained))
 	assert.Equal(t, uint8(1), retained.UpdateBarrier)
 	assert.Equal(t, uint64(1), retained.Generation)
+
+	// A successful update for another peer must repair the missing DENY.
+	next := entry
+	other := entry.DomainGrants[0]
+	other.IP = "192.0.2.22"
+	next.DomainGrants = append(next.DomainGrants, other)
+	require.NoError(t, manager.applyDomainGrantsLocked(entry, next))
+	require.NoError(t, manager.objects.Policies.Lookup(ifindex, &retained))
+	require.Zero(t, retained.UpdateBarrier)
+	key := domainPolicyKey{Generation: entry.Generation, IfIndex: ifindex, PeerIP: ipv4Value(net.ParseIP(entry.DomainGrants[0].IP))}
+	var restored domainPolicyValue
+	require.NoError(t, domains.Lookup(key, &restored))
+	require.Equal(t, uint8(actionDeny), restored.Rules[0].Action)
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
+}
+
+func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
+	host := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "aclrestore0"}}
+	require.NoError(t, netlink.LinkAdd(host))
+	defer netlink.LinkDel(host)
+	old := persistedEntry{
+		IfIndex: host.Index, HostVeth: host.Name, Generation: 1, IP: "10.88.0.2",
+		Policy: Policy{SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{
+			EgressDefaultAction: actionAllow, Rules: []TrafficRule{{PeerDomain: "blocked.example", Action: actionDeny}},
+		}},
+	}
+	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1), ownedQdiscs: make(map[int]struct{})}
+	require.NoError(t, m.loadBPF())
+	active, err := compileBPFPolicy(old)
+	require.NoError(t, err)
+	active.UpdateBarrier = barrierPeers
+	index := uint32(host.Index)
+	peer := domainPolicyKey{Generation: old.Generation, IfIndex: index, PeerIP: ipv4Value(net.ParseIP("192.0.2.21"))}
+	require.NoError(t, m.objects.UpdatingPeers.Put(peer, uint8(1)))
+	require.NoError(t, m.objects.Policies.Put(index, active))
+	require.NoError(t, m.attachLocked(old))
+	initial := assertACLFilterCount(t, host, 2)
+	require.NoError(t, m.objects.close())
+
+	// The new classifiers have an empty UPDATING_PEERS map. Fail staging
+	// after replacing the filters so the pinned generation stays active.
+	m = &Manager{bridgeIP: m.bridgeIP}
+	require.NoError(t, m.loadBPF())
+	defer m.objects.close()
+	defer m.objects.Policies.Delete(index)
+	var flag uint8
+	require.ErrorIs(t, m.objects.UpdatingPeers.Lookup(peer, &flag), ebpf.ErrKeyNotExist)
+	next := old
+	next.Generation++
+	next.DomainGrants = []persistedDomainGrant{{IP: "invalid", ExpiresAt: time.Now().Add(time.Minute).UnixNano()}}
+	require.ErrorContains(t, m.applyLocked(old, next, reconcileEndpoint), "stage derived domain grants")
+	require.NotEqual(t, initial, assertACLFilterCount(t, host, 2))
+	require.NoError(t, m.objects.Policies.Lookup(index, &active))
+	require.Equal(t, old.Generation, active.Generation)
+	require.Equal(t, uint8(barrierAll), active.UpdateBarrier)
+	next.DomainGrants = nil
+	require.NoError(t, m.applyLocked(old, next, reconcileEndpoint))
+	require.NoError(t, m.objects.Policies.Lookup(index, &active))
+	require.Equal(t, next.Generation, active.Generation)
+	require.Zero(t, active.UpdateBarrier)
 }
 
 func TestIntegrationSuccessfulRecoveryClearsExistingDomainBarrier(t *testing.T) {
@@ -618,7 +684,38 @@ func TestIntegrationExpiredDomainGrantDeletesDataplaneKey(t *testing.T) {
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
-func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
+func TestIntegrationDNSQueryFilterKeepsOrdinaryState(t *testing.T) {
+	require.NoError(t, ensureBPFFS())
+	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1)}
+	require.NoError(t, m.loadBPF())
+	defer m.objects.close()
+	ip, peer := net.IPv4(10, 88, 0, 2), net.IPv4(192, 0, 2, 40)
+	active, err := compileBPFPolicy(persistedEntry{
+		IP: ip.String(), Generation: 5, Policy: Policy{
+			SchemaVersion: networkPolicySchemaV2, DNS: &DNSPolicy{DefaultAction: actionAllow},
+			Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint8(1), active.DNSEnabled)
+	require.NoError(t, m.objects.Policies.Put(uint32(1), active))
+	defer m.objects.Policies.Delete(uint32(1))
+	defer m.deleteDynamicStateLocked(1, active.Generation, 0)
+
+	syn := makeTCPPacketWithFlags(ip, peer, 32212, 8080, 2)
+	reply := makeTCPPacketWithFlags(peer, ip, 8080, 32212, 16)
+	ret, _, err := m.objects.EgressProgram.Test(syn)
+	require.NoError(t, err)
+	require.Zero(t, ret)
+	ret, _, err = m.objects.IngressProgram.Test(reply)
+	require.NoError(t, err)
+	require.Zero(t, ret)
+	key := domainPolicyKey{Generation: active.Generation, IfIndex: 1, PeerIP: ipv4Value(peer)}
+	var epoch uint64
+	require.ErrorIs(t, m.objects.PeerEpochs.Lookup(key, &epoch), ebpf.ErrKeyNotExist)
+}
+
+func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	_ = os.RemoveAll(pinRoot)
 	manager, err := New(Config{
@@ -627,45 +724,77 @@ func TestIntegrationDomainGrantChangeDeletesPeerDynamicState(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = manager.Close() })
 
-	const (
-		ifindex    = uint32(4444)
-		generation = uint64(5)
-	)
-	sandboxIP := ipv4Value(net.ParseIP("10.88.0.2"))
-	changedPeer := ipv4Value(net.ParseIP("192.0.2.30"))
-	otherPeer := ipv4Value(net.ParseIP("192.0.2.31"))
-	changedConnection := connectionKey{
-		Generation: generation, IfIndex: ifindex, PeerIP: changedPeer,
-		PeerPort: networkPort(443), SandboxPort: networkPort(32000), Protocol: 6,
+	sandbox, peer := net.ParseIP("10.88.0.2").To4(), net.ParseIP("192.0.2.40").To4()
+	router := net.ParseIP("192.0.2.1").To4()
+	active := policyV3Value{
+		Generation: 5, SandboxIP: ipv4Value(sandbox), Mode: policyModeStateful,
+		TrafficEnabled: 1, DNSEnabled: 1, HasDomainRules: 1, EgressDefaultAction: actionAllow, IngressDefaultAction: actionDeny,
 	}
-	otherConnection := changedConnection
-	otherConnection.PeerIP = otherPeer
-	connectionState := connectionValue{ExpiresAt: ^uint64(0)}
-	require.NoError(t, manager.objects.Connections.Update(&changedConnection, &connectionState, ebpf.UpdateAny))
-	require.NoError(t, manager.objects.Connections.Update(&otherConnection, &connectionState, ebpf.UpdateAny))
-
-	changedFragment := fragmentKey{
-		Generation: generation, IfIndex: ifindex, SourceIP: sandboxIP,
-		DestinationIP: changedPeer, Identification: 10, Protocol: 17,
-		Direction: directionEgress,
+	require.NoError(t, manager.objects.Policies.Put(uint32(1), active))
+	before := persistedEntry{IfIndex: 1, Generation: active.Generation, Policy: Policy{
+		SchemaVersion: networkPolicySchemaV2, Traffic: &TrafficPolicy{Rules: []TrafficRule{{
+			Action: actionDeny, Directions: []uint8{directionEgress}, Protocol: 17,
+			PeerDomain: "api.test", Priority: defaultRulePriority,
+		}}},
+	}}
+	denied := before
+	denied.DomainGrants = []persistedDomainGrant{{
+		Question: "api.test", IP: peer.String(), ExpiresAt: time.Now().Add(time.Minute).UnixNano(),
+	}}
+	check := func(program *ebpf.Program, packet []byte, want uint32) {
+		t.Helper()
+		got, _, err := program.Test(packet)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
 	}
-	otherFragment := changedFragment
-	otherFragment.DestinationIP = otherPeer
-	fragmentState := fragmentValue{ExpiresAt: ^uint64(0)}
-	require.NoError(t, manager.objects.Fragments.Update(&changedFragment, &fragmentState, ebpf.UpdateAny))
-	require.NoError(t, manager.objects.Fragments.Update(&otherFragment, &fragmentState, ebpf.UpdateAny))
+	const pass, drop = 0, 2
+	out, in := manager.objects.EgressProgram, manager.objects.IngressProgram
+	first := makeUDPFragment(sandbox, peer, 32000, 9000, 77, 0, true)
+	tail := makeUDPFragment(sandbox, peer, 0, 0, 77, 1, false)
+	reply := makeUDPPacket(peer, sandbox, 9000, 32000)
+	related := makeICMPError(router, sandbox, 3, 4, first)
+	check(out, first, pass)
+	check(out, tail, pass)
+	check(in, reply, pass)
+	check(in, related, pass)
+	check(out, makeUDPPacket(sandbox, router, 32000, 9000), pass)
 
-	require.NoError(t, manager.deleteConnectionsForPeersLocked(
-		int(ifindex), generation, map[uint32]struct{}{changedPeer: {}},
-	))
-	var retainedConnection connectionValue
-	err = manager.objects.Connections.Lookup(&changedConnection, &retainedConnection)
-	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
-	require.NoError(t, manager.objects.Connections.Lookup(&otherConnection, &retainedConnection))
-	var retainedFragment fragmentValue
-	err = manager.objects.Fragments.Lookup(&changedFragment, &retainedFragment)
-	require.ErrorIs(t, err, ebpf.ErrKeyNotExist)
-	require.NoError(t, manager.objects.Fragments.Lookup(&otherFragment, &retainedFragment))
+	// While the batch is in flight, only its peers are blocked. Related
+	// ICMP must check the quoted peer even if the router is unaffected.
+	key := domainPolicyKey{Generation: active.Generation, IfIndex: 1, PeerIP: ipv4Value(peer)}
+	require.NoError(t, manager.objects.UpdatingPeers.Put(key, uint8(1)))
+	active.UpdateBarrier = barrierPeers
+	require.NoError(t, manager.objects.Policies.Put(uint32(1), active))
+	check(out, first, drop)
+	check(in, related, drop)
+	check(in, makeUDPPacket(router, sandbox, 9000, 32000), pass)
+	active.UpdateBarrier = 0
+	require.NoError(t, manager.objects.Policies.Put(uint32(1), active))
+	require.NoError(t, manager.objects.UpdatingPeers.Delete(key))
+
+	require.NoError(t, manager.applyDomainGrantsLocked(before, denied))
+	check(in, reply, drop)
+	check(in, related, drop)
+	check(out, tail, drop)
+	check(out, first, drop)
+	check(in, makeUDPPacket(router, sandbox, 9000, 32000), pass)
+
+	// Removing the deny must not resurrect the old reply or fragment.
+	require.NoError(t, manager.applyDomainGrantsLocked(denied, before))
+	check(in, reply, drop)
+	check(out, tail, drop)
+	check(out, first, pass)
+	check(in, reply, pass)
+
+	// Simulate a failed publish, then retire and reuse this exact generation.
+	require.NoError(t, manager.objects.UpdatingPeers.Put(key, uint8(1)))
+	manager.stagedPeers.Store(uint32(1), []domainPolicyKey{key})
+	require.NoError(t, manager.deleteDynamicStateLocked(1, active.Generation, 0))
+	var pending uint8
+	require.ErrorIs(t, manager.objects.UpdatingPeers.Lookup(key, &pending), ebpf.ErrKeyNotExist)
+	// The cookie may remain, but it carries no authorization by itself.
+	check(in, reply, drop)
+	check(out, tail, drop)
 }
 
 func TestIntegrationManagerLifecycle(t *testing.T) {

@@ -79,11 +79,12 @@ func (m *Module) DinDMetadata(ctx context.Context, owner string, ref name.Refere
 		return nil, "", err
 	}
 	tag := ""
+	_, pinned := ref.(name.Digest)
 	if _, ok := ref.(name.Tag); ok && convert {
 		tag = ref.Name()
 	}
 	repo := ref.Context()
-	if err := m.worker.RegisterDinD(ctx, owner, chain.String(), repo.Digest(source.String()).Name(), tag); err != nil {
+	if err := m.worker.RegisterDinD(ctx, owner, chain.String(), repo.Digest(source.String()).Name(), tag, convert && pinned); err != nil {
 		return nil, "", err
 	}
 	m.remember(owner, repo.Digest(desc.Digest.String()), desc.Manifest, string(desc.MediaType))

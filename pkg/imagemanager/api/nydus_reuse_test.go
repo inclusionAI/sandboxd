@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -75,7 +76,7 @@ func TestMountOCIReusesLocalNydus(t *testing.T) {
 		DBPath:      filepath.Join(t.TempDir(), "mounts.db"),
 	})
 	require.NoError(t, err)
-	defer w.Close()
+	t.Cleanup(w.Close)
 
 	witness := filepath.Join(d.MountPoint(), "witness")
 	require.NoError(t, os.WriteFile(witness, []byte("visible"), 0600))
@@ -103,9 +104,27 @@ func TestMountOCIReusesLocalNydus(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "visible", string(data))
 
-	mount(base + suffix)
+	// Keep the reaper busy so a fresh acquire wins the race deterministically.
+	const busy = "busy"
+	func() {
+		unlock, err := w.imageOperations.Acquire(t.Context(), busy)
+		require.NoError(t, err)
+		defer unlock()
+		w.releases.Add(busy)
+		release(base)
+		mount(base)
+		mount(base + suffix)
+		w.releases.Add("after")
+	}()
+	// The pending release must not drop a reacquired reference.
+	require.Eventually(t, func() bool { return w.releases.Len() == 0 }, time.Second, time.Millisecond)
+	value, ok := w.imageRefs.Load(base)
+	require.True(t, ok)
+	require.Equal(t, 1, value.(imageRef).refs)
 	release(base)
 	require.True(t, d.IsAlive())
 	release(base + suffix)
+	w.releases.ShutDown()
+	w.reaper.Wait()
 	require.False(t, d.IsAlive())
 }

@@ -19,13 +19,42 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/util"
+	"github.com/inclusionAI/sandboxd/pkg/store"
 	"github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
+
+// RetireTAPBeforeRestore completes a verified interrupted deletion before
+// NewInterfaceManager starts any writers. Match the entire allocation, since
+// a second sandbox may have acquired the same device before the restart.
+// Legacy leases lack an allocation ID and cannot safely be retired this way.
+func RetireTAPBeforeRestore(db store.DbStore, lease string) error {
+	if lease == "" {
+		return nil
+	}
+	resource, err := NewNetResource(lease)
+	if err != nil {
+		return err
+	}
+	if resource.EndpointType != EndpointTypeTap || resource.SchemaVersion != NetResourceSchemaVersion ||
+		resource.Lifecycle != "" || resource.LeaseID == "" {
+		return nil
+	}
+	ids, err := loadInterfaceIDs(db)
+	if err != nil {
+		return err
+	}
+	i := slices.Index(ids, lease)
+	if i < 0 {
+		return nil
+	}
+	return storeInterfaceIDs(db, slices.Delete(ids, i, i+1))
+}
 
 // load reconciles durable leases against the versioned endpoint schema. Pooled
 // runtimes recover only TAPs. runc's explicitly ephemeral veth/netns leases

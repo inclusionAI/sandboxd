@@ -129,3 +129,56 @@ func TestRetirementFenceSurvivesStoreRestartAndCleanupRetry(t *testing.T) {
 		}
 	}
 }
+
+// Done is consulted by lock when a nonblocking flock has to wait.
+type waitingCollector struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitingCollector) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestPublishFencesConcurrentCollection(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	id := strings.Repeat("b", 32)
+	if err := s.Create(id); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	waiter := waitingCollector{ctx, make(chan struct{}, 1)}
+	result := make(chan error, 1)
+	path := filepath.Join(s.Root, "pending", "start")
+	err := s.PinAfter(ctx, id, path, func() error {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return errors.New("pending visible before publication")
+		}
+		go func() {
+			_, err := s.Collect(waiter, id, func() error { return errors.New("retired during publication") })
+			result <- err
+		}()
+		select {
+		case <-waiter.waiting:
+			return nil
+		case <-result:
+			return errors.New("collector did not wait for publication")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VerifyPin(ctx, id, path); err != nil {
+		t.Fatal(err)
+	}
+}

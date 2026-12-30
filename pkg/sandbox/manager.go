@@ -43,6 +43,7 @@ import (
 )
 
 type Manager struct {
+	nextGeneration atomic.Uint64
 	// sandbox root directory
 	root string
 	// recyclePath receives incomplete on-disk sandbox directories. Housekeeping
@@ -282,6 +283,7 @@ func (m *Manager) trackPersistedSandbox(id string) error {
 	}
 	if existing, ok := m.sandboxes.Get(id); ok {
 		stored.Status, stored.oomEvent = existing.Status, existing.oomEvent
+		stored.generation = existing.generation
 	} else {
 		m.bindOOM(stored)
 	}
@@ -441,7 +443,7 @@ func (m *Manager) loadSandbox(sandboxRoot string) (*Sandbox, error) {
 		return nil, err
 	}
 
-	sb := new(Sandbox)
+	sb := &Sandbox{generation: m.nextGeneration.Add(1)}
 	sb.Metadata = &meta
 	sb.PATH = sandboxRoot
 	sb.Status, err = LoadStatus(sandboxRoot)
