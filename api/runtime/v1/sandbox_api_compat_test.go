@@ -40,7 +40,7 @@ func TestV010WireContract(t *testing.T) {
 	// SandboxMetadata field 9 stores the private DinD collection ID.
 	// RuntimeInfo field 5 remains reserved. Field 8 advertises capture input ownership.
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "f95b0e72c1ef421a12fbb21305eca002d40c7d77558d5c35c90c06d6d8c9f6f0"
+	const want = "ea93a8c62f48a569acadeba4e62f99560dfb3a37994fe3410ee93fcc647ed004"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}
@@ -237,5 +237,28 @@ func TestHostPathAndCapturePolicyLegacyWireCompatibility(t *testing.T) {
 		if err := proto.Unmarshal(wire, current); err != nil || !proto.Equal(current, original) {
 			t.Fatalf("legacy round trip: got %v, want %v: %v", current, original, err)
 		}
+	}
+}
+
+func TestCheckpointResponseLegacyWireCompatibility(t *testing.T) {
+	var reply CheckpointResponse
+	if err := proto.Unmarshal(nil, &reply); err != nil || reply.InventoryV1 != nil {
+		t.Fatal("legacy checkpoint response must not authorize inventory reuse")
+	}
+	wire, err := proto.Marshal(&CheckpointResponse{InventoryV1: &CheckpointInventoryV1{TreeSynced: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:        proto.String("legacy-checkpoint-response.proto"),
+		Syntax:      proto.String("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("CheckpointResponse")}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := dynamicpb.NewMessage(file.Messages().Get(0))
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(wire, legacy); err != nil || proto.Size(legacy) != 0 {
+		t.Fatal("legacy client must ignore the optional inventory")
 	}
 }
