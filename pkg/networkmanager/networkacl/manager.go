@@ -291,6 +291,8 @@ type Manager struct {
 
 	// Entries outlive a failed publish until repair or endpoint cleanup.
 	stagedPeers sync.Map // ifindex -> []domainPolicyKey
+	domainKeys  sync.Map // ifindex -> domainKeySet, guarded by the endpoint operation
+	domainStats domainMapStats
 }
 
 func New(config Config) (*Manager, error) {
@@ -440,7 +442,10 @@ func (m *Manager) loadBPF() error {
 	key := uint32(0)
 	value := ipv4Value(m.bridgeIP)
 	if err := m.objects.Config.Update(&key, &value, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("configure network ACL bridge IP: %w", err)
+		return errors.Join(fmt.Errorf("configure network ACL bridge IP: %w", err), m.objects.close())
+	}
+	if err := m.indexPinnedDomains(); err != nil {
+		return errors.Join(fmt.Errorf("index pinned domain keys: %w", err), m.objects.close())
 	}
 	return nil
 }
@@ -540,23 +545,24 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 			entry.tcpNames = &tcpNames{}
 		}
 		entry.Revision++
+		if m.iptables == nil || entry.Policy.Empty() {
+			// Pinned BPF state still enforces the old generation on the
+			// live endpoint while the new generation is being staged.
+			oldEntry = entry
+		}
+		entryRestoreOld[sandboxID] = oldEntry
 		if !entry.Policy.Empty() {
-			if m.iptables == nil {
-				// Pinned BPF state continues to enforce the old generation while
-				// the replacement is prepared. Resolve its ownership to the live
-				// endpoint, then use a fresh generation so derived domain state
-				// can be staged before the policy-map switch.
-				oldEntry = entry
-			}
 			entry.Generation++
 			if entry.Generation == 0 {
 				entry.Generation = 1
 			}
-		} else {
-			oldEntry = entry
 		}
-		entryRestoreOld[sandboxID] = oldEntry
 		resolved[sandboxID] = entry
+		if m.iptables == nil {
+			// Do not advance a BPF owner's durable generation until its
+			// replacement succeeds. A failed restore can be retried.
+			entry.Generation = oldEntry.Generation
+		}
 		// Publish the resolved ownership before reconciling inactive entries.
 		// cleanupEntryLocked uses this to refuse destructive cleanup when stale
 		// metadata collides with an active sandbox's current ifindex.
@@ -580,17 +586,21 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		return fmt.Errorf("reconcile restored network ACL state: %w", err)
 	}
 
-	for sandboxID, entry := range resolved {
-		if err := m.applyLocked(entryRestoreOld[sandboxID], entry, reconcileEndpoint); err != nil {
+	var evicted int64
+	for sandboxID := range resolved {
+		// Earlier handoffs may have reclaimed history from this owner.
+		entry := m.entries[sandboxID]
+		entry.Generation = resolved[sandboxID].Generation
+		n, err := m.applyPolicyWithRoom(sandboxID, entryRestoreOld[sandboxID], &entry, resolved)
+		if err != nil {
 			return errors.Join(
 				fmt.Errorf("restore network ACL for %s: %w", sandboxID, err),
 				m.persistLocked(),
 			)
 		}
-		if entry.PendingFDBRemoval {
-			entry.PendingFDBRemoval = false
-			m.entries[sandboxID] = entry
-		}
+		evicted += n
+		entry.PendingFDBRemoval = false
+		m.entries[sandboxID] = entry
 		m.sourceIndex[entry.IP] = sandboxID
 	}
 	if m.controlBridge != 0 {
@@ -608,6 +618,7 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 	if err := m.persistLocked(); err != nil {
 		return fmt.Errorf("persist restored network ACL state: %w", err)
 	}
+	m.domainStats.evictions.Add(evicted)
 	return nil
 }
 
@@ -755,7 +766,7 @@ func (m *Manager) setPolicy(sandboxID string, policy Policy, restoreDNS func() e
 	if err := m.persistEntry(sandboxID, &next); err != nil {
 		return fmt.Errorf("persist network ACL update for %s: %w", sandboxID, err)
 	}
-	err = m.applyLocked(old, next, replacePolicy)
+	evicted, err := m.applyPolicyWithRoom(sandboxID, old, &next, nil)
 	if err == nil && next.PendingFDBRemoval {
 		next.PendingFDBRemoval = false
 		err = wrapOptionalError("commit bridge pin removal", m.persistEntry(sandboxID, &next))
@@ -772,6 +783,7 @@ func (m *Manager) setPolicy(sandboxID string, policy Policy, restoreDNS func() e
 		return errors.Join(err, wrapOptionalError("roll back network ACL update", rollbackErr), wrapOptionalError("persist rolled-back network ACL update", persistErr))
 	}
 	m.publishEntry(sandboxID, next)
+	m.domainStats.evictions.Add(evicted)
 	return nil
 }
 
@@ -972,14 +984,11 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		}
 		empty := next
 		empty.DomainGrants = nil
-		if err := m.applyDomainGrantsLocked(empty, next); err != nil {
-			cleanupDomainErr := m.applyDomainGrantsLocked(next, empty)
-			cleanupErr := m.removeV3PolicyMapLocked(next.IfIndex)
-			return errors.Join(
-				fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err),
-				wrapOptionalError("remove staged derived domain grants", cleanupDomainErr),
-				wrapOptionalError("remove staged network ACL policy", cleanupErr),
-			)
+		if err := m.publishGrants(empty, next); err != nil {
+			if cleanup := m.removeV3PolicyMapLocked(next.IfIndex); cleanup != nil {
+				return fmt.Errorf("remove staged policy after %v: %w", err, cleanup)
+			}
+			return fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err)
 		}
 	}
 	if attach {
@@ -1001,12 +1010,8 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		// switching the policy first would create a transient allow window.
 		empty := next
 		empty.DomainGrants = nil
-		if err := m.applyDomainGrantsLocked(empty, next); err != nil {
-			cleanupErr := m.applyDomainGrantsLocked(next, empty)
-			return errors.Join(
-				fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err),
-				wrapOptionalError("remove staged derived domain grants", cleanupErr),
-			)
+		if err := m.publishGrants(empty, next); err != nil {
+			return fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err)
 		}
 		if mode == replacePolicy && active.DNSEpoch != 0 && value.DNSEpoch != 0 &&
 			active.TCPIncarnation == value.TCPIncarnation && active.Generation == old.Generation {
@@ -1207,9 +1212,7 @@ func (m *Manager) collectDynamicState(ifindex int, generation, retiredTCP, activ
 	fragments := deleteMatching(m.objects.Fragments, func(k *fragmentKey, _ *fragmentValue) bool {
 		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
 	})
-	domains := deleteMatching(m.objects.DomainPolicies, func(k *domainPolicyKey, _ *domainPolicyValue) bool {
-		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
-	})
+	domains := m.deleteDomainGeneration(uint32(ifindex), generation)
 	// A cookie alone cannot authorize a packet. Once the matching flows
 	// and fragments are gone, leave unused cookies to the bounded LRU.
 	return errors.Join(carryErr, connections, fragments, domains, m.clearPeerBarrier(uint32(ifindex)))
@@ -1496,8 +1499,8 @@ func (m *Manager) expireEntryGrants(id string) error {
 	next := current
 	next.DomainGrants = current.retainDomainGrants(now, nil)
 	next.Revision++
-	if err := m.applyDomainGrantsLocked(current, next); err != nil {
-		return errors.Join(err, m.applyDomainGrantsLocked(next, current))
+	if err := m.publishGrants(current, next); err != nil {
+		return err
 	}
 	if err := m.persistEntry(id, &next); err != nil {
 		return errors.Join(fmt.Errorf("persist expired grants for %s: %w", id, err), m.applyDomainGrantsLocked(next, current))
@@ -1563,11 +1566,6 @@ func (m *Manager) observeDNS(
 		return nil, err
 	}
 	now := time.Now()
-	replacedQuestions := make(map[string]struct{}, len(grantNames))
-	for _, name := range grantNames {
-		replacedQuestions[canonicalDNSName(name)] = struct{}{}
-	}
-
 	op, current, err := m.acquireOperation(sandboxID, false)
 	if err != nil {
 		return nil, err
@@ -1580,6 +1578,20 @@ func (m *Manager) observeDNS(
 		if !current.Policy.AllowDNS(name) {
 			return nil, fmt.Errorf("network policy changed while resolving DNS for %s", source)
 		}
+	}
+	// Only original A/ANY questions can replace grants. A matching
+	// question with an empty answer must still withdraw its old grant.
+	replacedQuestions := make(map[string]struct{}, len(grantNames))
+	for _, name := range grantNames {
+		for _, rule := range current.Policy.Traffic.Rules {
+			if rule.PeerDomain != "" && domainMatches(name, rule.PeerDomain, rule.PeerWildcard) {
+				replacedQuestions[canonicalDNSName(name)] = struct{}{}
+				break
+			}
+		}
+	}
+	if len(replacedQuestions) == 0 {
+		return rewritten, nil
 	}
 	previous := current
 	next := current
@@ -1601,19 +1613,25 @@ func (m *Manager) observeDNS(
 			}
 		}
 	}
-	next.DomainGrants = deduplicateDomainGrants(next.DomainGrants)
+	var evicted int64
+	next.DomainGrants, evicted = compactDomainGrants(next.DomainGrants)
 	if len(next.DomainGrants) > maxDerivedDomainGrants {
 		return nil, fmt.Errorf("sandbox %s has %d derived domain grants; maximum is %d", sandboxID, len(next.DomainGrants), maxDerivedDomainGrants)
 	}
-	if err := m.applyDomainGrantsLocked(previous, next); err != nil {
-		rollbackErr := m.applyDomainGrantsLocked(next, previous)
-		return nil, errors.Join(err, rollbackErr)
-	}
-	if err := m.persistEntry(sandboxID, &next); err != nil {
+	if err := m.publishGrants(previous, next); err != nil {
+		n, err := m.retryWithDomainRoom(sandboxID, previous, &next, err, nil)
+		if err != nil {
+			return nil, err
+		}
+		evicted += n
+	} else if err := m.persistEntry(sandboxID, &next); err != nil {
 		rollbackErr := m.applyDomainGrantsLocked(next, previous)
 		return nil, errors.Join(fmt.Errorf("persist DNS grants for %s: %w", sandboxID, err), rollbackErr)
 	}
 	m.publishEntry(sandboxID, next)
+	if evicted != 0 && m.iptables == nil {
+		m.domainStats.evictions.Add(evicted)
+	}
 	return rewritten, nil
 }
 
@@ -1630,6 +1648,11 @@ func policyHasDomainRules(policy Policy) bool {
 }
 
 func deduplicateDomainGrants(grants []persistedDomainGrant) []persistedDomainGrant {
+	kept, _ := compactDomainGrants(grants)
+	return kept
+}
+
+func compactDomainGrants(grants []persistedDomainGrant) ([]persistedDomainGrant, int64) {
 	type grantKey struct {
 		question string
 		ip       string
@@ -1666,9 +1689,17 @@ func deduplicateDomainGrants(grants []persistedDomainGrant) []persistedDomainGra
 	// Never evict a live rule, including DENY. Leave live overflow for
 	// the caller to reject before publishing any part of the answer.
 	if len(out) > maxDerivedDomainGrants && out[maxDerivedDomainGrants].ExpiresAt == 0 {
+		dropped := make(map[string]struct{})
+		for _, g := range out[maxDerivedDomainGrants:] {
+			dropped[g.IP] = struct{}{}
+		}
 		out = out[:maxDerivedDomainGrants]
+		for _, g := range out {
+			delete(dropped, g.IP)
+		}
+		return out, int64(len(dropped))
 	}
-	return out
+	return out, 0
 }
 
 type grantKey struct {
@@ -1770,7 +1801,7 @@ func (m *Manager) renewDomainGrants(entry persistedEntry, previous, next map[dom
 	}
 	for key, value := range next {
 		if value != previous[key] {
-			if err := m.objects.DomainPolicies.Update(&key, &value, ebpf.UpdateExist); err != nil {
+			if err := m.writeDomain(key, &value, ebpf.UpdateExist); err != nil {
 				return false
 			}
 		}
@@ -1881,6 +1912,14 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	}
 
 	err = m.replaceDomainPeers(changed, previousValues, nextValues, changes.invalidate)
+	// A capacity error reaches here only after every affected map key
+	// was restored. Finish this peer-scoped update normally. Expanding
+	// its barrier to the entire endpoint would drop unrelated traffic.
+	// A pre-existing repair barrier must still fail closed.
+	var full *domainMapFull
+	if active.UpdateBarrier == barrierPeers && errors.As(err, &full) {
+		err = nil
+	}
 	if err != nil {
 		active.UpdateBarrier = barrierAll
 	} else {
@@ -1894,12 +1933,22 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	}
 	if publishErr := m.objects.Policies.Update(index, &active, ebpf.UpdateExist); publishErr != nil {
 		// The barrier is still live. Keep its exact keys for repair.
-		return errors.Join(err, fmt.Errorf("publish DNS update: %w", publishErr))
+		if err != nil {
+			return fmt.Errorf("publish DNS update after %v: %w", err, publishErr)
+		}
+		return fmt.Errorf("publish DNS update: %w", publishErr)
 	}
 	if err != nil {
 		return err
 	}
-	return m.clearPeerBarrier(index)
+	if err := m.clearPeerBarrier(index); err != nil {
+		return err
+	}
+	if full != nil {
+		full.rolledBack = true
+		return full
+	}
+	return nil
 }
 
 const (
@@ -1955,14 +2004,25 @@ func (m *Manager) replaceDomainPeers(
 	}
 	apply := func(key domainPolicyKey, values map[domainPolicyKey]domainPolicyValue) error {
 		if value, ok := values[key]; ok {
-			return m.objects.DomainPolicies.Put(&key, &value)
+			return m.writeDomain(key, &value, ebpf.UpdateAny)
 		}
-		return deletePeerKey(m.objects.DomainPolicies, key)
+		return m.deleteDomainKey(key)
 	}
 	// Old decisions stay in the bounded LRUs until reuse, eviction or
 	// endpoint cleanup. Never walk node-wide maps under a DNS barrier.
 	for i, key := range changed {
 		err := apply(key, next)
+		if errors.Is(err, unix.E2BIG) {
+			// Only pending insertions require space. Updates of existing
+			// peers and multiple rules for one IP occupy no extra keys.
+			missing := 0
+			for _, pending := range changed[i:] {
+				if _, exists := previous[pending]; !exists {
+					missing++
+				}
+			}
+			err = &domainMapFull{cause: err, missing: missing}
+		}
 		// Retiring a TCP selector alone cannot invalidate UDP state.
 		if err == nil && invalidate != nil {
 			if _, reset := invalidate[uint32IPv4(key.PeerIP).String()]; !reset {
@@ -1973,8 +2033,12 @@ func (m *Manager) replaceDomainPeers(
 			err = deletePeerKey(m.objects.PeerEpochs, key)
 		}
 		if err != nil {
+			var rollback error
 			for j := i; j >= 0; j-- {
-				err = errors.Join(err, apply(changed[j], previous))
+				rollback = errors.Join(rollback, apply(changed[j], previous))
+			}
+			if rollback != nil {
+				return fmt.Errorf("rollback domain update after %v: %w", err, rollback)
 			}
 			return fmt.Errorf("update derived domain peer: %w", err)
 		}

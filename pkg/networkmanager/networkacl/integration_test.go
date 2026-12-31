@@ -555,6 +555,43 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
+func TestIntegrationDomainKeyRetirement(t *testing.T) {
+	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1)}
+	require.NoError(t, m.loadBPF())
+	old := domainPolicyKey{IfIndex: 4405, Generation: 1, PeerIP: 1}
+	current := domainPolicyKey{IfIndex: old.IfIndex, Generation: 2, PeerIP: old.PeerIP}
+	other := domainPolicyKey{IfIndex: 4406, Generation: 1, PeerIP: old.PeerIP}
+	// Simulate a previous daemon that left pinned keys without records.
+	for _, key := range []domainPolicyKey{old, current, other} {
+		require.NoError(t, m.objects.DomainPolicies.Put(key, domainPolicyValue{}))
+	}
+	require.NoError(t, m.objects.close())
+	m = &Manager{bridgeIP: m.bridgeIP}
+	require.NoError(t, m.loadBPF())
+	defer m.objects.close()
+	added := domainPolicyKey{IfIndex: old.IfIndex, Generation: 1, PeerIP: 2}
+	require.NoError(t, m.writeDomain(added, &domainPolicyValue{}, ebpf.UpdateAny))
+	// A failed delete must still be reachable on the next cleanup.
+	table, err := m.objects.DomainPolicies.Clone()
+	require.NoError(t, err)
+	require.NoError(t, m.objects.DomainPolicies.Close())
+	require.Error(t, m.deleteDomainGeneration(old.IfIndex, old.Generation))
+	m.objects.DomainPolicies = table
+	require.NoError(t, m.deleteDynamicStateLocked(int(old.IfIndex), old.Generation, 0))
+	var value domainPolicyValue
+	for _, key := range []domainPolicyKey{old, added} {
+		require.ErrorIs(t, table.Lookup(key, &value), ebpf.ErrKeyNotExist)
+	}
+	require.NoError(t, table.Lookup(current, &value))
+	require.NoError(t, m.deleteDynamicStateLocked(int(old.IfIndex), 0, 0))
+	require.ErrorIs(t, table.Lookup(current, &value), ebpf.ErrKeyNotExist)
+	require.Nil(t, m.keysForEndpoint(old.IfIndex))
+	require.NoError(t, table.Lookup(other, &value))
+	require.NoError(t, table.Delete(other))
+	require.NoError(t, m.deleteDomainGeneration(other.IfIndex, 0))
+	require.Nil(t, m.keysForEndpoint(other.IfIndex))
+}
+
 func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
 	host := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "aclrestore0"}}
 	require.NoError(t, netlink.LinkAdd(host))

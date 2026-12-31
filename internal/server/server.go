@@ -1388,6 +1388,9 @@ func NewSandboxService(cfg config.Config) (result SandboxService, retErr error) 
 
 	// Reporting starts after the parent ceiling and memory readers are installed.
 	if nodeResMod != nil {
+		if s.aclMgr != nil {
+			nodeResMod.RegisterDomainMapMetrics(s.aclMgr.DomainMapSnapshot)
+		}
 		if err := nodeResMod.Start(); err != nil {
 			return nil, fmt.Errorf("node-resource module start: %w", err)
 		}
