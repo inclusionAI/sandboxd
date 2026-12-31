@@ -343,7 +343,14 @@ func syncCheckpointOutput(ctx context.Context, root string, inventory *inventory
 	if err := syncCheckpointFile(filepath.Dir(root)); err != nil {
 		return err
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Reading out the inventory cannot certify a partial or failed walk.
+	if inventory != nil && inventory.result != nil {
+		inventory.result.TreeSynced = true
+	}
+	return nil
 }
 
 func syncCheckpointDirectory(ctx context.Context, dir string, inventory *inventoryBuilder) error {

@@ -20,7 +20,7 @@ import (
 
 func TestReservedTreeInventory(t *testing.T) {
 	const receiptAttempt = "ea86f962-13e5-402a-9ad2-d8484a7f2131"
-	for _, mode := range []string{"success", "legacy", "disabled", "wrong-root", "no-attempt", "duplicate-attempt", "invalid-attempt", "oversize", "replaced", "symlink"} {
+	for _, mode := range []string{"success", "legacy", "disabled", "wrong-root", "no-attempt", "duplicate-attempt", "duplicate-root", "invalid-attempt", "oversize", "replaced", "symlink"} {
 		t.Run(mode, func(t *testing.T) {
 			const id = "online-inventory"
 			h := &retainedStopTestHandler{checkpointTestHandler: newCheckpointTestHandler()}
@@ -40,6 +40,8 @@ func TestReservedTreeInventory(t *testing.T) {
 				md.Delete("x-checkpoint-attempt-v1")
 			case "duplicate-attempt":
 				md.Append("x-checkpoint-attempt-v1", receiptAttempt)
+			case "duplicate-root":
+				md.Append("x-checkpoint-inventory-v1", md.Get("x-checkpoint-inventory-v1")[0])
 			case "invalid-attempt":
 				md.Set("x-checkpoint-attempt-v1", "invalid")
 			case "wrong-root":
@@ -94,4 +96,39 @@ func TestReservedTreeInventory(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The declaration is read before the last member. A matching digest alone
+// must not make a failed or interrupted walk eligible for handoff.
+func TestInventoryRequiresCompleteSync(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(root, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, svc.CheckpointDependenciesFile), []byte("declaration"), 0600))
+	require.NoError(t, os.Symlink(".", filepath.Join(root, "z-invalid")))
+	info, err := os.Lstat(root)
+	require.NoError(t, err)
+	st := info.Sys().(*syscall.Stat_t)
+	b := &inventoryBuilder{root: root, initial: info, result: &runtime.CheckpointInventoryV1{Device: uint64(st.Dev)}}
+	require.Error(t, syncCheckpointOutput(t.Context(), root, b))
+	require.NotNil(t, b.result)
+	require.Len(t, b.result.DependenciesSha256, sha256.Size)
+	require.Nil(t, b.complete())
+}
+
+func TestInventoryEntryLimitDiscardsEntireList(t *testing.T) {
+	root := t.TempDir()
+	info, err := os.Lstat(root)
+	require.NoError(t, err)
+	st := info.Sys().(*syscall.Stat_t)
+	b := &inventoryBuilder{root: root, initial: info, result: &runtime.CheckpointInventoryV1{Device: uint64(st.Dev)}}
+	b.add(root, info)
+	for i := 1; i < 512; i++ {
+		b.add(filepath.Join(root, fmt.Sprint(i)), info)
+	}
+	require.NotNil(t, b.result)
+	require.Len(t, b.result.Entries, 512)
+	b.add(filepath.Join(root, "overflow"), info)
+	require.Nil(t, b.result)
+	b.add(filepath.Join(root, "later"), info)
+	require.Nil(t, b.complete())
 }

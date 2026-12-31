@@ -94,9 +94,8 @@ func (b *inventoryBuilder) bind(file *os.File) {
 }
 
 func (b *inventoryBuilder) complete() *runtime.CheckpointInventoryV1 {
-	if b == nil || b.result == nil || len(b.result.DependenciesSha256) == 0 {
+	if b == nil || b.result == nil || !b.result.TreeSynced || len(b.result.DependenciesSha256) != sha256.Size {
 		return nil
 	}
-	b.result.TreeSynced = true
 	return b.result
 }
