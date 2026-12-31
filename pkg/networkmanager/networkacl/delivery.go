@@ -54,24 +54,51 @@ func (m *Manager) unchangedProxyPolicy(old persistedEntry, next Policy) (bool, e
 	return true, m.syncDeliveryPort(old, true)
 }
 
-// A revision can reorder or change the endpoint rules while clients still
-// cache DNS answers. Re-project only unexpired observations in this same
-// instance. Never extend their original deadlines or reuse old rule indices.
-func projectGrants(grants []persistedDomainGrant, p Policy) ([]persistedDomainGrant, error) {
+// Re-project live observations under the new policy without changing TTLs.
+// Delivery-only history follows an existing domain and port selector across
+// reordering, never a newly added rule or an old numeric rule index.
+func projectGrants(old persistedEntry, p Policy) ([]persistedDomainGrant, error) {
 	if !policyHasDomainRules(p) {
 		return nil, nil
 	}
 	now := time.Now().UnixNano()
 	type observation struct{ question, ip string }
-	valid := make(map[observation]int64)
-	for _, g := range grants {
+	valid := make(map[observation]persistedDomainGrant)
+	type proxyTarget struct {
+		domain      string
+		wildcard    bool
+		first, last uint16
+	}
+	target := func(r TrafficRule) proxyTarget {
+		first, last := r.PeerPorts()
+		return proxyTarget{r.PeerDomain, r.PeerWildcard, first, last}
+	}
+	proxies := make(map[proxyTarget]uint16)
+	for i, r := range p.Traffic.Rules {
+		if r.Proxy && r.PeerDomain != "" {
+			proxies[target(r)] = uint16(i)
+		}
+	}
+	var history []persistedDomainGrant
+	for _, g := range old.DomainGrants {
 		k := observation{g.Question, g.IP}
-		if g.ExpiresAt > now && g.ExpiresAt > valid[k] {
-			valid[k] = g.ExpiresAt
+		if g.ExpiresAt > now {
+			if g.ExpiresAt > valid[k].ExpiresAt {
+				valid[k] = g
+			}
+			continue
+		}
+		if old.Policy.Traffic == nil || int(g.RuleIndex) >= len(old.Policy.Traffic.Rules) {
+			continue
+		}
+		r := old.Policy.Traffic.Rules[g.RuleIndex]
+		if index, ok := proxies[target(r)]; ok && r.Proxy && p.AllowDNS(g.Question) {
+			g.RuleIndex, g.ExpiresAt = index, 0
+			history = append(history, g)
 		}
 	}
 	var out []persistedDomainGrant
-	for k, deadline := range valid {
+	for k, g := range valid {
 		if !p.AllowDNS(k.question) {
 			continue
 		}
@@ -80,9 +107,10 @@ func projectGrants(grants []persistedDomainGrant, p Policy) ([]persistedDomainGr
 				if len(out) >= maxDerivedDomainGrants {
 					return nil, fmt.Errorf("delivery update exceeds derived domain grant limit")
 				}
-				out = append(out, persistedDomainGrant{Question: k.question, IP: k.ip, ExpiresAt: deadline, RuleIndex: uint16(i)})
+				g.RuleIndex = uint16(i)
+				out = append(out, g)
 			}
 		}
 	}
-	return deduplicateDomainGrants(out), nil
+	return deduplicateDomainGrants(append(out, history...)), nil
 }

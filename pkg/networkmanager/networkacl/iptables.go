@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -765,7 +766,7 @@ func (b *iptablesBackend) compileRulesForSandbox(
 		if rule.PeerDomain != "" && (sandboxIP == nil || direction != directionEgress) {
 			continue
 		}
-		compiled := iptablesMatch(policy, indexed.index, direction, generation, sandboxIP)
+		compiled := iptablesMatch(policy.SchemaVersion, rule, indexed.index, direction, generation, sandboxIP)
 		if rule.Action == actionDeny {
 			compiled = append(compiled, "-j", "DROP")
 		} else if stateful {
@@ -814,14 +815,26 @@ func domainSetName(ip net.IP, generation uint64, ruleIndex int, temporary bool) 
 	)
 }
 
-func (b *iptablesBackend) ensureDomainSets(ip net.IP, generation uint64, policy Policy) error {
-	if policy.Traffic == nil {
-		return nil
-	}
+// Filter owns the timed rule sets [0, maxTrafficRules). Mangle uses the
+// second range so a retained IP can never match an expired ACL permission.
+func proxySetIndex(index int) int { return maxTrafficRules + index }
+
+func domainSetIndices(policy Policy) []int {
+	var indices []int
 	for index, rule := range policy.Traffic.Rules {
 		if rule.PeerDomain == "" {
 			continue
 		}
+		indices = append(indices, index)
+		if rule.Proxy {
+			indices = append(indices, proxySetIndex(index))
+		}
+	}
+	return indices
+}
+
+func (b *iptablesBackend) ensureDomainSets(ip net.IP, generation uint64, policy Policy) error {
+	for _, index := range domainSetIndices(policy) {
 		name := domainSetName(ip, generation, index, false)
 		if err := b.ipset.Run(
 			"create", name, "hash:ip", "family", "inet", "timeout",
@@ -847,10 +860,7 @@ func (b *iptablesBackend) deleteDomainSets(ip net.IP, generation uint64, policy 
 		existing[name] = struct{}{}
 	}
 	var errs []error
-	for index, rule := range policy.Traffic.Rules {
-		if rule.PeerDomain == "" {
-			continue
-		}
+	for _, index := range domainSetIndices(policy) {
 		for _, temporary := range []bool{false, true} {
 			name := domainSetName(ip, generation, index, temporary)
 			if _, ok := existing[name]; !ok {
@@ -889,7 +899,9 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 	if next.Policy.Traffic == nil || !policyHasDomainRules(next.Policy) {
 		return nil
 	}
-	changed := changedIPSetPeers(previous, next)
+	old, fresh := domainDeadlines(previous), domainDeadlines(next)
+	changes := changedDomainPeers(old, fresh)
+	changed := changes.peers
 	if len(changed) == 0 {
 		return nil
 	}
@@ -909,9 +921,9 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 	}
 	active := out && in
 	if active {
-		old, fresh := ipsetDeadlines(previous, changed), ipsetDeadlines(next, changed)
 		for peer := range b.renewIPSetGrants(ip, next.Generation, old, fresh) {
 			delete(changed, peer)
+			delete(changes.invalidate, peer)
 		}
 		if len(changed) == 0 {
 			return nil
@@ -925,7 +937,7 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 		if b.batch != nil {
 			egress, ingress = stableEgress, stableIngress
 		}
-		guards := domainPeerGuards(ip, egress, ingress, changed)
+		guards := b.domainPeerGuards(ip, egress, ingress, changed, next.Policy)
 		defer func() {
 			if result == nil {
 				result = b.changePeerGuards(guards, false)
@@ -951,7 +963,7 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 	if err := b.stageDomainGrants(next); err != nil {
 		return err
 	}
-	if err := b.deleteConntrackPeers(ip, changed, next.Policy.RequiresProxy()); err != nil {
+	if err := b.deleteConntrackPeers(ip, changes.invalidate, next.Policy.RequiresProxy()); err != nil {
 		return err
 	}
 	if active {
@@ -970,16 +982,28 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 // Match packet addresses and both sides of DNAT before ESTABLISHED/RELATED.
 // Like conntrack cleanup, only inspect tuples originating in this sandbox.
 // A self-address answer must not catch connections initiated by the node.
-func domainPeerGuards(ip net.IP, egress, ingress string, peers map[string]struct{}) []iptablesHook {
+func (b *iptablesBackend) domainPeerGuards(ip net.IP, egress, ingress string, peers map[string]struct{}, policy Policy) []iptablesHook {
 	source := ip.String()
 	var rules []iptablesHook
 	for peer := range peers {
-		for _, dir := range []struct{ chain, flag string }{{egress, "-d"}, {ingress, "-s"}} {
-			rules = append(rules, iptablesHook{dir.chain, []string{dir.flag, peer, "-j", dropBarrierChain}})
+		var guard peerGuard
+		if peer == b.bridgeIP.String() {
+			guard = gatewayGuard(policy)
+		}
+		for _, dir := range []struct{ chain, flag, port string }{{egress, "-d", "--dport"}, {ingress, "-s", "--sport"}} {
+			addr := []string{dir.flag, peer}
+			ct := []string{"-m", "conntrack"}
+			if guard.First != 0 {
+				rules = append(rules, iptablesHook{dir.chain, []string{dir.flag, peer, "-p", "tcp", "-m", "tcp",
+					dir.port, iptablesPortRange(guard.First, guard.Last), "-j", dropBarrierChain}})
+				addr = append(addr, "!", "-p", "tcp")
+				// Direct traffic is covered above. Keep both tuple guards
+				// when translation or a related flow can hide the peer.
+				ct = append(ct, "--ctstate", "RELATED,DNAT")
+			}
+			rules = append(rules, iptablesHook{dir.chain, append(addr, "-j", dropBarrierChain)})
 			for _, field := range []string{"--ctorigdst", "--ctreplsrc"} {
-				rules = append(rules, iptablesHook{dir.chain, []string{
-					"-m", "conntrack", "--ctorigsrc", source, field, peer, "-j", dropBarrierChain,
-				}})
+				rules = append(rules, iptablesHook{dir.chain, append(ct, "--ctorigsrc", source, field, peer, "-j", dropBarrierChain)})
 			}
 		}
 	}
@@ -1013,23 +1037,6 @@ func (b *iptablesBackend) changePeerGuards(guards []iptablesHook, install bool) 
 func ipsetTTL(expiresAt int64) int {
 	remaining := time.Until(time.Unix(0, expiresAt))
 	return min(int((remaining+time.Second-1)/time.Second), int(maxDomainGrantTTL))
-}
-
-type grantKey struct {
-	peer      string
-	ruleIndex uint16
-}
-
-func ipsetDeadlines(entry persistedEntry, changed map[string]struct{}) map[grantKey]int64 {
-	deadlines := make(map[grantKey]int64, len(changed))
-	for _, grant := range entry.DomainGrants {
-		if _, ok := changed[grant.IP]; !ok {
-			continue
-		}
-		key := grantKey{peer: grant.IP, ruleIndex: grant.RuleIndex}
-		deadlines[key] = max(deadlines[key], grant.ExpiresAt)
-	}
-	return deadlines
 }
 
 // Return only peers renewed in place. Every rule for a peer must stay
@@ -1131,6 +1138,21 @@ func (b *iptablesBackend) prepareDomainGrantSets(entry persistedEntry) (net.IP, 
 		}
 		var timed strings.Builder
 		prepared = append(prepared, index)
+		if index >= maxTrafficRules {
+			// Batch the bounded history in one process. A zero ipset timeout
+			// lasts until this selector is replaced or the endpoint removed.
+			var batch strings.Builder
+			for address := range sets[index] {
+				fmt.Fprintf(&batch, "add %s %s timeout 0\n", temporary, address)
+			}
+			if batch.Len() > 0 {
+				if err := b.ipset.Restore(batch.String()); err != nil {
+					b.destroyTemporarySets(ip, entry.Generation, prepared)
+					return nil, nil, err
+				}
+			}
+			continue
+		}
 		for address, expiresAt := range sets[index] {
 			seconds := ipsetTTL(expiresAt)
 			if seconds > 0 {
@@ -1175,22 +1197,26 @@ func compileIPSetGrants(entry persistedEntry) (map[int]map[string]int64, error) 
 	if entry.Policy.Traffic == nil {
 		return sets, nil
 	}
-	for index, rule := range entry.Policy.Traffic.Rules {
-		if rule.PeerDomain != "" {
-			sets[index] = make(map[string]int64)
-		}
+	for _, index := range domainSetIndices(entry.Policy) {
+		sets[index] = make(map[string]int64)
 	}
 	now := time.Now().UnixNano()
 	for _, grant := range entry.DomainGrants {
 		index := int(grant.RuleIndex)
-		if grant.ExpiresAt <= now || index >= len(entry.Policy.Traffic.Rules) ||
-			entry.Policy.Traffic.Rules[index].PeerDomain == "" {
+		if sets[index] == nil || index >= maxTrafficRules {
+			continue
+		}
+		delivery := sets[proxySetIndex(index)]
+		if grant.ExpiresAt <= now && delivery == nil {
 			continue
 		}
 		if net.ParseIP(grant.IP).To4() == nil {
 			return nil, fmt.Errorf("persisted domain grant IP %q is not IPv4", grant.IP)
 		}
-		if grant.ExpiresAt > sets[index][grant.IP] {
+		if delivery != nil {
+			delivery[grant.IP] = 0
+		}
+		if grant.ExpiresAt > now && grant.ExpiresAt > sets[index][grant.IP] {
 			sets[index][grant.IP] = grant.ExpiresAt
 		}
 	}
@@ -1201,39 +1227,6 @@ func (b *iptablesBackend) destroyTemporarySets(ip net.IP, generation uint64, ind
 	for _, index := range indices {
 		_ = b.ipset.Run("destroy", domainSetName(ip, generation, index, true))
 	}
-}
-
-func changedIPSetPeers(previous, next persistedEntry) map[string]struct{} {
-	type grantKey struct {
-		peer      string
-		ruleIndex uint16
-	}
-	previousGrants := make(map[grantKey]int64)
-	nextGrants := make(map[grantKey]int64)
-	for _, grant := range previous.DomainGrants {
-		key := grantKey{peer: grant.IP, ruleIndex: grant.RuleIndex}
-		if grant.ExpiresAt > previousGrants[key] {
-			previousGrants[key] = grant.ExpiresAt
-		}
-	}
-	for _, grant := range next.DomainGrants {
-		key := grantKey{peer: grant.IP, ruleIndex: grant.RuleIndex}
-		if grant.ExpiresAt > nextGrants[key] {
-			nextGrants[key] = grant.ExpiresAt
-		}
-	}
-	changed := make(map[string]struct{})
-	for key, expiry := range previousGrants {
-		if nextGrants[key] != expiry {
-			changed[key.peer] = struct{}{}
-		}
-	}
-	for key, expiry := range nextGrants {
-		if previousGrants[key] != expiry {
-			changed[key.peer] = struct{}{}
-		}
-	}
-	return changed
 }
 
 func (b *iptablesBackend) deleteConntrackPeers(sandboxIP net.IP, peers map[string]struct{}, keepTCP bool) error {
@@ -1340,23 +1333,64 @@ func (b *iptablesBackend) stableIsCanonical(stable, target string) (bool, error)
 
 // Only accept the conditional jumps emitted by domainPeerGuards. The
 // iptables listing can render a single packet address with a /32 suffix.
-func isDomainPeerGuard(stable string, spec []string) bool {
+func (b *iptablesBackend) isDomainPeerGuard(stable string, spec []string) bool {
 	if len(spec) < 4 || spec[len(spec)-2] != "-j" || spec[len(spec)-1] != dropBarrierChain {
 		return false
 	}
-	peer, err := netip.ParseAddr(strings.TrimSuffix(spec[len(spec)-3], "/32"))
-	if err != nil || !peer.Is4() {
+	spec = spec[:len(spec)-2]
+	if spec[0] == "-d" || spec[0] == "-s" {
+		var port string
+		switch {
+		case spec[0] == "-d" && strings.HasSuffix(stable, "-E"):
+			port = "--dport"
+		case spec[0] == "-s" && strings.HasSuffix(stable, "-I"):
+			port = "--sport"
+		default:
+			return false
+		}
+		peer, err := netip.ParseAddr(strings.TrimSuffix(spec[1], "/32"))
+		if err != nil || !peer.Is4() {
+			return false
+		}
+		if len(spec) == 2 {
+			return true
+		}
+		if !b.bridgeIP.Equal(peer.AsSlice()) {
+			return false
+		}
+		if slices.Equal(spec[2:], []string{"!", "-p", "tcp"}) {
+			return true
+		}
+		if len(spec) != 8 || !slices.Equal(spec[2:7], []string{"-p", "tcp", "-m", "tcp", port}) {
+			return false
+		}
+		first, last, ranged := strings.Cut(spec[7], ":")
+		lo, err := strconv.ParseUint(first, 10, 16)
+		if err != nil || lo == 0 {
+			return false
+		}
+		if !ranged {
+			return true
+		}
+		hi, err := strconv.ParseUint(last, 10, 16)
+		return err == nil && lo < hi
+	}
+	if spec[0] != "-m" || spec[1] != "conntrack" {
 		return false
 	}
-	if len(spec) == 4 {
-		return (spec[0] == "-d" && strings.HasSuffix(stable, "-E")) ||
-			(spec[0] == "-s" && strings.HasSuffix(stable, "-I"))
+	spec = spec[2:]
+	scoped := len(spec) == 6 && spec[0] == "--ctstate" && spec[1] == "RELATED,DNAT"
+	if scoped {
+		spec = spec[2:]
 	}
-	if len(spec) != 8 || spec[0] != "-m" || spec[1] != "conntrack" || spec[2] != "--ctorigsrc" ||
-		(spec[4] != "--ctorigdst" && spec[4] != "--ctreplsrc") {
+	if len(spec) != 4 || spec[0] != "--ctorigsrc" || (spec[2] != "--ctorigdst" && spec[2] != "--ctreplsrc") {
 		return false
 	}
-	src, err := netip.ParseAddr(strings.TrimSuffix(spec[3], "/32"))
+	peer, err := netip.ParseAddr(strings.TrimSuffix(spec[3], "/32"))
+	if err != nil || !peer.Is4() || scoped && !b.bridgeIP.Equal(peer.AsSlice()) {
+		return false
+	}
+	src, err := netip.ParseAddr(strings.TrimSuffix(spec[1], "/32"))
 	if err != nil || !src.Is4() {
 		return false
 	}
@@ -1393,7 +1427,7 @@ func (b *iptablesBackend) forceStableBarrier(stable string) error {
 			continue
 		}
 		fields := strings.Fields(rule)
-		if len(fields) < 2 || fields[0] != "-A" || fields[1] != stable || !isDomainPeerGuard(stable, fields[2:]) {
+		if len(fields) < 2 || fields[0] != "-A" || fields[1] != stable || !b.isDomainPeerGuard(stable, fields[2:]) {
 			return fmt.Errorf("network ACL chain %s has an invalid dispatcher rule %q", stable, rule)
 		}
 		stale = append(stale, fields[2:])
@@ -1684,8 +1718,7 @@ func endpointTupleMatches(endpoint, forwardSource, forwardDestination, reverseSo
 		reverseSource.Equal(endpoint) || reverseDestination.Equal(endpoint)
 }
 
-func iptablesMatch(policy Policy, index int, direction uint8, generation uint64, sandboxIP net.IP) []string {
-	rule := policy.Traffic.Rules[index]
+func iptablesMatch(schema uint32, rule TrafficRule, index int, direction uint8, generation uint64, sandboxIP net.IP) []string {
 	compiled := make([]string, 0, 14)
 	protocol := protocolName(rule.Protocol)
 	if protocol != "" {
@@ -1700,7 +1733,7 @@ func iptablesMatch(policy Policy, index int, direction uint8, generation uint64,
 			peerFlag = "-s"
 		}
 		prefix := rule.PeerPrefix
-		if prefix == 0 && policy.SchemaVersion != networkPolicySchemaV2 {
+		if prefix == 0 && schema != networkPolicySchemaV2 {
 			prefix = 32
 		}
 		peerNetwork := net.IP(rule.PeerIP[:]).String()

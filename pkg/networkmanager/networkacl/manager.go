@@ -87,10 +87,13 @@ type persistedEntry struct {
 }
 
 type persistedDomainGrant struct {
-	Question  string `json:"question"`
-	IP        string `json:"ip"`
+	Question string `json:"question"`
+	IP       string `json:"ip"`
+	// Zero retains only the PROXY path. It never grants access.
 	ExpiresAt int64  `json:"expires_at_unix_nano"`
 	RuleIndex uint16 `json:"rule_index"`
+	// Endpoint revision of the last DNS answer, independent of its TTL.
+	LearnedAt uint64 `json:"learned_at_revision,omitempty"`
 }
 
 type persistedState struct {
@@ -288,6 +291,8 @@ type Manager struct {
 
 	// Entries outlive a failed publish until repair or endpoint cleanup.
 	stagedPeers sync.Map // ifindex -> []domainPolicyKey
+	domainKeys  sync.Map // ifindex -> domainKeySet, guarded by the endpoint operation
+	domainStats domainMapStats
 }
 
 func New(config Config) (*Manager, error) {
@@ -437,7 +442,10 @@ func (m *Manager) loadBPF() error {
 	key := uint32(0)
 	value := ipv4Value(m.bridgeIP)
 	if err := m.objects.Config.Update(&key, &value, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("configure network ACL bridge IP: %w", err)
+		return errors.Join(fmt.Errorf("configure network ACL bridge IP: %w", err), m.objects.close())
+	}
+	if err := m.indexPinnedDomains(); err != nil {
+		return errors.Join(fmt.Errorf("index pinned domain keys: %w", err), m.objects.close())
 	}
 	return nil
 }
@@ -535,25 +543,32 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		entry.tcpNames = nil
 		if entry.Policy.RequiresProxy() {
 			entry.tcpNames = &tcpNames{}
+			// A same-manager restore replaces the incarnation but not
+			// the unpinned maps. Retain cleanup keys through a retry,
+			// without inheriting the old name observations.
+			if oldEntry.tcpNames != nil && oldEntry.IfIndex == entry.IfIndex {
+				entry.tcpNames.staged = oldEntry.tcpNames.staged
+			}
 		}
 		entry.Revision++
+		if m.iptables == nil || entry.Policy.Empty() {
+			// Pinned BPF state still enforces the old generation on the
+			// live endpoint while the new generation is being staged.
+			oldEntry = entry
+		}
+		entryRestoreOld[sandboxID] = oldEntry
 		if !entry.Policy.Empty() {
-			if m.iptables == nil {
-				// Pinned BPF state continues to enforce the old generation while
-				// the replacement is prepared. Resolve its ownership to the live
-				// endpoint, then use a fresh generation so derived domain state
-				// can be staged before the policy-map switch.
-				oldEntry = entry
-			}
 			entry.Generation++
 			if entry.Generation == 0 {
 				entry.Generation = 1
 			}
-		} else {
-			oldEntry = entry
 		}
-		entryRestoreOld[sandboxID] = oldEntry
 		resolved[sandboxID] = entry
+		if m.iptables == nil {
+			// Do not advance a BPF owner's durable generation until its
+			// replacement succeeds. A failed restore can be retried.
+			entry.Generation = oldEntry.Generation
+		}
 		// Publish the resolved ownership before reconciling inactive entries.
 		// cleanupEntryLocked uses this to refuse destructive cleanup when stale
 		// metadata collides with an active sandbox's current ifindex.
@@ -577,17 +592,21 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		return fmt.Errorf("reconcile restored network ACL state: %w", err)
 	}
 
-	for sandboxID, entry := range resolved {
-		if err := m.applyLocked(entryRestoreOld[sandboxID], entry, reconcileEndpoint); err != nil {
+	var evicted int64
+	for sandboxID := range resolved {
+		// Earlier handoffs may have reclaimed history from this owner.
+		entry := m.entries[sandboxID]
+		entry.Generation = resolved[sandboxID].Generation
+		n, err := m.applyPolicyWithRoom(sandboxID, entryRestoreOld[sandboxID], &entry, resolved)
+		if err != nil {
 			return errors.Join(
 				fmt.Errorf("restore network ACL for %s: %w", sandboxID, err),
 				m.persistLocked(),
 			)
 		}
-		if entry.PendingFDBRemoval {
-			entry.PendingFDBRemoval = false
-			m.entries[sandboxID] = entry
-		}
+		evicted += n
+		entry.PendingFDBRemoval = false
+		m.entries[sandboxID] = entry
 		m.sourceIndex[entry.IP] = sandboxID
 	}
 	if m.controlBridge != 0 {
@@ -605,6 +624,7 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 	if err := m.persistLocked(); err != nil {
 		return fmt.Errorf("persist restored network ACL state: %w", err)
 	}
+	m.domainStats.evictions.Add(evicted)
 	return nil
 }
 
@@ -738,7 +758,7 @@ func (m *Manager) setPolicy(sandboxID string, policy Policy, restoreDNS func() e
 	next.KernelPolicyAbsent = false
 	next.DomainGrants = nil
 	if old.Policy.RequiresProxy() || policy.RequiresProxy() {
-		next.DomainGrants, err = projectGrants(old.DomainGrants, policy)
+		next.DomainGrants, err = projectGrants(old, policy)
 		if err != nil {
 			return err
 		}
@@ -752,7 +772,7 @@ func (m *Manager) setPolicy(sandboxID string, policy Policy, restoreDNS func() e
 	if err := m.persistEntry(sandboxID, &next); err != nil {
 		return fmt.Errorf("persist network ACL update for %s: %w", sandboxID, err)
 	}
-	err = m.applyLocked(old, next, replacePolicy)
+	evicted, err := m.applyPolicyWithRoom(sandboxID, old, &next, nil)
 	if err == nil && next.PendingFDBRemoval {
 		next.PendingFDBRemoval = false
 		err = wrapOptionalError("commit bridge pin removal", m.persistEntry(sandboxID, &next))
@@ -769,6 +789,7 @@ func (m *Manager) setPolicy(sandboxID string, policy Policy, restoreDNS func() e
 		return errors.Join(err, wrapOptionalError("roll back network ACL update", rollbackErr), wrapOptionalError("persist rolled-back network ACL update", persistErr))
 	}
 	m.publishEntry(sandboxID, next)
+	m.domainStats.evictions.Add(evicted)
 	return nil
 }
 
@@ -969,14 +990,11 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		}
 		empty := next
 		empty.DomainGrants = nil
-		if err := m.applyDomainGrantsLocked(empty, next); err != nil {
-			cleanupDomainErr := m.applyDomainGrantsLocked(next, empty)
-			cleanupErr := m.removeV3PolicyMapLocked(next.IfIndex)
-			return errors.Join(
-				fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err),
-				wrapOptionalError("remove staged derived domain grants", cleanupDomainErr),
-				wrapOptionalError("remove staged network ACL policy", cleanupErr),
-			)
+		if err := m.publishGrants(empty, next); err != nil {
+			if cleanup := m.removeV3PolicyMapLocked(next.IfIndex); cleanup != nil {
+				return fmt.Errorf("remove staged policy after %v: %w", err, cleanup)
+			}
+			return fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err)
 		}
 	}
 	if attach {
@@ -998,12 +1016,8 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		// switching the policy first would create a transient allow window.
 		empty := next
 		empty.DomainGrants = nil
-		if err := m.applyDomainGrantsLocked(empty, next); err != nil {
-			cleanupErr := m.applyDomainGrantsLocked(next, empty)
-			return errors.Join(
-				fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err),
-				wrapOptionalError("remove staged derived domain grants", cleanupErr),
-			)
+		if err := m.publishGrants(empty, next); err != nil {
+			return fmt.Errorf("stage derived domain grants for generation %d: %w", next.Generation, err)
 		}
 		if mode == replacePolicy && active.DNSEpoch != 0 && value.DNSEpoch != 0 &&
 			active.TCPIncarnation == value.TCPIncarnation && active.Generation == old.Generation {
@@ -1204,9 +1218,7 @@ func (m *Manager) collectDynamicState(ifindex int, generation, retiredTCP, activ
 	fragments := deleteMatching(m.objects.Fragments, func(k *fragmentKey, _ *fragmentValue) bool {
 		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
 	})
-	domains := deleteMatching(m.objects.DomainPolicies, func(k *domainPolicyKey, _ *domainPolicyValue) bool {
-		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
-	})
+	domains := m.deleteDomainGeneration(uint32(ifindex), generation)
 	// A cookie alone cannot authorize a packet. Once the matching flows
 	// and fragments are gone, leave unused cookies to the bounded LRU.
 	return errors.Join(carryErr, connections, fragments, domains, m.clearPeerBarrier(uint32(ifindex)))
@@ -1485,19 +1497,16 @@ func (m *Manager) expireEntryGrants(id string) error {
 	}
 	defer m.releaseOperation(id, op)
 	now := time.Now().UnixNano()
-	next := current
-	next.DomainGrants = make([]persistedDomainGrant, 0, len(current.DomainGrants))
-	for _, grant := range current.DomainGrants {
-		if grant.ExpiresAt > now {
-			next.DomainGrants = append(next.DomainGrants, grant)
-		}
-	}
-	if len(next.DomainGrants) == len(current.DomainGrants) {
+	if !slices.ContainsFunc(current.DomainGrants, func(g persistedDomainGrant) bool {
+		return g.ExpiresAt != 0 && g.ExpiresAt <= now
+	}) {
 		return nil
 	}
+	next := current
+	next.DomainGrants = current.retainDomainGrants(now, nil)
 	next.Revision++
-	if err := m.applyDomainGrantsLocked(current, next); err != nil {
-		return errors.Join(err, m.applyDomainGrantsLocked(next, current))
+	if err := m.publishGrants(current, next); err != nil {
+		return err
 	}
 	if err := m.persistEntry(id, &next); err != nil {
 		return errors.Join(fmt.Errorf("persist expired grants for %s: %w", id, err), m.applyDomainGrantsLocked(next, current))
@@ -1507,6 +1516,22 @@ func (m *Manager) expireEntryGrants(id string) error {
 }
 
 const maxDerivedDomainGrants = 4096
+
+// DNS rotation revokes access to the old answer just like TTL expiry. Keep
+// only the delivery requirement for clients that still cache the address.
+func (e persistedEntry) retainDomainGrants(now int64, replaced map[string]struct{}) []persistedDomainGrant {
+	out := make([]persistedDomainGrant, 0, len(e.DomainGrants))
+	for _, g := range e.DomainGrants {
+		if _, replace := replaced[g.Question]; replace || g.ExpiresAt <= now {
+			if e.Policy.Traffic == nil || int(g.RuleIndex) >= len(e.Policy.Traffic.Rules) || !e.Policy.Traffic.Rules[g.RuleIndex].Proxy {
+				continue
+			}
+			g.ExpiresAt = 0
+		}
+		out = append(out, g)
+	}
+	return out
+}
 
 func (m *Manager) observeDNS(
 	authorization dnsAuthorization,
@@ -1547,11 +1572,6 @@ func (m *Manager) observeDNS(
 		return nil, err
 	}
 	now := time.Now()
-	replacedQuestions := make(map[string]struct{}, len(grantNames))
-	for _, name := range grantNames {
-		replacedQuestions[canonicalDNSName(name)] = struct{}{}
-	}
-
 	op, current, err := m.acquireOperation(sandboxID, false)
 	if err != nil {
 		return nil, err
@@ -1565,18 +1585,24 @@ func (m *Manager) observeDNS(
 			return nil, fmt.Errorf("network policy changed while resolving DNS for %s", source)
 		}
 	}
+	// Only original A/ANY questions can replace grants. A matching
+	// question with an empty answer must still withdraw its old grant.
+	replacedQuestions := make(map[string]struct{}, len(grantNames))
+	for _, name := range grantNames {
+		for _, rule := range current.Policy.Traffic.Rules {
+			if rule.PeerDomain != "" && domainMatches(name, rule.PeerDomain, rule.PeerWildcard) {
+				replacedQuestions[canonicalDNSName(name)] = struct{}{}
+				break
+			}
+		}
+	}
+	if len(replacedQuestions) == 0 {
+		return rewritten, nil
+	}
 	previous := current
 	next := current
-	next.DomainGrants = make([]persistedDomainGrant, 0, len(current.DomainGrants))
-	for _, grant := range current.DomainGrants {
-		if grant.ExpiresAt <= now.UnixNano() {
-			continue
-		}
-		if _, replace := replacedQuestions[grant.Question]; replace {
-			continue
-		}
-		next.DomainGrants = append(next.DomainGrants, grant)
-	}
+	next.Revision++
+	next.DomainGrants = current.retainDomainGrants(now.UnixNano(), replacedQuestions)
 	for question, addresses := range resolved {
 		for ruleIndex, rule := range current.Policy.Traffic.Rules {
 			if rule.PeerDomain == "" || !domainMatches(question, rule.PeerDomain, rule.PeerWildcard) {
@@ -1588,24 +1614,30 @@ func (m *Manager) observeDNS(
 					IP:        net.IP(address.IP[:]).String(),
 					ExpiresAt: now.Add(time.Duration(address.TTL) * time.Second).UnixNano(),
 					RuleIndex: uint16(ruleIndex),
+					LearnedAt: next.Revision,
 				})
 			}
 		}
 	}
-	next.DomainGrants = deduplicateDomainGrants(next.DomainGrants)
+	var evicted int64
+	next.DomainGrants, evicted = compactDomainGrants(next.DomainGrants)
 	if len(next.DomainGrants) > maxDerivedDomainGrants {
 		return nil, fmt.Errorf("sandbox %s has %d derived domain grants; maximum is %d", sandboxID, len(next.DomainGrants), maxDerivedDomainGrants)
 	}
-	if err := m.applyDomainGrantsLocked(previous, next); err != nil {
-		rollbackErr := m.applyDomainGrantsLocked(next, previous)
-		return nil, errors.Join(err, rollbackErr)
-	}
-	next.Revision++
-	if err := m.persistEntry(sandboxID, &next); err != nil {
+	if err := m.publishGrants(previous, next); err != nil {
+		n, err := m.retryWithDomainRoom(sandboxID, previous, &next, err, nil)
+		if err != nil {
+			return nil, err
+		}
+		evicted += n
+	} else if err := m.persistEntry(sandboxID, &next); err != nil {
 		rollbackErr := m.applyDomainGrantsLocked(next, previous)
 		return nil, errors.Join(fmt.Errorf("persist DNS grants for %s: %w", sandboxID, err), rollbackErr)
 	}
 	m.publishEntry(sandboxID, next)
+	if evicted != 0 && m.iptables == nil {
+		m.domainStats.evictions.Add(evicted)
+	}
 	return rewritten, nil
 }
 
@@ -1622,6 +1654,11 @@ func policyHasDomainRules(policy Policy) bool {
 }
 
 func deduplicateDomainGrants(grants []persistedDomainGrant) []persistedDomainGrant {
+	kept, _ := compactDomainGrants(grants)
+	return kept
+}
+
+func compactDomainGrants(grants []persistedDomainGrant) ([]persistedDomainGrant, int64) {
 	type grantKey struct {
 		question string
 		ip       string
@@ -1639,6 +1676,14 @@ func deduplicateDomainGrants(grants []persistedDomainGrant) []persistedDomainGra
 		out = append(out, grant)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].ExpiresAt == 0 || out[j].ExpiresAt == 0 {
+			if out[i].ExpiresAt != out[j].ExpiresAt {
+				return out[i].ExpiresAt != 0
+			}
+			if out[i].LearnedAt != out[j].LearnedAt {
+				return out[i].LearnedAt > out[j].LearnedAt
+			}
+		}
 		if out[i].Question != out[j].Question {
 			return out[i].Question < out[j].Question
 		}
@@ -1647,7 +1692,100 @@ func deduplicateDomainGrants(grants []persistedDomainGrant) []persistedDomainGra
 		}
 		return out[i].RuleIndex < out[j].RuleIndex
 	})
-	return out
+	// Never evict a live rule, including DENY. Leave live overflow for
+	// the caller to reject before publishing any part of the answer.
+	if len(out) > maxDerivedDomainGrants && out[maxDerivedDomainGrants].ExpiresAt == 0 {
+		dropped := make(map[string]struct{})
+		for _, g := range out[maxDerivedDomainGrants:] {
+			dropped[g.IP] = struct{}{}
+		}
+		out = out[:maxDerivedDomainGrants]
+		for _, g := range out {
+			delete(dropped, g.IP)
+		}
+		return out, int64(len(dropped))
+	}
+	return out, 0
+}
+
+type grantKey struct {
+	peer      string
+	ruleIndex uint16
+}
+
+// A zero range guards the entire peer. Selective TCP does not invalidate
+// established connections on a DNS update. On the bridge gateway, keep
+// unrelated node traffic on the normal ACL path while guarding every
+// possible domain port, including rules whose answers are being removed.
+type peerGuard struct {
+	First, Last uint16
+}
+
+func gatewayGuard(p Policy) peerGuard {
+	var guard peerGuard
+	if !p.RequiresProxy() {
+		return guard
+	}
+	for _, r := range p.Traffic.Rules {
+		if r.PeerDomain == "" || r.Protocol != 0 && r.Protocol != unix.IPPROTO_TCP {
+			continue
+		}
+		first, last := r.PeerPorts()
+		if first == 0 || last < first {
+			return peerGuard{}
+		}
+		if guard.First == 0 || first < guard.First {
+			guard.First = first
+		}
+		guard.Last = max(guard.Last, last)
+	}
+	return guard
+}
+
+// Multiple questions can supply the same rule for an IP. Compare the
+// effective deadline before translating it to the kernel clock.
+func domainDeadlines(entry persistedEntry) map[grantKey]int64 {
+	deadlines := make(map[grantKey]int64, len(entry.DomainGrants))
+	for _, g := range entry.DomainGrants {
+		key := grantKey{peer: g.IP, ruleIndex: g.RuleIndex}
+		deadlines[key] = max(deadlines[key], g.ExpiresAt)
+	}
+	return deadlines
+}
+
+type domainChanges struct {
+	peers      map[string]struct{} // includes changes to delivery-only records
+	invalidate map[string]struct{} // only changes to timed grants
+	revoked    map[string]struct{} // positive deadline replaced by history
+}
+
+func changedDomainPeers(old, fresh map[grantKey]int64) domainChanges {
+	c := domainChanges{peers: make(map[string]struct{}), invalidate: make(map[string]struct{})}
+	for key, before := range old {
+		after, ok := fresh[key]
+		if ok && before == after {
+			continue
+		}
+		c.peers[key.peer] = struct{}{}
+		if before != after {
+			c.invalidate[key.peer] = struct{}{}
+		}
+		if ok && before > 0 && after == 0 {
+			if c.revoked == nil {
+				c.revoked = make(map[string]struct{})
+			}
+			c.revoked[key.peer] = struct{}{}
+		}
+	}
+	for key, after := range fresh {
+		if _, ok := old[key]; !ok {
+			c.peers[key.peer] = struct{}{}
+			if after != 0 {
+				c.invalidate[key.peer] = struct{}{}
+			}
+		}
+	}
+	return c
 }
 
 // A renewal must preserve every effective rule, including other names sharing
@@ -1664,6 +1802,9 @@ func renewalDeadline(previous, next map[domainPolicyKey]domainPolicyValue) uint6
 		}
 		for i := range old.RuleCount {
 			a, b := old.Rules[i], value.Rules[i]
+			if a.Proxy != 0 && a.ExpiresAt == 0 && a == b {
+				continue
+			}
 			if a.ExpiresAt == 0 || b.ExpiresAt < a.ExpiresAt {
 				return 0
 			}
@@ -1695,7 +1836,7 @@ func (m *Manager) renewDomainGrants(entry persistedEntry, previous, next map[dom
 	}
 	for key, value := range next {
 		if value != previous[key] {
-			if err := m.objects.DomainPolicies.Update(&key, &value, ebpf.UpdateExist); err != nil {
+			if err := m.writeDomain(key, &value, ebpf.UpdateExist); err != nil {
 				return false
 			}
 		}
@@ -1709,27 +1850,48 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	if m.iptables != nil {
 		return m.iptables.applyDomainGrants(previous, next)
 	}
+	// Each compiled peer has space for 256 rules. Avoid materializing two
+	// full maps of inactive addresses for a single DNS renewal. Compile all
+	// rules sharing a changed IP, and always rebuild in full during repair.
+	index := uint32(next.IfIndex)
+	var changes domainChanges
+	history := func(g persistedDomainGrant) bool { return g.ExpiresAt == 0 }
+	if slices.ContainsFunc(previous.DomainGrants, history) || slices.ContainsFunc(next.DomainGrants, history) {
+		changes = changedDomainPeers(domainDeadlines(previous), domainDeadlines(next))
+		if _, repairing := m.stagedPeers.Load(index); repairing {
+			// A staged peer may have lost an authorization in the failed
+			// transaction even if this retry sees identical grants.
+			changes.peers, changes.invalidate = nil, nil
+		} else if len(changes.peers) == 0 {
+			return nil
+		}
+	}
 	wallNow := time.Now()
 	monotonicNow, err := monotonicNanoseconds()
 	if err != nil {
 		return err
 	}
-	previousValues, err := compileDomainPoliciesAt(previous, wallNow, monotonicNow, true)
+	previousValues, err := compileDomainPoliciesAt(previous, wallNow, monotonicNow, true, changes.peers)
 	if err != nil {
 		return err
 	}
-	nextValues, err := compileDomainPoliciesAt(next, wallNow, monotonicNow, false)
+	nextValues, err := compileDomainPoliciesAt(next, wallNow, monotonicNow, false, changes.peers)
 	if err != nil {
 		return err
 	}
-	if m.renewDomainGrants(next, previousValues, nextValues) {
+	// A wall-clock expiry can compile to zero on both sides while the
+	// published monotonic deadline is still in the future after suspend.
+	if len(changes.revoked) == 0 && m.renewDomainGrants(next, previousValues, nextValues) {
 		return nil
 	}
 	changed := make([]domainPolicyKey, 0, len(nextValues))
 	for key, value := range nextValues {
-		if old, ok := previousValues[key]; !ok || old != value {
-			changed = append(changed, key)
+		if old, ok := previousValues[key]; ok && old == value {
+			if _, revoked := changes.revoked[uint32IPv4(key.PeerIP).String()]; !revoked {
+				continue
+			}
 		}
+		changed = append(changed, key)
 	}
 	for key := range previousValues {
 		if _, keep := nextValues[key]; !keep {
@@ -1737,7 +1899,6 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 		}
 	}
 
-	index := uint32(next.IfIndex)
 	var active policyV3Value
 	err = m.objects.Policies.Lookup(index, &active)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -1745,7 +1906,7 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	}
 	if err != nil || active.Generation != next.Generation {
 		// Staging a new generation cannot affect live packets.
-		return m.replaceDomainPeers(changed, previousValues, nextValues)
+		return m.replaceDomainPeers(changed, previousValues, nextValues, changes.invalidate)
 	}
 
 	// Stage the entire set before a single policy write activates the barrier.
@@ -1763,7 +1924,8 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 		}
 		if staged, ok := m.stagedPeers.Load(index); ok {
 			for _, key := range staged.([]domainPolicyKey) {
-				if previousValues[key] == nextValues[key] {
+				_, revoked := changes.revoked[uint32IPv4(key.PeerIP).String()]
+				if !revoked && previousValues[key] == nextValues[key] {
 					changed = append(changed, key)
 				}
 			}
@@ -1774,7 +1936,11 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	}
 	if active.UpdateBarrier == 0 {
 		for _, key := range changed {
-			if err := m.objects.UpdatingPeers.Put(&key, uint8(1)); err != nil {
+			var guard peerGuard
+			if m.bridgeIP != nil && key.PeerIP == ipv4Value(m.bridgeIP) {
+				guard = gatewayGuard(next.Policy)
+			}
+			if err := m.objects.UpdatingPeers.Put(&key, guard); err != nil {
 				return errors.Join(fmt.Errorf("stage DNS peer barrier: %w", err), m.clearPeerBarrier(index))
 			}
 		}
@@ -1784,7 +1950,15 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 		}
 	}
 
-	err = m.replaceDomainPeers(changed, previousValues, nextValues)
+	err = m.replaceDomainPeers(changed, previousValues, nextValues, changes.invalidate)
+	// A capacity error reaches here only after every affected map key
+	// was restored. Finish this peer-scoped update normally. Expanding
+	// its barrier to the entire endpoint would drop unrelated traffic.
+	// A pre-existing repair barrier must still fail closed.
+	var full *domainMapFull
+	if active.UpdateBarrier == barrierPeers && errors.As(err, &full) {
+		err = nil
+	}
 	if err != nil {
 		active.UpdateBarrier = barrierAll
 	} else {
@@ -1798,12 +1972,22 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	}
 	if publishErr := m.objects.Policies.Update(index, &active, ebpf.UpdateExist); publishErr != nil {
 		// The barrier is still live. Keep its exact keys for repair.
-		return errors.Join(err, fmt.Errorf("publish DNS update: %w", publishErr))
+		if err != nil {
+			return fmt.Errorf("publish DNS update after %v: %w", err, publishErr)
+		}
+		return fmt.Errorf("publish DNS update: %w", publishErr)
 	}
 	if err != nil {
 		return err
 	}
-	return m.clearPeerBarrier(index)
+	if err := m.clearPeerBarrier(index); err != nil {
+		return err
+	}
+	if full != nil {
+		full.rolledBack = true
+		return full
+	}
+	return nil
 }
 
 const (
@@ -1845,23 +2029,55 @@ func (m *Manager) clearPeerBarrier(index uint32) error {
 	return err
 }
 
-func (m *Manager) replaceDomainPeers(changed []domainPolicyKey, previous, next map[domainPolicyKey]domainPolicyValue) error {
+func (m *Manager) replaceDomainPeers(
+	changed []domainPolicyKey, previous, next map[domainPolicyKey]domainPolicyValue, invalidate map[string]struct{},
+) error {
+	// Free obsolete slots before inserting replacements, including on repair.
+	// Undo in reverse order so a full map can also accommodate rollback.
+	removed := 0
+	for i, key := range changed {
+		if _, keep := next[key]; !keep {
+			changed[i], changed[removed] = changed[removed], key
+			removed++
+		}
+	}
 	apply := func(key domainPolicyKey, values map[domainPolicyKey]domainPolicyValue) error {
 		if value, ok := values[key]; ok {
-			return m.objects.DomainPolicies.Put(&key, &value)
+			return m.writeDomain(key, &value, ebpf.UpdateAny)
 		}
-		return deletePeerKey(m.objects.DomainPolicies, key)
+		return m.deleteDomainKey(key)
 	}
 	// Old decisions stay in the bounded LRUs until reuse, eviction or
 	// endpoint cleanup. Never walk node-wide maps under a DNS barrier.
 	for i, key := range changed {
 		err := apply(key, next)
+		if errors.Is(err, unix.E2BIG) {
+			// Only pending insertions require space. Updates of existing
+			// peers and multiple rules for one IP occupy no extra keys.
+			missing := 0
+			for _, pending := range changed[i:] {
+				if _, exists := previous[pending]; !exists {
+					missing++
+				}
+			}
+			err = &domainMapFull{cause: err, missing: missing}
+		}
+		// Retiring a TCP selector alone cannot invalidate UDP state.
+		if err == nil && invalidate != nil {
+			if _, reset := invalidate[uint32IPv4(key.PeerIP).String()]; !reset {
+				continue
+			}
+		}
 		if err == nil {
 			err = deletePeerKey(m.objects.PeerEpochs, key)
 		}
 		if err != nil {
-			for _, rollback := range changed[:i+1] {
-				err = errors.Join(err, apply(rollback, previous))
+			var rollback error
+			for j := i; j >= 0; j-- {
+				rollback = errors.Join(rollback, apply(changed[j], previous))
+			}
+			if rollback != nil {
+				return fmt.Errorf("rollback domain update after %v: %w", err, rollback)
 			}
 			return fmt.Errorf("update derived domain peer: %w", err)
 		}
@@ -1875,11 +2091,11 @@ func compileDomainPolicies(entry persistedEntry) (map[domainPolicyKey]domainPoli
 	if err != nil {
 		return nil, err
 	}
-	return compileDomainPoliciesAt(entry, wallNow, monotonicNow, false)
+	return compileDomainPoliciesAt(entry, wallNow, monotonicNow, false, nil)
 }
 
 func compileDomainPoliciesAt(
-	entry persistedEntry, wallNow time.Time, monotonicNow uint64, includeExpired bool,
+	entry persistedEntry, wallNow time.Time, monotonicNow uint64, includeExpired bool, peers map[string]struct{},
 ) (map[domainPolicyKey]domainPolicyValue, error) {
 	values := make(map[domainPolicyKey]domainPolicyValue)
 	if entry.Generation == 0 || entry.Policy.Traffic == nil {
@@ -1888,12 +2104,14 @@ func compileDomainPoliciesAt(
 	type expiryByRule map[uint16]int64
 	byPeer := make(map[uint32]expiryByRule)
 	for _, grant := range entry.DomainGrants {
-		if (!includeExpired && grant.ExpiresAt <= wallNow.UnixNano()) ||
-			int(grant.RuleIndex) >= len(entry.Policy.Traffic.Rules) {
+		if _, changed := peers[grant.IP]; peers != nil && !changed {
+			continue
+		}
+		if int(grant.RuleIndex) >= len(entry.Policy.Traffic.Rules) {
 			continue
 		}
 		rule := entry.Policy.Traffic.Rules[grant.RuleIndex]
-		if rule.PeerDomain == "" {
+		if rule.PeerDomain == "" || (!includeExpired && !rule.Proxy && grant.ExpiresAt <= wallNow.UnixNano()) {
 			continue
 		}
 		ip := net.ParseIP(grant.IP).To4()
@@ -1904,9 +2122,7 @@ func compileDomainPoliciesAt(
 		if byPeer[peer] == nil {
 			byPeer[peer] = make(expiryByRule)
 		}
-		if grant.ExpiresAt > byPeer[peer][grant.RuleIndex] {
-			byPeer[peer][grant.RuleIndex] = grant.ExpiresAt
-		}
+		byPeer[peer][grant.RuleIndex] = max(byPeer[peer][grant.RuleIndex], grant.ExpiresAt)
 	}
 	for peer, expiries := range byPeer {
 		indices := make([]int, 0, len(expiries))

@@ -309,7 +309,7 @@ func TestIntegrationIPTablesDNSGuardScope(t *testing.T) {
 	se, si, _, _ := iptablesChainNames(topo.sandboxIP, 0)
 	guard := func(t *testing.T, peer net.IP, field string) {
 		t.Helper()
-		guards := domainPeerGuards(topo.sandboxIP, se, si, map[string]struct{}{peer.String(): {}})
+		guards := b.domainPeerGuards(topo.sandboxIP, se, si, map[string]struct{}{peer.String(): {}}, Policy{})
 		if field != "" {
 			// Isolate the tuple match so a packet address cannot mask a regression.
 			guards = slices.DeleteFunc(guards, func(h iptablesHook) bool { return !slices.Contains(h.rule, field) })

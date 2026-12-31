@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/inclusionAI/sandboxd/pkg/store"
@@ -134,6 +135,29 @@ func (m *Manager) persistEntry(id string, entry *persistedEntry) error {
 		}
 		return records.StoreRecords(entryStoreKey, map[string][]byte{id: data})
 	}
+	return m.persistLegacy(map[string]*persistedEntry{id: entry})
+}
+
+// All owners affected by a pressure retry share one durable commit.
+func (m *Manager) persistDomainUpdates(entries map[string]persistedEntry) error {
+	if m.store == nil {
+		return nil
+	}
+	if records, ok := m.store.(store.RecordStore); ok {
+		data, err := encodeEntries(entries)
+		if err != nil {
+			return err
+		}
+		return records.StoreRecords(entryStoreKey, data)
+	}
+	updates := make(map[string]*persistedEntry, len(entries))
+	for id, entry := range entries {
+		updates[id] = &entry
+	}
+	return m.persistLegacy(updates)
+}
+
+func (m *Manager) persistLegacy(updates map[string]*persistedEntry) error {
 	// Compatibility for custom stores: serialize only the durable snapshot, not
 	// the endpoint registry. Production bbolt uses independent batched records.
 	m.persistMu.Lock()
@@ -154,22 +178,21 @@ func (m *Manager) persistEntry(id string, entry *persistedEntry) error {
 			}
 		}
 	}
-	old, present := m.durable[id]
-	if entry == nil {
-		delete(m.durable, id)
-	} else {
-		m.durable[id] = *entry
-	}
-	data, err := json.Marshal(persistedState{Entries: m.durable})
-	if err == nil {
-		err = m.store.StoreRaw(stateStoreKey, data)
-	}
-	if err != nil {
-		if present {
-			m.durable[id] = old
+	next := maps.Clone(m.durable)
+	for id, entry := range updates {
+		if entry == nil {
+			delete(next, id)
 		} else {
-			delete(m.durable, id)
+			next[id] = *entry
 		}
 	}
-	return err
+	data, err := json.Marshal(persistedState{Entries: next})
+	if err != nil {
+		return err
+	}
+	if err := m.store.StoreRaw(stateStoreKey, data); err != nil {
+		return err
+	}
+	m.durable = next
+	return nil
 }

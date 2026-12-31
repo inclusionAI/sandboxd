@@ -7,12 +7,26 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestGatewayDNSGuard(t *testing.T) {
+	p := Policy{Traffic: &TrafficPolicy{Rules: []TrafficRule{
+		{PeerDomain: "a.test", Protocol: 6, PeerPort: 443},
+		{PeerDomain: "b.test", Protocol: 6, PeerPortFirst: 80, PeerPortLast: 90},
+		{PeerDomain: "c.test", Protocol: 17},
+	}}}
+	require.Zero(t, gatewayGuard(p))
+	p.Traffic.Rules[0].Proxy = true
+	require.Equal(t, peerGuard{First: 80, Last: 443}, gatewayGuard(p))
+	p.Traffic.Rules[2].Protocol = 0
+	require.Zero(t, gatewayGuard(p))
+}
 
 func TestDeliverySchema(t *testing.T) {
 	deny := runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_DENY
@@ -139,6 +153,70 @@ func TestSelectiveTCPPolicyDelta(t *testing.T) {
 	old.tcpNames = &tcpNames{count: maxDerivedDomainGrants}
 	old.tcpNames.observe([]persistedDomainGrant{{Question: "last.test", IP: ip.String()}})
 	check(entry(other), false)
+}
+
+func TestProxyHistoryBound(t *testing.T) {
+	rule := TrafficRule{PeerDomain: "api.test", Proxy: true, Action: actionAllow, Protocol: 6, PeerPort: 443}
+	e := persistedEntry{Policy: Policy{Traffic: &TrafficPolicy{Rules: []TrafficRule{rule}}}}
+	for i := range maxDerivedDomainGrants {
+		e.DomainGrants = append(e.DomainGrants, persistedDomainGrant{
+			Question: "api.test", IP: net.IPv4(192, 0, byte(i>>8), byte(i)).String(), LearnedAt: uint64(i + 1),
+		})
+	}
+	// Refresh the oldest record with a short TTL. Another active grant,
+	// even with an older revision, must take precedence over all history.
+	renewed := e.DomainGrants[0]
+	renewed.ExpiresAt, renewed.LearnedAt = 5, maxDerivedDomainGrants+1
+	e.DomainGrants = deduplicateDomainGrants(append(e.DomainGrants, renewed))
+	require.Len(t, e.DomainGrants, maxDerivedDomainGrants)
+	require.Contains(t, e.DomainGrants, renewed)
+	newIP := persistedDomainGrant{Question: "api.test", IP: "198.51.100.1", ExpiresAt: 15}
+	grants := deduplicateDomainGrants(append(e.retainDomainGrants(10, nil), newIP))
+	require.Len(t, grants, maxDerivedDomainGrants)
+	require.Contains(t, grants, newIP)
+	renewed.ExpiresAt = 0
+	require.Contains(t, grants, renewed)
+	for _, g := range grants {
+		require.NotEqual(t, "192.0.0.1", g.IP)
+	}
+	// A live-only overflow is still reported to the caller.
+	for i := range grants {
+		grants[i].ExpiresAt = 15
+	}
+	require.Len(t, deduplicateDomainGrants(append(grants, persistedDomainGrant{IP: "203.0.113.1", ExpiresAt: 15})), maxDerivedDomainGrants+1)
+}
+
+func TestProxyHistoryPolicyChange(t *testing.T) {
+	rule := TrafficRule{Directions: []uint8{directionEgress}, PeerDomain: "example.com", PeerWildcard: true, Proxy: true, Action: actionAllow, Protocol: 6, PeerPort: 443}
+	plain := rule
+	plain.Proxy = false
+	policy := func(rules ...TrafficRule) Policy {
+		return Policy{Traffic: &TrafficPolicy{EgressDefaultAction: actionAllow, Rules: rules}}
+	}
+	g := persistedDomainGrant{Question: "api.example.com", IP: "192.0.2.10", ExpiresAt: time.Now().Add(-time.Second).UnixNano()}
+	old := persistedEntry{Policy: policy(rule), DomainGrants: []persistedDomainGrant{g}}
+	changed := rule
+	changed.PeerPort = 80
+	blocked := policy(rule)
+	blocked.DNS = &DNSPolicy{DefaultAction: actionDeny}
+	for _, p := range []Policy{policy(plain), policy(changed), blocked} {
+		got, err := projectGrants(old, p)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	}
+	next := persistedEntry{Policy: policy(changed, rule)}
+	grants, err := projectGrants(old, next.Policy)
+	require.NoError(t, err)
+	g.RuleIndex, g.ExpiresAt = 1, 0
+	require.Equal(t, []persistedDomainGrant{g}, grants)
+	next.DomainGrants = grants
+	u, err := newTCPUpdate(persistedEntry{Incarnation: "previous"}, next)
+	require.NoError(t, err)
+	ip := net.ParseIP(g.IP)
+	require.True(t, u.retain(directionEgress, ip, 443, 12345, true))
+	require.False(t, u.retain(directionEgress, ip, 80, 12345, true))
+	next.Policy.Traffic.EgressDefaultAction = actionDeny
+	require.False(t, u.retain(directionEgress, ip, 443, 12345, true))
 }
 
 func TestDeliveryClassifiesOnlyNewSYN(t *testing.T) {

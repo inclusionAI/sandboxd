@@ -555,6 +555,43 @@ func TestIntegrationDomainUpdateFailureKeepsBarrier(t *testing.T) {
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
+func TestIntegrationDomainKeyRetirement(t *testing.T) {
+	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1)}
+	require.NoError(t, m.loadBPF())
+	old := domainPolicyKey{IfIndex: 4405, Generation: 1, PeerIP: 1}
+	current := domainPolicyKey{IfIndex: old.IfIndex, Generation: 2, PeerIP: old.PeerIP}
+	other := domainPolicyKey{IfIndex: 4406, Generation: 1, PeerIP: old.PeerIP}
+	// Simulate a previous daemon that left pinned keys without records.
+	for _, key := range []domainPolicyKey{old, current, other} {
+		require.NoError(t, m.objects.DomainPolicies.Put(key, domainPolicyValue{}))
+	}
+	require.NoError(t, m.objects.close())
+	m = &Manager{bridgeIP: m.bridgeIP}
+	require.NoError(t, m.loadBPF())
+	defer m.objects.close()
+	added := domainPolicyKey{IfIndex: old.IfIndex, Generation: 1, PeerIP: 2}
+	require.NoError(t, m.writeDomain(added, &domainPolicyValue{}, ebpf.UpdateAny))
+	// A failed delete must still be reachable on the next cleanup.
+	table, err := m.objects.DomainPolicies.Clone()
+	require.NoError(t, err)
+	require.NoError(t, m.objects.DomainPolicies.Close())
+	require.Error(t, m.deleteDomainGeneration(old.IfIndex, old.Generation))
+	m.objects.DomainPolicies = table
+	require.NoError(t, m.deleteDynamicStateLocked(int(old.IfIndex), old.Generation, 0))
+	var value domainPolicyValue
+	for _, key := range []domainPolicyKey{old, added} {
+		require.ErrorIs(t, table.Lookup(key, &value), ebpf.ErrKeyNotExist)
+	}
+	require.NoError(t, table.Lookup(current, &value))
+	require.NoError(t, m.deleteDynamicStateLocked(int(old.IfIndex), 0, 0))
+	require.ErrorIs(t, table.Lookup(current, &value), ebpf.ErrKeyNotExist)
+	require.Nil(t, m.keysForEndpoint(old.IfIndex))
+	require.NoError(t, table.Lookup(other, &value))
+	require.NoError(t, table.Delete(other))
+	require.NoError(t, m.deleteDomainGeneration(other.IfIndex, 0))
+	require.Nil(t, m.keysForEndpoint(other.IfIndex))
+}
+
 func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
 	host := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "aclrestore0"}}
 	require.NoError(t, netlink.LinkAdd(host))
@@ -572,7 +609,7 @@ func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
 	active.UpdateBarrier = barrierPeers
 	index := uint32(host.Index)
 	peer := domainPolicyKey{Generation: old.Generation, IfIndex: index, PeerIP: ipv4Value(net.ParseIP("192.0.2.21"))}
-	require.NoError(t, m.objects.UpdatingPeers.Put(peer, uint8(1)))
+	require.NoError(t, m.objects.UpdatingPeers.Put(peer, peerGuard{}))
 	require.NoError(t, m.objects.Policies.Put(index, active))
 	require.NoError(t, m.attachLocked(old))
 	initial := assertACLFilterCount(t, host, 2)
@@ -584,7 +621,7 @@ func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
 	require.NoError(t, m.loadBPF())
 	defer m.objects.close()
 	defer m.objects.Policies.Delete(index)
-	var flag uint8
+	var flag peerGuard
 	require.ErrorIs(t, m.objects.UpdatingPeers.Lookup(peer, &flag), ebpf.ErrKeyNotExist)
 	next := old
 	next.Generation++
@@ -684,6 +721,68 @@ func TestIntegrationExpiredDomainGrantDeletesDataplaneKey(t *testing.T) {
 	require.NoError(t, manager.removeV3PolicyMapLocked(int(ifindex)))
 }
 
+func TestIntegrationProxyHistoryMap(t *testing.T) {
+	require.NoError(t, rlimit.RemoveMemlock())
+	spec, err := loadNetworkacl()
+	require.NoError(t, err)
+	// Exercise the real hash map limit without filling the node-wide map.
+	spec.Maps["DOMAIN_V3_MAP"].MaxEntries = 1
+	m := &Manager{}
+	defer m.objects.close()
+	for name, dst := range map[string]**ebpf.Map{
+		"POLICY_V3_MAP": &m.objects.Policies, "DOMAIN_V3_MAP": &m.objects.DomainPolicies,
+		"UPDATING_PEERS": &m.objects.UpdatingPeers, "PEER_EPOCHS": &m.objects.PeerEpochs,
+	} {
+		spec.Maps[name].Pinning = ebpf.PinNone
+		*dst, err = ebpf.NewMap(spec.Maps[name])
+		require.NoError(t, err)
+	}
+	require.NoError(t, m.objects.Policies.Put(uint32(1), policyV3Value{Generation: 1, DNSEpoch: 1}))
+	entry := persistedEntry{Generation: 1, IfIndex: 1, Policy: Policy{Traffic: &TrafficPolicy{
+		Rules: []TrafficRule{{PeerDomain: "api.test", Protocol: 6, Action: actionAllow, Proxy: true, PeerPortFirst: 443, PeerPortLast: 443}},
+	}}}
+	old := persistedDomainGrant{Question: "api.test", IP: "192.0.2.1"}
+	key := domainPolicyKey{Generation: 1, IfIndex: 1, PeerIP: ipv4Value(net.ParseIP(old.IP))}
+	history := entry
+	history.DomainGrants = []persistedDomainGrant{old}
+
+	t.Run("expiry despite clock gap", func(t *testing.T) {
+		defer m.objects.DomainPolicies.Delete(key)
+		live := entry
+		grant := old
+		grant.ExpiresAt = time.Now().Add(time.Minute).UnixNano()
+		live.DomainGrants = []persistedDomainGrant{grant}
+		require.NoError(t, m.applyDomainGrantsLocked(entry, live))
+		// Wall time has passed the deadline but the kernel clock has not.
+		live.DomainGrants[0].ExpiresAt = time.Now().Add(-time.Minute).UnixNano()
+		require.NoError(t, m.applyDomainGrantsLocked(live, history))
+		var v domainPolicyValue
+		require.NoError(t, m.objects.DomainPolicies.Lookup(key, &v))
+		require.Equal(t, uint8(1), v.Rules[0].Proxy)
+		require.Zero(t, v.Rules[0].ExpiresAt)
+	})
+
+	t.Run("replace and rollback at capacity", func(t *testing.T) {
+		require.NoError(t, m.applyDomainGrantsLocked(entry, history))
+		next := entry
+		next.DomainGrants = []persistedDomainGrant{{Question: old.Question, IP: "192.0.2.2", ExpiresAt: time.Now().Add(time.Minute).UnixNano()}}
+		require.NoError(t, m.applyDomainGrantsLocked(history, next))
+		installed := key
+		installed.PeerIP = ipv4Value(net.ParseIP(next.DomainGrants[0].IP))
+		var v domainPolicyValue
+		require.NoError(t, m.objects.DomainPolicies.Lookup(installed, &v))
+		require.NotZero(t, v.Rules[0].ExpiresAt)
+		require.NoError(t, m.applyDomainGrantsLocked(next, history))
+
+		// A real overflow fails after one insertion. Restore the original key.
+		next.DomainGrants = append(next.DomainGrants, persistedDomainGrant{Question: old.Question, IP: "192.0.2.3"})
+		require.ErrorIs(t, m.applyDomainGrantsLocked(history, next), unix.E2BIG)
+		require.NoError(t, m.objects.DomainPolicies.Lookup(key, &v))
+		require.Equal(t, uint8(1), v.Rules[0].Proxy)
+		require.NoError(t, m.applyDomainGrantsLocked(next, history))
+	})
+}
+
 func TestIntegrationDNSQueryFilterKeepsOrdinaryState(t *testing.T) {
 	require.NoError(t, ensureBPFFS())
 	m := &Manager{bridgeIP: net.IPv4(10, 88, 0, 1)}
@@ -762,7 +861,7 @@ func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	// While the batch is in flight, only its peers are blocked. Related
 	// ICMP must check the quoted peer even if the router is unaffected.
 	key := domainPolicyKey{Generation: active.Generation, IfIndex: 1, PeerIP: ipv4Value(peer)}
-	require.NoError(t, manager.objects.UpdatingPeers.Put(key, uint8(1)))
+	require.NoError(t, manager.objects.UpdatingPeers.Put(key, peerGuard{}))
 	active.UpdateBarrier = barrierPeers
 	require.NoError(t, manager.objects.Policies.Put(uint32(1), active))
 	check(out, first, drop)
@@ -787,10 +886,10 @@ func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	check(in, reply, pass)
 
 	// Simulate a failed publish, then retire and reuse this exact generation.
-	require.NoError(t, manager.objects.UpdatingPeers.Put(key, uint8(1)))
+	require.NoError(t, manager.objects.UpdatingPeers.Put(key, peerGuard{}))
 	manager.stagedPeers.Store(uint32(1), []domainPolicyKey{key})
 	require.NoError(t, manager.deleteDynamicStateLocked(1, active.Generation, 0))
-	var pending uint8
+	var pending peerGuard
 	require.ErrorIs(t, manager.objects.UpdatingPeers.Lookup(key, &pending), ebpf.ErrKeyNotExist)
 	// The cookie may remain, but it carries no authorization by itself.
 	check(in, reply, drop)

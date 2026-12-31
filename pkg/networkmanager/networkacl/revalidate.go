@@ -180,8 +180,15 @@ func (u tcpUpdate) retain(direction uint8, peer net.IP, peerPort, localPort uint
 		}
 		s := selectorForTCP(r)
 		s.direction = direction
-		if !s.matches(direction, addr, peerPort, localPort) || s.domain != "" && u.grants[i][peerIP] == 0 {
+		if !s.matches(direction, addr, peerPort, localPort) {
 			continue
+		}
+		if s.domain != "" {
+			_, steer := u.grants[proxySetIndex(i)][peerIP]
+			proxy = proxy || steer
+			if u.grants[i][peerIP] == 0 {
+				continue
+			}
 		}
 		proxy = proxy || r.Proxy
 		if !matched || r.Priority > priority || (r.Priority == priority && r.Action == actionDeny) {
@@ -262,9 +269,6 @@ func (m *Manager) stageTCPUpdate(old, next persistedEntry) (*tcpUpdate, error) {
 	}
 	d, peers := u.delta()
 	k := domainPolicyKey{Generation: next.Generation, IfIndex: uint32(next.IfIndex)}
-	if err = m.objects.TCPChanges.Update(&k, d, ebpf.UpdateAny); err != nil {
-		return nil, err
-	}
 	if next.tcpNames.staged == nil {
 		next.tcpNames.staged = make(map[uint64][]uint32)
 	}
@@ -273,9 +277,23 @@ func (m *Manager) stageTCPUpdate(old, next persistedEntry) (*tcpUpdate, error) {
 		k.PeerIP = ip
 		if err = m.objects.TCPDomains.Update(&k, &bits, ebpf.UpdateAny); err != nil {
 			m.clearTCPUpdate(next)
-			return nil, err
+			if !errors.Is(err, unix.E2BIG) {
+				return nil, err
+			}
+			// The peer mask only narrows revalidation. At capacity use
+			// the same conservative selectors in TC and carryTCP as when
+			// the name history overflows. Keep the active generation intact.
+			u.names = nil
+			d, _ = u.delta()
+			next.tcpNames.staged[k.Generation] = nil
+			break
 		}
 		next.tcpNames.staged[k.Generation] = append(next.tcpNames.staged[k.Generation], ip)
+	}
+	k.PeerIP = 0
+	if err = m.objects.TCPChanges.Update(&k, d, ebpf.UpdateAny); err != nil {
+		m.clearTCPUpdate(next)
+		return nil, err
 	}
 	return &u, nil
 }
