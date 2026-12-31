@@ -34,6 +34,7 @@ func TestIntegrationDomainPressure(t *testing.T) {
 		{"mixed policy", 0}, {"mixed restore", 0}, {"busy owner", 0}, {"write failure", 0}, {"unswept restore", 0},
 		{"mixed unswept restore", 0}, {"mixed unswept policy", 0},
 		{"short on restore", 0}, {"short across owners", 0}, {"requester write failure", 0},
+		{"TCP partial", 4}, {"TCP restore", 4}, {"TCP changes full", 4},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.name, tc.free), func(t *testing.T) {
 			db, err := store.Open(filepath.Join(t.TempDir(), "acl.db"))
@@ -42,6 +43,13 @@ func TestIntegrationDomainPressure(t *testing.T) {
 			spec, err := loadNetworkacl()
 			require.NoError(t, err)
 			spec.Maps["DOMAIN_V3_MAP"].MaxEntries = 4 + tc.free
+			if strings.HasPrefix(tc.name, "TCP ") {
+				// One spare slot forces a partial write on the second switch.
+				spec.Maps["TCP_DOMAINS"].MaxEntries = 5
+				if tc.name == "TCP changes full" {
+					spec.Maps["TCP_CHANGES"].MaxEntries = 1
+				}
+			}
 			for _, s := range spec.Maps {
 				s.Pinning = ebpf.PinNone
 			}
@@ -77,6 +85,48 @@ func TestIntegrationDomainPressure(t *testing.T) {
 				return err
 			}
 			require.NoError(t, learn("a", 1, 2, 3, 4))
+			if strings.HasPrefix(tc.name, "TCP ") {
+				count := func(table *ebpf.Map, want int64) {
+					t.Helper()
+					n, err := walkDomainKeys(t.Context(), table, nil)
+					require.NoError(t, err)
+					require.Equal(t, want, n)
+				}
+				require.NoError(t, m.SetPolicy("a", policy(2)))
+				count(m.objects.TCPDomains, 4)
+				switch tc.name {
+				case "TCP changes full":
+					// The delta itself is mandatory. A failed switch must
+					// leave the previous generation and its masks intact.
+					generation := m.entries["a"].Generation
+					require.ErrorIs(t, m.SetPolicy("a", policy(3)), unix.E2BIG)
+					require.Equal(t, generation, m.entries["a"].Generation)
+					count(m.objects.TCPDomains, 4)
+					count(m.objects.TCPChanges, 1)
+				case "TCP partial":
+					require.NoError(t, m.SetPolicy("a", policy(3)))
+					count(m.objects.TCPDomains, 0)
+					count(m.objects.TCPChanges, 1)
+					e := m.entries["a"]
+					k := domainPolicyKey{Generation: e.Generation, IfIndex: uint32(e.IfIndex)}
+					var d tcpDelta
+					require.NoError(t, m.objects.TCPChanges.Lookup(k, &d))
+					require.Equal(t, uint32(2), d.Count)
+					for _, r := range d.Rules[:d.Count] {
+						require.Zero(t, r.Domain)
+						require.Equal(t, uint16(443), r.PeerFirst)
+						require.Equal(t, uint16(443), r.PeerLast)
+					}
+					// The fallback applies to one generation only.
+					require.NoError(t, m.SetPolicy("a", policy(4)))
+					count(m.objects.TCPDomains, 4)
+				}
+				require.NoError(t, m.Restore(bindings))
+				require.NoError(t, m.Remove("a"))
+				count(m.objects.TCPDomains, 0)
+				count(m.objects.TCPChanges, 0)
+				return
+			}
 			mixed := strings.HasPrefix(tc.name, "mixed ")
 			short := strings.HasPrefix(tc.name, "short ")
 			writeFailure := strings.HasSuffix(tc.name, "write failure")

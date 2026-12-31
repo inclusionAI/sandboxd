@@ -251,6 +251,8 @@ For selective TCP, a new SYN uses the current ACL and unexpired DNS grants for p
 
 Separately, to distinguish unrelated domains on the same port during policy updates, sandboxd remembers up to 4096 distinct name and address pairs for the live registration. This in-memory history only identifies potentially affected flows. It never authorizes a connection or renews a grant. Shared addresses can make multiple names relevant. If the bound is exceeded, any changed domain rule matching the direction and ports is treated as potentially relevant.
 
+The bpfnat backend applies the same conservative check for one policy generation if the shared `TCP_DOMAINS` map fills during staging. It discards the partial peer masks and checks all matching directions and ports against the new policy. An established connection may need to reconnect if its permission or path cannot be confirmed. The next update tries precise matching again. The policy delta in `TCP_CHANGES` remains mandatory.
+
 ## DNS policy
 
 A DNS denylist for `github.com` and all of its subdomains looks like:

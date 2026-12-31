@@ -543,6 +543,12 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		entry.tcpNames = nil
 		if entry.Policy.RequiresProxy() {
 			entry.tcpNames = &tcpNames{}
+			// A same-manager restore replaces the incarnation but not
+			// the unpinned maps. Retain cleanup keys through a retry,
+			// without inheriting the old name observations.
+			if oldEntry.tcpNames != nil && oldEntry.IfIndex == entry.IfIndex {
+				entry.tcpNames.staged = oldEntry.tcpNames.staged
+			}
 		}
 		entry.Revision++
 		if m.iptables == nil || entry.Policy.Empty() {
