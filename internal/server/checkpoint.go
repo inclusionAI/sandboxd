@@ -40,6 +40,7 @@ type checkpointDirectory struct {
 	path     string
 	created  bool
 	external bool
+	initial  os.FileInfo
 }
 
 func (h *sandboxService) Checkpoint(
@@ -243,10 +244,14 @@ func (h *sandboxService) Checkpoint(
 	}
 	captureDuration := time.Since(captureStarted)
 	var syncDuration time.Duration
+	var inventory *inventoryBuilder
 	syncState := "disabled"
 	if h.config.PluginConfig.RuntimeConfig.CheckpointSync.SyncOutput {
 		syncStarted := time.Now()
-		err := syncCheckpointOutput(checkpointCtx, directory.path)
+		if managed && request.LeaveRunning && sandbox.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
+			inventory = newInventory(ctx, directory, request.ID)
+		}
+		err := syncCheckpointOutput(checkpointCtx, directory.path, inventory)
 		syncDuration = time.Since(syncStarted)
 		if err != nil {
 			if stopPending {
@@ -291,7 +296,7 @@ func (h *sandboxService) Checkpoint(
 		"sync_output_ms": float64(syncDuration.Microseconds()) / 1000,
 		"total_ms":       float64(time.Since(started).Microseconds()) / 1000,
 	}).Info("checkpoint stages completed")
-	return &runtime.CheckpointResponse{}, nil
+	return &runtime.CheckpointResponse{InventoryV1: inventory.complete()}, nil
 }
 
 // The runtime has already committed the checkpoint artifact.
@@ -316,7 +321,7 @@ func retainedCheckpointError(ctx context.Context, path, id, syncState string, ca
 // syncCheckpointOutput applies the backing filesystem's synchronization
 // guarantee after the runtime finishes capture. Only regular files and
 // directories are accepted.
-func syncCheckpointOutput(ctx context.Context, root string) error {
+func syncCheckpointOutput(ctx context.Context, root string, inventory *inventoryBuilder) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -327,17 +332,28 @@ func syncCheckpointOutput(ctx context.Context, root string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("checkpoint output %s is not a directory", root)
 	}
-	if err := syncCheckpointDirectory(ctx, root); err != nil {
+	if inventory != nil && (!os.SameFile(inventory.initial, info) || info.Mode().Perm()&0077 != 0) {
+		return errors.New("reserved checkpoint directory changed")
+	}
+	inventory.add(root, info)
+	if err := syncCheckpointDirectory(ctx, root, inventory); err != nil {
 		return err
 	}
 	// The parent contains the entry for a newly created capture directory.
 	if err := syncCheckpointFile(filepath.Dir(root)); err != nil {
 		return err
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Reading out the inventory cannot certify a partial or failed walk.
+	if inventory != nil && inventory.result != nil {
+		inventory.result.TreeSynced = true
+	}
+	return nil
 }
 
-func syncCheckpointDirectory(ctx context.Context, dir string) error {
+func syncCheckpointDirectory(ctx context.Context, dir string, inventory *inventoryBuilder) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -354,13 +370,14 @@ func syncCheckpointDirectory(ctx context.Context, dir string) error {
 		if err != nil {
 			return err
 		}
+		inventory.add(path, info)
 		switch {
 		case info.IsDir():
-			if err := syncCheckpointDirectory(ctx, path); err != nil {
+			if err := syncCheckpointDirectory(ctx, path, inventory); err != nil {
 				return err
 			}
 		case info.Mode().IsRegular():
-			if err := syncCheckpointFile(path); err != nil {
+			if err := syncCheckpointMember(path, inventory); err != nil {
 				return err
 			}
 		default:
@@ -377,12 +394,21 @@ func syncCheckpointDirectory(ctx context.Context, dir string) error {
 }
 
 func syncCheckpointFile(path string) error {
+	return syncCheckpointMember(path, nil)
+}
+
+func syncCheckpointMember(path string, inventory *inventoryBuilder) error {
 	started := time.Now()
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	opened := time.Now()
+	inventory.bind(file)
+	if !logrus.IsLevelEnabled(logrus.DebugLevel) {
+		syncErr := file.Sync()
+		return errors.Join(syncErr, file.Close())
+	}
 	kind, size := "unknown", int64(-1)
 	if info, statErr := file.Stat(); statErr == nil {
 		size = info.Size()
@@ -502,7 +528,7 @@ func prepareCheckpointOutputDirectory(path string) (*checkpointDirectory, error)
 				errord.ErrFailedPrecondition,
 			)
 		}
-		return &checkpointDirectory{path: clean}, nil
+		return &checkpointDirectory{path: clean, initial: info}, nil
 	case errors.Is(err, os.ErrNotExist):
 		parent := filepath.Dir(clean)
 		if _, parentErr := validateCheckpointPath(parent, true); parentErr != nil {

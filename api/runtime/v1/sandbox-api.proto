@@ -322,8 +322,36 @@ message CheckpointRequest {
   string snapshot_type = 6;
 }
 
-// CheckpointResponse is empty after the checkpoint artifact is complete.
-message CheckpointResponse {}
+message CheckpointResponse {
+  // Optional, only on the original successful reserved online RPC.
+  CheckpointInventoryV1 inventory_v1 = 1;
+}
+
+// Complete inventory of one private execution-v2 output on the same mount.
+// Never recovered from a status query or persisted as the restore manifest.
+message CheckpointInventoryV1 {
+  string attempt = 1;
+  string execution = 2;
+  string output = 3;
+  uint64 device = 4;
+  // Digest of the exact dependency declaration, including scope and generation.
+  bytes dependencies_sha256 = 5;
+  uint64 size_bytes = 6;
+  uint32 entry_count = 7;
+  repeated CheckpointEntry entries = 8;
+  // All regular files, directories and the output parent synced and closed.
+  bool tree_synced = 9;
+}
+
+message CheckpointEntry {
+  // Root first (empty path), parents before children. Directories have zero size.
+  string path = 1;
+  bool directory = 2;
+  uint64 size_bytes = 3;
+  uint64 inode = 4;
+  int64 mtime_ns = 5;
+  int64 ctime_ns = 6;
+}
 
 // DeleteRequest describes a force-delete request.
 message DeleteRequest {

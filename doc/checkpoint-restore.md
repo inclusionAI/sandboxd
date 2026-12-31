@@ -756,3 +756,9 @@ reclamation. Never remove or reuse an artifact UUID out of band. Drain existing
 instances and finish pending operations before switching storage layouts.
 Generate new checkpoints with matching binaries. Prior experimental images
 and incomplete captures cannot be imported into this layout.
+
+### Live checkpoint inventory
+
+For a reserved execution-v2 online runsc capture, the owner may send `x-checkpoint-inventory-v1` with the decimal device and inode of its private output directory separated by a colon, alongside a canonical nonzero attempt UUID in `x-checkpoint-attempt-v1`. Only the successful original RPC can return `CheckpointResponse.inventory_v1`. The daemon collects entries during the final output walk and sets `tree_synced` after all files, directories and the output parent have synchronized and closed. The receipt binds the exact dependency declaration including the runtime image generation. The caller must keep the reservation exclusive until publication and verify the attempt, execution, slot, declaration and member identities before reuse.
+
+An absent inventory requires ordinary validation and sealing. This includes older peers, disabled output synchronization, mismatched initial mount identities and inventories exceeding 512 entries or 1024 bytes per relative path. Reject contradictory receipts. Do not reuse the inventory for a later status query. Neither the restore format nor the separate dependency and outer manifest publication barriers change.
