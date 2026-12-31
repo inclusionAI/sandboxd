@@ -15,6 +15,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestGatewayDNSGuard(t *testing.T) {
+	p := Policy{Traffic: &TrafficPolicy{Rules: []TrafficRule{
+		{PeerDomain: "a.test", Protocol: 6, PeerPort: 443},
+		{PeerDomain: "b.test", Protocol: 6, PeerPortFirst: 80, PeerPortLast: 90},
+		{PeerDomain: "c.test", Protocol: 17},
+	}}}
+	require.Zero(t, gatewayGuard(p))
+	p.Traffic.Rules[0].Proxy = true
+	require.Equal(t, peerGuard{First: 80, Last: 443}, gatewayGuard(p))
+	p.Traffic.Rules[2].Protocol = 0
+	require.Zero(t, gatewayGuard(p))
+}
+
 func TestDeliverySchema(t *testing.T) {
 	deny := runtime.NetworkPolicyAction_NETWORK_POLICY_ACTION_DENY
 	in := &runtime.NetworkPolicy{SchemaVersion: 2,

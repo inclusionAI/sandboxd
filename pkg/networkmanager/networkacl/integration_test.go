@@ -609,7 +609,7 @@ func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
 	active.UpdateBarrier = barrierPeers
 	index := uint32(host.Index)
 	peer := domainPolicyKey{Generation: old.Generation, IfIndex: index, PeerIP: ipv4Value(net.ParseIP("192.0.2.21"))}
-	require.NoError(t, m.objects.UpdatingPeers.Put(peer, uint8(1)))
+	require.NoError(t, m.objects.UpdatingPeers.Put(peer, peerGuard{}))
 	require.NoError(t, m.objects.Policies.Put(index, active))
 	require.NoError(t, m.attachLocked(old))
 	initial := assertACLFilterCount(t, host, 2)
@@ -621,7 +621,7 @@ func TestIntegrationRestorePendingPeerBarrier(t *testing.T) {
 	require.NoError(t, m.loadBPF())
 	defer m.objects.close()
 	defer m.objects.Policies.Delete(index)
-	var flag uint8
+	var flag peerGuard
 	require.ErrorIs(t, m.objects.UpdatingPeers.Lookup(peer, &flag), ebpf.ErrKeyNotExist)
 	next := old
 	next.Generation++
@@ -861,7 +861,7 @@ func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	// While the batch is in flight, only its peers are blocked. Related
 	// ICMP must check the quoted peer even if the router is unaffected.
 	key := domainPolicyKey{Generation: active.Generation, IfIndex: 1, PeerIP: ipv4Value(peer)}
-	require.NoError(t, manager.objects.UpdatingPeers.Put(key, uint8(1)))
+	require.NoError(t, manager.objects.UpdatingPeers.Put(key, peerGuard{}))
 	active.UpdateBarrier = barrierPeers
 	require.NoError(t, manager.objects.Policies.Put(uint32(1), active))
 	check(out, first, drop)
@@ -886,10 +886,10 @@ func TestIntegrationDomainGrantChangeInvalidatesPeerState(t *testing.T) {
 	check(in, reply, pass)
 
 	// Simulate a failed publish, then retire and reuse this exact generation.
-	require.NoError(t, manager.objects.UpdatingPeers.Put(key, uint8(1)))
+	require.NoError(t, manager.objects.UpdatingPeers.Put(key, peerGuard{}))
 	manager.stagedPeers.Store(uint32(1), []domainPolicyKey{key})
 	require.NoError(t, manager.deleteDynamicStateLocked(1, active.Generation, 0))
-	var pending uint8
+	var pending peerGuard
 	require.ErrorIs(t, manager.objects.UpdatingPeers.Lookup(key, &pending), ebpf.ErrKeyNotExist)
 	// The cookie may remain, but it carries no authorization by itself.
 	check(in, reply, drop)

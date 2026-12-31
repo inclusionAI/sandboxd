@@ -165,6 +165,41 @@ func testSelectiveLocalAndRestore(t *testing.T, backend string) {
 		require.NoError(t, m.Remove(binding.SandboxID))
 		require.False(t, bridgePinned(t, binding, topo.sandboxBridge))
 	})
+	t.Run("gateway DNS update", func(t *testing.T) {
+		p := policy(actionAllow, TrafficRule{PeerDomain: "api.test", Protocol: 6, Directions: []uint8{directionEgress},
+			PeerPortFirst: 15271, PeerPortLast: 15272, Action: actionAllow, Priority: 1, Proxy: true})
+		require.NoError(t, m.Register(binding, p))
+		defer m.Remove(binding.SandboxID)
+		f.assertTCP(t, topo.gatewayIP, 15272, true)
+		if b := m.iptables; b != nil {
+			se, si, _, _ := iptablesChainNames(binding.IP, 0)
+			guards := b.domainPeerGuards(binding.IP, se, si, map[string]struct{}{topo.gatewayIP.String(): {}}, p)
+			require.NoError(t, b.changePeerGuards(guards, true))
+			defer func() { require.NoError(t, b.changePeerGuards(guards, false)) }()
+			for _, chain := range []string{se, si} {
+				rules, err := b.client.List(filterTable, chain)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, len(rules), 5)
+				for _, rule := range rules[1:5] {
+					require.True(t, b.isDomainPeerGuard(chain, strings.Fields(rule)[2:]), rule)
+				}
+			}
+		} else {
+			m.mu.RLock()
+			e := m.entries[binding.SandboxID]
+			m.mu.RUnlock()
+			k := domainPolicyKey{IfIndex: uint32(e.IfIndex), Generation: e.Generation, PeerIP: ipv4Value(topo.gatewayIP)}
+			var active policyV3Value
+			require.NoError(t, m.objects.Policies.Lookup(k.IfIndex, &active))
+			require.NoError(t, m.objects.UpdatingPeers.Put(k, gatewayGuard(p)))
+			defer m.objects.UpdatingPeers.Delete(k)
+			active.UpdateBarrier = barrierPeers
+			require.NoError(t, m.objects.Policies.Put(k.IfIndex, active))
+		}
+		f.assertTCP(t, topo.gatewayIP, 15272, false)
+		f.assertTCP(t, topo.gatewayIP, 19003, true)
+		f.assertTCP(t, topo.gatewayIP, 19004, false)
+	})
 	t.Run("local services", func(t *testing.T) {
 		require.NoError(t, m.Register(binding, policy(actionAllow, local)))
 		defer m.Remove(binding.SandboxID)

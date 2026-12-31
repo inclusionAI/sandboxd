@@ -1713,6 +1713,35 @@ type grantKey struct {
 	ruleIndex uint16
 }
 
+// A zero range guards the entire peer. Selective TCP does not invalidate
+// established connections on a DNS update. On the bridge gateway, keep
+// unrelated node traffic on the normal ACL path while guarding every
+// possible domain port, including rules whose answers are being removed.
+type peerGuard struct {
+	First, Last uint16
+}
+
+func gatewayGuard(p Policy) peerGuard {
+	var guard peerGuard
+	if !p.RequiresProxy() {
+		return guard
+	}
+	for _, r := range p.Traffic.Rules {
+		if r.PeerDomain == "" || r.Protocol != 0 && r.Protocol != unix.IPPROTO_TCP {
+			continue
+		}
+		first, last := r.PeerPorts()
+		if first == 0 || last < first {
+			return peerGuard{}
+		}
+		if guard.First == 0 || first < guard.First {
+			guard.First = first
+		}
+		guard.Last = max(guard.Last, last)
+	}
+	return guard
+}
+
 // Multiple questions can supply the same rule for an IP. Compare the
 // effective deadline before translating it to the kernel clock.
 func domainDeadlines(entry persistedEntry) map[grantKey]int64 {
@@ -1907,7 +1936,11 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) error {
 	}
 	if active.UpdateBarrier == 0 {
 		for _, key := range changed {
-			if err := m.objects.UpdatingPeers.Put(&key, uint8(1)); err != nil {
+			var guard peerGuard
+			if m.bridgeIP != nil && key.PeerIP == ipv4Value(m.bridgeIP) {
+				guard = gatewayGuard(next.Policy)
+			}
+			if err := m.objects.UpdatingPeers.Put(&key, guard); err != nil {
 				return errors.Join(fmt.Errorf("stage DNS peer barrier: %w", err), m.clearPeerBarrier(index))
 			}
 		}

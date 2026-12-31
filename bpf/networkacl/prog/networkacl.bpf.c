@@ -204,21 +204,31 @@ struct {
 
 /* Stage all affected peers before switching the active policy to this set. */
 #define BARRIER_PEERS 2
+struct peer_guard {
+    __u16 first;
+    __u16 last;
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 262144);
     __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, struct domain_policy_key);
-    __type(value, __u8);
+    __type(value, struct peer_guard);
 } UPDATING_PEERS SEC(".maps");
 
-static __always_inline bool peer_blocked(struct policy_v3_value *policy, __u32 ifindex, __be32 ip)
+static __always_inline bool peer_blocked(struct policy_v3_value *policy, __u32 ifindex, __be32 ip,
+                                         __u16 tcp_port)
 {
     if (!policy->update_barrier)
         return false;
+    if (policy->update_barrier != BARRIER_PEERS)
+        return true;
     struct domain_policy_key key = {
         .generation = policy->generation, .ifindex = ifindex, .peer_ip = ip};
-    return policy->update_barrier != BARRIER_PEERS || bpf_map_lookup_elem(&UPDATING_PEERS, &key);
+    struct peer_guard *guard = bpf_map_lookup_elem(&UPDATING_PEERS, &key);
+    return guard &&
+           (!tcp_port || !guard->first || (tcp_port >= guard->first && tcp_port <= guard->last));
 }
 
 struct {
@@ -690,7 +700,7 @@ static __always_inline bool related_icmp(void *l4, void *data_end, struct policy
             return false;
         }
     }
-    if (peer_blocked(policy, ifindex, peer_ip))
+    if (peer_blocked(policy, ifindex, peer_ip, 0))
         return false;
     key = connection_key(policy, ifindex, peer_ip, peer_port, sandbox_port, inner->protocol);
     __u64 epoch = policy->has_domain_rules ? peer_epoch(policy, ifindex, peer_ip) : 0;
@@ -871,11 +881,20 @@ static __always_inline int enforce(struct __sk_buff *skb, __u8 direction, bool m
             return TC_ACT_SHOT;
         peer_ip = iph->saddr;
     }
-    if (peer_blocked(policy, ifindex, peer_ip))
-        return TC_ACT_SHOT;
     protocol = iph->protocol;
     fragment = bpf_ntohs(iph->frag_off);
     bool selective = policy->dns_epoch && protocol == PROTOCOL_TCP;
+    if (policy->update_barrier) {
+        __u16 port = 0;
+        if (selective && !(fragment & (IPV4_MORE_FRAGMENTS | IPV4_FRAGMENT_OFFSET_MASK))) {
+            struct tcphdr *tcp = l4;
+            if ((void *)(tcp + 1) > data_end)
+                return TC_ACT_SHOT;
+            port = bpf_ntohs(direction == ACL_EGRESS ? tcp->dest : tcp->source);
+        }
+        if (peer_blocked(policy, ifindex, peer_ip, port))
+            return TC_ACT_SHOT;
+    }
     __u32 fragment_path = selective ? PATH_DIRECT : 0;
     __u64 epoch = selective ? policy->dns_epoch : 0;
     if (policy->has_domain_rules && !selective &&

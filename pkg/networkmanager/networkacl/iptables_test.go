@@ -267,10 +267,13 @@ func TestIPTablesBarrierRejectsUnknownGuards(t *testing.T) {
 		{"-d", "192.0.2.0/24", "-j", dropBarrierChain},
 		{"-s", "192.0.2.1", "-j", dropBarrierChain},
 		{"-d", "192.0.2.1", "-j", "RETURN"},
+		{"-d", "192.0.2.1", "!", "-p", "tcp", "-j", dropBarrierChain},
+		{"-d", "10.88.0.1", "-p", "tcp", "-m", "tcp", "--sport", "443", "-j", dropBarrierChain},
+		{"-d", "10.88.0.1", "-p", "tcp", "-m", "tcp", "--dport", "443:80", "-j", dropBarrierChain},
 		{"-m", "conntrack", "--ctorigsrc", "10.88.0.3", "--ctorigdst", "192.0.2.1", "-j", dropBarrierChain},
 	} {
 		client := newMemoryIPTables()
-		b := &iptablesBackend{client: client}
+		b := &iptablesBackend{client: client, bridgeIP: net.ParseIP("10.88.0.1")}
 		before := [][]string{{"-d", "192.0.2.2/32", "-j", dropBarrierChain}, rule, {"-j", ge}, {"-j", "RETURN"}}
 		client.chains[se] = cloneRules(before)
 		require.ErrorContains(t, b.forceStableBarrier(se), "invalid dispatcher rule")

@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -936,7 +937,7 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 		if b.batch != nil {
 			egress, ingress = stableEgress, stableIngress
 		}
-		guards := domainPeerGuards(ip, egress, ingress, changed)
+		guards := b.domainPeerGuards(ip, egress, ingress, changed, next.Policy)
 		defer func() {
 			if result == nil {
 				result = b.changePeerGuards(guards, false)
@@ -981,16 +982,28 @@ func (b *iptablesBackend) applyDomainGrants(previous, next persistedEntry) (resu
 // Match packet addresses and both sides of DNAT before ESTABLISHED/RELATED.
 // Like conntrack cleanup, only inspect tuples originating in this sandbox.
 // A self-address answer must not catch connections initiated by the node.
-func domainPeerGuards(ip net.IP, egress, ingress string, peers map[string]struct{}) []iptablesHook {
+func (b *iptablesBackend) domainPeerGuards(ip net.IP, egress, ingress string, peers map[string]struct{}, policy Policy) []iptablesHook {
 	source := ip.String()
 	var rules []iptablesHook
 	for peer := range peers {
-		for _, dir := range []struct{ chain, flag string }{{egress, "-d"}, {ingress, "-s"}} {
-			rules = append(rules, iptablesHook{dir.chain, []string{dir.flag, peer, "-j", dropBarrierChain}})
+		var guard peerGuard
+		if peer == b.bridgeIP.String() {
+			guard = gatewayGuard(policy)
+		}
+		for _, dir := range []struct{ chain, flag, port string }{{egress, "-d", "--dport"}, {ingress, "-s", "--sport"}} {
+			addr := []string{dir.flag, peer}
+			ct := []string{"-m", "conntrack"}
+			if guard.First != 0 {
+				rules = append(rules, iptablesHook{dir.chain, []string{dir.flag, peer, "-p", "tcp", "-m", "tcp",
+					dir.port, iptablesPortRange(guard.First, guard.Last), "-j", dropBarrierChain}})
+				addr = append(addr, "!", "-p", "tcp")
+				// Direct traffic is covered above. Keep both tuple guards
+				// when translation or a related flow can hide the peer.
+				ct = append(ct, "--ctstate", "RELATED,DNAT")
+			}
+			rules = append(rules, iptablesHook{dir.chain, append(addr, "-j", dropBarrierChain)})
 			for _, field := range []string{"--ctorigdst", "--ctreplsrc"} {
-				rules = append(rules, iptablesHook{dir.chain, []string{
-					"-m", "conntrack", "--ctorigsrc", source, field, peer, "-j", dropBarrierChain,
-				}})
+				rules = append(rules, iptablesHook{dir.chain, append(ct, "--ctorigsrc", source, field, peer, "-j", dropBarrierChain)})
 			}
 		}
 	}
@@ -1320,23 +1333,64 @@ func (b *iptablesBackend) stableIsCanonical(stable, target string) (bool, error)
 
 // Only accept the conditional jumps emitted by domainPeerGuards. The
 // iptables listing can render a single packet address with a /32 suffix.
-func isDomainPeerGuard(stable string, spec []string) bool {
+func (b *iptablesBackend) isDomainPeerGuard(stable string, spec []string) bool {
 	if len(spec) < 4 || spec[len(spec)-2] != "-j" || spec[len(spec)-1] != dropBarrierChain {
 		return false
 	}
-	peer, err := netip.ParseAddr(strings.TrimSuffix(spec[len(spec)-3], "/32"))
-	if err != nil || !peer.Is4() {
+	spec = spec[:len(spec)-2]
+	if spec[0] == "-d" || spec[0] == "-s" {
+		var port string
+		switch {
+		case spec[0] == "-d" && strings.HasSuffix(stable, "-E"):
+			port = "--dport"
+		case spec[0] == "-s" && strings.HasSuffix(stable, "-I"):
+			port = "--sport"
+		default:
+			return false
+		}
+		peer, err := netip.ParseAddr(strings.TrimSuffix(spec[1], "/32"))
+		if err != nil || !peer.Is4() {
+			return false
+		}
+		if len(spec) == 2 {
+			return true
+		}
+		if !b.bridgeIP.Equal(peer.AsSlice()) {
+			return false
+		}
+		if slices.Equal(spec[2:], []string{"!", "-p", "tcp"}) {
+			return true
+		}
+		if len(spec) != 8 || !slices.Equal(spec[2:7], []string{"-p", "tcp", "-m", "tcp", port}) {
+			return false
+		}
+		first, last, ranged := strings.Cut(spec[7], ":")
+		lo, err := strconv.ParseUint(first, 10, 16)
+		if err != nil || lo == 0 {
+			return false
+		}
+		if !ranged {
+			return true
+		}
+		hi, err := strconv.ParseUint(last, 10, 16)
+		return err == nil && lo < hi
+	}
+	if spec[0] != "-m" || spec[1] != "conntrack" {
 		return false
 	}
-	if len(spec) == 4 {
-		return (spec[0] == "-d" && strings.HasSuffix(stable, "-E")) ||
-			(spec[0] == "-s" && strings.HasSuffix(stable, "-I"))
+	spec = spec[2:]
+	scoped := len(spec) == 6 && spec[0] == "--ctstate" && spec[1] == "RELATED,DNAT"
+	if scoped {
+		spec = spec[2:]
 	}
-	if len(spec) != 8 || spec[0] != "-m" || spec[1] != "conntrack" || spec[2] != "--ctorigsrc" ||
-		(spec[4] != "--ctorigdst" && spec[4] != "--ctreplsrc") {
+	if len(spec) != 4 || spec[0] != "--ctorigsrc" || (spec[2] != "--ctorigdst" && spec[2] != "--ctreplsrc") {
 		return false
 	}
-	src, err := netip.ParseAddr(strings.TrimSuffix(spec[3], "/32"))
+	peer, err := netip.ParseAddr(strings.TrimSuffix(spec[3], "/32"))
+	if err != nil || !peer.Is4() || scoped && !b.bridgeIP.Equal(peer.AsSlice()) {
+		return false
+	}
+	src, err := netip.ParseAddr(strings.TrimSuffix(spec[1], "/32"))
 	if err != nil || !src.Is4() {
 		return false
 	}
@@ -1373,7 +1427,7 @@ func (b *iptablesBackend) forceStableBarrier(stable string) error {
 			continue
 		}
 		fields := strings.Fields(rule)
-		if len(fields) < 2 || fields[0] != "-A" || fields[1] != stable || !isDomainPeerGuard(stable, fields[2:]) {
+		if len(fields) < 2 || fields[0] != "-A" || fields[1] != stable || !b.isDomainPeerGuard(stable, fields[2:]) {
 			return fmt.Errorf("network ACL chain %s has an invalid dispatcher rule %q", stable, rule)
 		}
 		stale = append(stale, fields[2:])
